@@ -117,6 +117,8 @@ func handleSession(profile string, args []string) {
 		handleSessionSwitchPreview(profile, args[1:])
 	case "move", "mv":
 		handleSessionMove(profile, args[1:])
+	case "image-upload":
+		handleSessionImageUpload(profile, args[1:])
 	case "send":
 		handleSessionSend(profile, args[1:])
 	case "send-status":
@@ -185,6 +187,7 @@ func printSessionHelp() {
 	fmt.Println("  audit-accounts                 Read-only: list Claude sessions with a blank or mismatched account")
 	fmt.Println("  move <id> <path>        Move session to a new path (migrates Claude history)")
 	fmt.Println("  send <id> <message>     Send a message to a running session (--queue: never silently lost, see send-status; --image <path>)")
+	fmt.Println("  image-upload <id>       Stage an attachment from stdin (--name <uuid>.png --json; max 20 MiB)")
 	fmt.Println("  send-status <send-id>   State of a queued send: queued, typed, submitted, landed or failed")
 	fmt.Println("  approve <id> [choice]   Resolve a visible Codex approval prompt")
 	fmt.Println("  skip-codex-update <id>  Skip a Codex startup update prompt with Esc (never installs the update)")

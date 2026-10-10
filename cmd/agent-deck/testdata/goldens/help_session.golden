@@ -27,6 +27,7 @@ Commands:
   audit-accounts                 Read-only: list Claude sessions with a blank or mismatched account
   move <id> <path>        Move session to a new path (migrates Claude history)
   send <id> <message>     Send a message to a running session (--queue: never silently lost, see send-status; --image <path>)
+  image-upload <id>       Stage an attachment from stdin (--name <uuid>.png --json; max 20 MiB)
   send-status <send-id>   State of a queued send: queued, typed, submitted, landed or failed
   approve <id> [choice]   Resolve a visible Codex approval prompt
   skip-codex-update <id>  Skip a Codex startup update prompt with Esc (never installs the update)
