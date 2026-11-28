@@ -291,6 +291,10 @@ type Instance struct {
 	// launch finds the session that call created instead of creating a twin
 	// (launch_idempotency.go). Persisted in the tool_data extras zone.
 	LaunchIdempotencyKey string `json:"launch_idempotency_key,omitempty"`
+	// LaunchIdempotencyRequest fingerprints what the keyed launch ASKED for
+	// (tool, path, branch, additional paths, title). A retry is matched against
+	// it, not against row fields that legitimately change after creation.
+	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
 	// claudeSessionIDsFromDiskScan records every conversation id this
 	// instance ever obtained from an mtime-based DISK SCAN rather than from a
 	// source identifying THIS session (own tmux env, own hook payload, an

@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -25,6 +24,9 @@ func stampCreationAccount(inst *session.Instance, accountFlag string) (string, e
 	stamp, err := session.StampResolvedClaudeAccount(inst)
 	if err != nil {
 		return "", err
+	}
+	if stamp.Warning != "" {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", stamp.Warning)
 	}
 	switch {
 	case named != "" && strings.TrimSpace(accountFlag) != "":
@@ -50,10 +52,11 @@ func addAccountJSON(data map[string]interface{}, inst *session.Instance, source,
 
 // replayKeyedLaunch answers a launch retried with an idempotency key that an
 // earlier call already used: it prints that session (with its account) and
-// returns true. The same key for a different launch exits with an error;
-// an unused key returns false and the launch proceeds. The caller holds the
-// registration lock, so a concurrent first call cannot insert in between.
-func replayKeyedLaunch(profile, key, tool, path, worktreeBranch string, out *CLIOutput) bool {
+// returns true. The same key for a different request (another fingerprint)
+// exits with an error; an unused key returns false and the launch proceeds.
+// The caller holds the registration lock, so a concurrent first call cannot
+// insert in between.
+func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	storage, instances, _, err := loadSessionData(profile)
 	if err != nil {
 		out.Error(fmt.Sprintf("idempotency key %s: load sessions: %v", key, err), ErrCodeInvalidOperation)
@@ -65,9 +68,9 @@ func replayKeyedLaunch(profile, key, tool, path, worktreeBranch string, out *CLI
 	if existing == nil {
 		return false
 	}
-	if conflict := launchIdempotencyConflict(existing, tool, path, worktreeBranch); conflict != "" {
-		out.Error(fmt.Sprintf("idempotency key %s was already used by session %s (%q): %s; use a new key for a different launch",
-			key, existing.ID, existing.Title, conflict), ErrCodeInvalidOperation)
+	if existing.LaunchIdempotencyRequest != "" && existing.LaunchIdempotencyRequest != request {
+		out.Error(fmt.Sprintf("idempotency key %s was already used by session %s (%q) for a different launch (its tool, path, branch, additional paths or title differ); use a new key for a different launch",
+			key, existing.ID, existing.Title), ErrCodeInvalidOperation)
 		os.Exit(1)
 	}
 	data := map[string]interface{}{
@@ -105,22 +108,4 @@ func accountMigrationSourceDir(inst *session.Instance) string {
 		return ""
 	}
 	return session.GetClaudeConfigDirForInstance(inst)
-}
-
-// launchIdempotencyConflict explains why an existing keyed session is not the
-// launch now being asked for ("" when it is).
-func launchIdempotencyConflict(existing *session.Instance, tool, path, worktreeBranch string) string {
-	if tool != "" && existing.Tool != tool {
-		return fmt.Sprintf("it launched tool %q, this call asks for %q", existing.Tool, tool)
-	}
-	if worktreeBranch != "" {
-		if existing.WorktreeBranch != worktreeBranch && !strings.HasSuffix(existing.WorktreeBranch, "/"+worktreeBranch) {
-			return fmt.Sprintf("it launched worktree branch %q, this call asks for %q", existing.WorktreeBranch, worktreeBranch)
-		}
-		return ""
-	}
-	if filepath.Clean(existing.ProjectPath) != filepath.Clean(path) {
-		return fmt.Sprintf("it launched in %s, this call asks for %s", existing.ProjectPath, path)
-	}
-	return ""
 }

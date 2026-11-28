@@ -50,6 +50,7 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 		return "", fmt.Errorf("load source Claude account %q: %w", account, err)
 	}
 	dir := ""
+	home := fmt.Sprintf("account %q", account)
 	switch {
 	case account != "":
 		if cfg != nil {
@@ -59,16 +60,25 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 			return "", fmt.Errorf("source Claude account %q has no configured config_dir", account)
 		}
 	case len(ConfiguredClaudeAccountDirs(cfg)) > 0:
-		// Several seats exist, so a blank record cannot say which one holds the
-		// conversation: refuse loudly instead of trusting this process's env.
-		return "", blankClaudeAccountError(inst)
+		// Several seats exist. A blank record is still unambiguous when a
+		// [conductors.*] or [groups.*] config_dir decides it: those are
+		// TOML-scoped and outrank CLAUDE_CONFIG_DIR, so every reader lands on
+		// the same home. Anything else (env, profile, global, default) depends
+		// on the reading process: refuse loudly instead of trusting its env.
+		resolved, source := GetClaudeConfigDirSourceForInstance(inst)
+		if source != "group" && source != "conductor" {
+			return "", blankClaudeAccountError(inst)
+		}
+		dir = cleanConfigDir(resolved)
+		home = fmt.Sprintf("the %s's Claude home (blank account)", source)
 	default:
 		// No Claude account is configured: the resolved home is the only home
 		// (an account-less install), so a blank account is not ambiguous.
 		dir = cleanConfigDir(GetClaudeConfigDirForInstance(inst))
-		if dir == "" {
-			return "", fmt.Errorf("source Claude config dir is empty")
-		}
+		home = "the only Claude home (no accounts configured)"
+	}
+	if dir == "" {
+		return "", fmt.Errorf("source Claude config dir is empty")
 	}
 	projects := filepath.Join(dir, "projects")
 	name := sid + ".jsonl"
@@ -105,10 +115,6 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 	// multi-repo session Claude keys the transcript by the launch cwd
 	// (EffectiveWorkingDir); a copy keyed by the display ProjectPath is a known
 	// stale neighbour and is never evidence.
-	home := fmt.Sprintf("account %q", account)
-	if account == "" {
-		home = "the only Claude home (no accounts configured)"
-	}
 	matches, scanned, scanSkipped, err := scanProjectsForExactTranscript(projects, name)
 	if err != nil {
 		return "", fmt.Errorf("scan %s for %s (%s): %w", projects, name, home, err)
@@ -152,6 +158,26 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 		return "", fmt.Errorf("unsafe exact Claude source path: %s", msg)
 	}
 	return "", fmt.Errorf("%w for %s: %s", errNoExactContextArtifact, name, msg)
+}
+
+// claudeSourceResumesHere refuses a native Claude switch whose exact source is
+// keyed to a project dir the restarted session will not resume in. The switch
+// installs the copy under the source's own key; the restart looks only under
+// EffectiveWorkingDir's key, finds nothing and starts an empty conversation
+// while the switch reports it migrated. That is worse than the refusal it
+// replaces. The exact-ID scan finds such sources (a session that moved into a
+// worktree before its record followed it), so the guard is required.
+func claudeSourceResumesHere(inst *Instance, source string) error {
+	key := filepath.Base(filepath.Dir(source))
+	if claudeProjectKeysFor(inst.EffectiveWorkingDir())[key] {
+		return nil
+	}
+	keyedTo := ""
+	if cwd := strings.TrimSpace(inst.ClaudeTranscriptCwd); cwd != "" && claudeProjectKeysFor(cwd)[key] {
+		keyedTo = fmt.Sprintf(" (Claude keyed it to %s)", cwd)
+	}
+	return fmt.Errorf("the exact transcript is keyed to projects/%s%s, but the session resumes in %s, where a restarted session would not find it and would start an empty conversation; nothing was journaled or copied. Let the session run a turn so its record follows it, or set the path explicitly (agent-deck session set %s path <dir>), then retry",
+		key, keyedTo, inst.EffectiveWorkingDir(), inst.ID)
 }
 
 // blankClaudeAccountError explains, loudly, why a blank-account session has

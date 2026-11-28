@@ -358,8 +358,14 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a caller that timed out retries with
 	// the same key. Under the registration lock, answer with the session the
 	// earlier call created (and its account) before any worktree or row is made.
+	// The retry is matched against what this call ASKS for, never against row
+	// fields that change after creation (path rewrites, prefixes, a record that
+	// followed the session into a worktree).
+	launchRequest := ""
 	if launchKey != "" {
-		if replayed := replayKeyedLaunch(profile, launchKey, firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path, strings.TrimSpace(mergeFlags(*worktreeBranch, *worktreeBranchLong)), out); replayed {
+		launchRequest = session.LaunchRequestFingerprint(firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path,
+			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort))
+		if replayKeyedLaunch(profile, launchKey, launchRequest, out) {
 			return
 		}
 	}
@@ -628,6 +634,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		os.Exit(1)
 	}
 	newInstance.LaunchIdempotencyKey = launchKey
+	newInstance.LaunchIdempotencyRequest = launchRequest
 	if err := newInstance.ValidateAccount(); err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)

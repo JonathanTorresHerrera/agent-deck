@@ -1,6 +1,8 @@
 package session
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -39,21 +41,50 @@ func FindLaunchByIdempotencyKey(instances []*Instance, key string) *Instance {
 	return nil
 }
 
-// WriteLaunchIdempotencyKeyToToolData merges the key into a tool_data blob.
-// An empty key is OMITTED, so statedb.MergeToolDataExtras carries a stored key
-// forward through a full save by a writer that never saw it.
-func WriteLaunchIdempotencyKeyToToolData(td json.RawMessage, key string) json.RawMessage {
-	if strings.TrimSpace(key) == "" {
+const toolDataLaunchIdempotencyRequest = "launch_idempotency_request"
+
+// LaunchRequestFingerprint identifies what a keyed launch asked for. A retry
+// with the same key and the same request is the same launch; the same key
+// with a different request is a caller error. Computed from the request, not
+// from the row, because rows legitimately change after creation (a multi-repo
+// path rewrite, a branch prefix, the transcript record following the session
+// into a worktree).
+func LaunchRequestFingerprint(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+// WriteLaunchIdempotencyKeyToToolData merges the key and request fingerprint
+// into a tool_data blob. Empty values are OMITTED, so
+// statedb.MergeToolDataExtras carries stored values forward through a full
+// save by a writer that never saw them.
+func WriteLaunchIdempotencyKeyToToolData(td json.RawMessage, key, request string) json.RawMessage {
+	if strings.TrimSpace(key) == "" && strings.TrimSpace(request) == "" {
 		return td
 	}
 	m := map[string]json.RawMessage{}
 	if len(td) > 0 {
 		_ = json.Unmarshal(td, &m)
 	}
-	raw, _ := json.Marshal(key)
-	m[toolDataLaunchIdempotencyKey] = raw
+	if strings.TrimSpace(key) != "" {
+		raw, _ := json.Marshal(key)
+		m[toolDataLaunchIdempotencyKey] = raw
+	}
+	if strings.TrimSpace(request) != "" {
+		raw, _ := json.Marshal(request)
+		m[toolDataLaunchIdempotencyRequest] = raw
+	}
 	out, _ := json.Marshal(m)
 	return out
+}
+
+// ReadLaunchIdempotencyRequestFromToolData extracts the request fingerprint.
+func ReadLaunchIdempotencyRequestFromToolData(td json.RawMessage) string {
+	return readToolDataString(td, toolDataLaunchIdempotencyRequest)
 }
 
 // ReadLaunchIdempotencyKeyFromToolData extracts the key ("" when absent).

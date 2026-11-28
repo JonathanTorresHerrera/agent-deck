@@ -100,8 +100,10 @@ func TestStampResolvedClaudeAccount_UnmanagedConfigDirStaysBlank(t *testing.T) {
 	}
 }
 
-// Two accounts sharing one home cannot be told apart: refuse rather than pick.
-func TestStampResolvedClaudeAccount_SharedConfigDirIsRefused(t *testing.T) {
+// Two accounts sharing one home cannot be told apart: nothing is guessed, and
+// the launch is not blocked either (review finding): the row stays blank with
+// a warning that names the candidates and how to choose.
+func TestStampResolvedClaudeAccount_SharedConfigDirIsNotGuessed(t *testing.T) {
 	home := withTempHome(t)
 	shared := filepath.Join(home, "accounts", "shared")
 	writeConfig(t, home, fmt.Sprintf(`[profiles.alpha.claude]
@@ -114,17 +116,35 @@ config_dir = %q
 	t.Setenv("CLAUDE_CONFIG_DIR", shared)
 
 	inst := &Instance{ID: "new", Tool: "claude", Title: "t", ProjectPath: "/p"}
-	_, err := StampResolvedClaudeAccount(inst)
-	if err == nil {
-		t.Fatalf("a config dir shared by two accounts must be refused, got account %q", inst.Account)
+	stamp, err := StampResolvedClaudeAccount(inst)
+	if err != nil {
+		t.Fatalf("a shared config dir must not block the launch: %v", err)
 	}
 	for _, want := range []string{"alpha", "beta", shared, "--account"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not mention %q", err, want)
+		if !strings.Contains(stamp.Warning, want) {
+			t.Errorf("warning %q does not mention %q", stamp.Warning, want)
 		}
 	}
-	if inst.Account != "" {
-		t.Fatalf("refused stamp must not set an account, got %q", inst.Account)
+	if inst.Account != "" || stamp.Account != "" {
+		t.Fatalf("an ambiguous dir must not be stamped, got %q", inst.Account)
+	}
+}
+
+// A config.toml that fails to parse never blocked a launch before; stamping
+// must not start doing so (review finding). Nothing is stamped.
+func TestStampResolvedClaudeAccount_UnreadableConfigDoesNotBlockTheLaunch(t *testing.T) {
+	home := withTempHome(t)
+	writeConfig(t, home, "this is = = not toml [[[\n")
+	ClearUserConfigCache()
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "somewhere"))
+
+	inst := &Instance{ID: "new", Tool: "claude", Title: "t", ProjectPath: "/p"}
+	stamp, err := StampResolvedClaudeAccount(inst)
+	if err != nil {
+		t.Fatalf("an unreadable config must not block the launch: %v", err)
+	}
+	if inst.Account != "" || stamp.Warning == "" {
+		t.Fatalf("unreadable config: account %q, warning %q; want blank with a warning", inst.Account, stamp.Warning)
 	}
 }
 

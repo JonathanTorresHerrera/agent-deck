@@ -190,9 +190,10 @@ type InstanceData struct {
 	IdleTimeoutSecs int64 `json:"idle_timeout_secs,omitempty"`
 	// LaunchIdempotencyKey, ClaudeTranscriptPath and ClaudeTranscriptCwd mirror
 	// the Instance fields (tool_data extras zone; WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01).
-	LaunchIdempotencyKey string `json:"launch_idempotency_key,omitempty"`
-	ClaudeTranscriptPath string `json:"claude_transcript_path,omitempty"`
-	ClaudeTranscriptCwd  string `json:"claude_transcript_cwd,omitempty"`
+	LaunchIdempotencyKey     string `json:"launch_idempotency_key,omitempty"`
+	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
+	ClaudeTranscriptPath     string `json:"claude_transcript_path,omitempty"`
+	ClaudeTranscriptCwd      string `json:"claude_transcript_cwd,omitempty"`
 	// Favorite mirrors Instance.Favorite (tool_data extras zone).
 	Favorite bool `json:"favorite,omitempty"`
 
@@ -1166,7 +1167,7 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 	// transcript record is deliberately NOT written here: only the hook-driven
 	// targeted writer sets it, and MergeToolDataExtras carries it through full
 	// saves, so a snapshot loaded before Claude moved cannot regress it.
-	toolData = WriteLaunchIdempotencyKeyToToolData(toolData, inst.LaunchIdempotencyKey)
+	toolData = WriteLaunchIdempotencyKeyToToolData(toolData, inst.LaunchIdempotencyKey, inst.LaunchIdempotencyRequest)
 
 	return &statedb.InstanceRow{
 		ID:                  inst.ID,
@@ -1331,6 +1332,7 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 			Color:                     color2,
 			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
 			LaunchIdempotencyKey:      ReadLaunchIdempotencyKeyFromToolData(r.ToolData),
+			LaunchIdempotencyRequest:  ReadLaunchIdempotencyRequestFromToolData(r.ToolData),
 			ClaudeTranscriptPath:      ReadClaudeTranscriptPathFromToolData(r.ToolData),
 			ClaudeTranscriptCwd:       ReadClaudeTranscriptCwdFromToolData(r.ToolData),
 			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
@@ -1475,6 +1477,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			Color:                     color,
 			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
 			LaunchIdempotencyKey:      ReadLaunchIdempotencyKeyFromToolData(r.ToolData),
+			LaunchIdempotencyRequest:  ReadLaunchIdempotencyRequestFromToolData(r.ToolData),
 			ClaudeTranscriptPath:      ReadClaudeTranscriptPathFromToolData(r.ToolData),
 			ClaudeTranscriptCwd:       ReadClaudeTranscriptCwdFromToolData(r.ToolData),
 			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
@@ -1792,6 +1795,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			Color:                        instData.Color,
 			IdleTimeoutSecs:              instData.IdleTimeoutSecs,
 			LaunchIdempotencyKey:         instData.LaunchIdempotencyKey,
+			LaunchIdempotencyRequest:     instData.LaunchIdempotencyRequest,
 			ClaudeTranscriptPath:         instData.ClaudeTranscriptPath,
 			ClaudeTranscriptCwd:          instData.ClaudeTranscriptCwd,
 			Favorite:                     instData.Favorite,

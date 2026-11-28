@@ -18,6 +18,10 @@ type AccountStamp struct {
 	Source string
 	// ConfigDir is the Claude config dir the session will run under.
 	ConfigDir string
+	// Warning explains why nothing was stamped when an account could not be
+	// decided (unreadable config, a dir several accounts share). Stamping is a
+	// record improvement, never a launch gate, so these do not fail creation.
+	Warning string
 }
 
 // StampResolvedClaudeAccount records an account on a NEW Claude session that
@@ -33,8 +37,9 @@ type AccountStamp struct {
 // the row and the process in agreement.
 //
 // A config dir that is no configured account's home leaves the row blank
-// (nothing is invented). A dir shared by several accounts is refused: the
-// caller must name one.
+// (nothing is invented). A dir shared by several accounts, or a config that
+// cannot be read, also leaves it blank, with a Warning: neither blocked a
+// launch before, and guessing would be worse than a blank.
 func StampResolvedClaudeAccount(inst *Instance) (AccountStamp, error) {
 	if inst == nil {
 		return AccountStamp{}, fmt.Errorf("session is nil")
@@ -53,7 +58,8 @@ func StampResolvedClaudeAccount(inst *Instance) (AccountStamp, error) {
 	}
 	cfg, err := LoadUserConfig()
 	if err != nil {
-		return AccountStamp{ConfigDir: dir}, fmt.Errorf("load account configuration: %w", err)
+		return AccountStamp{ConfigDir: dir, Warning: fmt.Sprintf(
+			"no account recorded: the account configuration could not be read (%v); pass --account to record one", err)}, nil
 	}
 	names := claudeAccountsWithConfigDir(cfg, dir)
 	switch len(names) {
@@ -63,9 +69,9 @@ func StampResolvedClaudeAccount(inst *Instance) (AccountStamp, error) {
 		inst.Account = names[0]
 		return AccountStamp{Account: names[0], Source: "resolved:" + level, ConfigDir: dir}, nil
 	default:
-		return AccountStamp{ConfigDir: dir}, fmt.Errorf(
-			"Claude config dir %s (resolved from %s) is the config_dir of several accounts (%s); pass --account to choose one",
-			dir, level, strings.Join(names, ", "))
+		return AccountStamp{ConfigDir: dir, Warning: fmt.Sprintf(
+			"no account recorded: Claude config dir %s (resolved from %s) is the config_dir of several accounts (%s); pass --account to choose one",
+			dir, level, strings.Join(names, ", "))}, nil
 	}
 }
 

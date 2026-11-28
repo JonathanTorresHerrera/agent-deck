@@ -164,6 +164,55 @@ func TestLaunchIdempotencyKeyReturnsTheOneSessionWithItsAccount(t *testing.T) {
 	}
 }
 
+// Review finding: the replay compared the retry against MUTABLE row fields.
+// A row whose path moved after creation (the transcript record following the
+// session into a worktree, a multi-repo rewrite, a branch prefix) answered the
+// identical retry with "use a new key" — the advice that creates the twin.
+// The retry is matched against what the first call ASKED for.
+func TestLaunchIdempotencyKeyReplaysAfterTheRecordMoved(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	moved := filepath.Join(home, "proj-wt-feature")
+	for _, d := range []string{project, moved} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := []string{"CLAUDE_CONFIG_DIR=" + aida2}
+	args := []string{"launch", project, "-t", "moved launch", "-c", "claude", "--no-parent", "--no-wait", "--json", "--idempotency-key", "wo-moved-1"}
+	firstOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code != 0 {
+		t.Fatalf("first launch exit %d\nstdout: %s\nstderr: %s", code, firstOut, stderr)
+	}
+	first := launchJSON(t, firstOut)
+
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := storage.Load()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("load: %v (%d rows)", err, len(rows))
+	}
+	rows[0].ProjectPath = moved
+	if err := storage.SaveWithGroups(rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = storage.Close()
+
+	secondOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code != 0 {
+		t.Fatalf("retry after the record moved: exit %d\nstdout: %s\nstderr: %s", code, secondOut, stderr)
+	}
+	second := launchJSON(t, secondOut)
+	if second["id"] != first["id"] || second["replayed"] != true {
+		t.Fatalf("retry = %v; want the first session %v replayed", second, first["id"])
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Fatalf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
 func TestLaunchIdempotencyKeyIsValidated(t *testing.T) {
 	home, _ := launchAccountFixture(t)
 	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil,

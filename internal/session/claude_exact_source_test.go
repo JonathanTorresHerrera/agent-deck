@@ -110,6 +110,28 @@ func TestLocateExactClaudeSource_NoConfiguredAccountsUsesTheOnlyHome(t *testing.
 	}
 }
 
+// Review finding: a blank account resolved by [groups.*] (or [conductors.*])
+// config_dir is TOML-scoped and outranks CLAUDE_CONFIG_DIR, so every reader
+// lands on the same home. That is not the ambiguity the loud refusal is for.
+func TestLocateExactClaudeSource_BlankAccountResolvedByGroupConfigIsDeterministic(t *testing.T) {
+	home := withTempHome(t)
+	aida2 := filepath.Join(home, "accounts", "Aida2")
+	groupHome := filepath.Join(home, "group-claude-home")
+	writeConfig(t, home, fmt.Sprintf("[profiles.Aida2.claude]\nconfig_dir = %q\n\n[groups.\"Aida\".claude]\nconfig_dir = %q\n", aida2, groupHome))
+	// A reader whose environment points elsewhere must still get the group's home.
+	t.Setenv("CLAUDE_CONFIG_DIR", aida2)
+	ClearUserConfigCache()
+	prev := hostSpellingsEnabled
+	hostSpellingsEnabled = func() bool { return true }
+	t.Cleanup(func() { hostSpellingsEnabled = prev })
+	want := writeExactTranscript(t, groupHome, "D--Dev-Projects-hub")
+
+	got, err := locateExactClaudeSource(exactSourceInstance(""))
+	if err != nil || got != want {
+		t.Fatalf("group-resolved blank account: got %q, %v; want %q", got, err, want)
+	}
+}
+
 // The session moved into a worktree and Claude re-keyed its transcript there
 // (D--Dev-Projects-hub-wt-feature) while the deck still records the main
 // checkout. The exact ID, inside the recorded account, is the evidence.
