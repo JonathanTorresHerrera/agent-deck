@@ -91,6 +91,25 @@ func TestLocateExactClaudeSource_BlankAccountIsLoud(t *testing.T) {
 	}
 }
 
+// An install with NO configured Claude accounts has exactly one Claude home:
+// a blank account is not ambiguous there, so the only home is the source (the
+// pre-change behavior every account-less install relies on, e.g. handoff).
+func TestLocateExactClaudeSource_NoConfiguredAccountsUsesTheOnlyHome(t *testing.T) {
+	home := withTempHome(t)
+	only := filepath.Join(home, "only-claude-home")
+	t.Setenv("CLAUDE_CONFIG_DIR", only)
+	ClearUserConfigCache()
+	prev := hostSpellingsEnabled
+	hostSpellingsEnabled = func() bool { return true }
+	t.Cleanup(func() { hostSpellingsEnabled = prev })
+	want := writeExactTranscript(t, only, "D--Dev-Projects-hub")
+
+	got, err := locateExactClaudeSource(exactSourceInstance(""))
+	if err != nil || got != want {
+		t.Fatalf("no accounts configured: got %q, %v; want the only home's transcript %q", got, err, want)
+	}
+}
+
 // The session moved into a worktree and Claude re-keyed its transcript there
 // (D--Dev-Projects-hub-wt-feature) while the deck still records the main
 // checkout. The exact ID, inside the recorded account, is the evidence.

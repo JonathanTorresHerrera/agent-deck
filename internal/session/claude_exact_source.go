@@ -45,19 +45,30 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 		return "", fmt.Errorf("invalid Claude source identity: %w", err)
 	}
 	account := strings.TrimSpace(inst.Account)
-	if account == "" {
-		return "", blankClaudeAccountError(inst)
-	}
 	cfg, err := LoadUserConfig()
 	if err != nil {
 		return "", fmt.Errorf("load source Claude account %q: %w", account, err)
 	}
 	dir := ""
-	if cfg != nil {
-		dir = cleanConfigDir(cfg.GetProfileClaudeConfigDir(account))
-	}
-	if dir == "" {
-		return "", fmt.Errorf("source Claude account %q has no configured config_dir", account)
+	switch {
+	case account != "":
+		if cfg != nil {
+			dir = cleanConfigDir(cfg.GetProfileClaudeConfigDir(account))
+		}
+		if dir == "" {
+			return "", fmt.Errorf("source Claude account %q has no configured config_dir", account)
+		}
+	case len(ConfiguredClaudeAccountDirs(cfg)) > 0:
+		// Several seats exist, so a blank record cannot say which one holds the
+		// conversation: refuse loudly instead of trusting this process's env.
+		return "", blankClaudeAccountError(inst)
+	default:
+		// No Claude account is configured: the resolved home is the only home
+		// (an account-less install), so a blank account is not ambiguous.
+		dir = cleanConfigDir(GetClaudeConfigDirForInstance(inst))
+		if dir == "" {
+			return "", fmt.Errorf("source Claude config dir is empty")
+		}
 	}
 	projects := filepath.Join(dir, "projects")
 	name := sid + ".jsonl"
@@ -94,9 +105,13 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 	// multi-repo session Claude keys the transcript by the launch cwd
 	// (EffectiveWorkingDir); a copy keyed by the display ProjectPath is a known
 	// stale neighbour and is never evidence.
+	home := fmt.Sprintf("account %q", account)
+	if account == "" {
+		home = "the only Claude home (no accounts configured)"
+	}
 	matches, scanned, scanSkipped, err := scanProjectsForExactTranscript(projects, name)
 	if err != nil {
-		return "", fmt.Errorf("scan %s for %s (account %q): %w", projects, name, account, err)
+		return "", fmt.Errorf("scan %s for %s (%s): %w", projects, name, home, err)
 	}
 	skipped = append(skipped, scanSkipped...)
 	if excluded := displayProjectKeysToExclude(inst); len(excluded) > 0 {
@@ -118,12 +133,12 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 		for _, m := range matches {
 			dirs = append(dirs, filepath.Base(filepath.Dir(m)))
 		}
-		return "", fmt.Errorf("%w for %s in account %q (config dir %s): %d real project dirs hold it (%s); refusing to guess",
-			errAmbiguousClaudeSource, name, account, dir, len(matches), strings.Join(dirs, ", "))
+		return "", fmt.Errorf("%w for %s in %s (config dir %s): %d real project dirs hold it (%s); refusing to guess",
+			errAmbiguousClaudeSource, name, home, dir, len(matches), strings.Join(dirs, ", "))
 	}
 
-	msg := fmt.Sprintf("account %q (config dir %s) has no real %s: tried %s; scanned %d project dir(s) under %s",
-		account, dir, name, strings.Join(uniqueStrings(tried), ", "), scanned, projects)
+	msg := fmt.Sprintf("%s (config dir %s) has no real %s: tried %s; scanned %d project dir(s) under %s",
+		home, dir, name, strings.Join(uniqueStrings(tried), ", "), scanned, projects)
 	if len(skipped) > 0 {
 		msg += "; refused (symlink or not the launch cwd): " + strings.Join(skipped, "; ")
 	}
