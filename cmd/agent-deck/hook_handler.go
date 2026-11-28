@@ -43,6 +43,12 @@ type hookPayload struct {
 	// every tool call. Empty when the agent doesn't send a cwd (older Claude
 	// Code) — treated as "present" so behavior is unchanged.
 	Cwd string `json:"cwd"`
+	// TranscriptPath is where Claude Code writes this session's transcript
+	// (sent on every Claude hook event; the Windows shim rewrites it to WSL
+	// form). WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 item 4 records it, with the
+	// cwd it is keyed to, so a session that moved into a worktree stays
+	// resumable and switchable (session.RecordClaudeTranscriptLocation).
+	TranscriptPath string `json:"transcript_path"`
 	// StopHookActive is Claude Code's flag: true when this Stop is a
 	// continuation induced by a previous Stop-hook block. Issue #1225 uses it
 	// to bound consecutive inbox-drain blocks so the conductor cannot loop
@@ -281,8 +287,9 @@ func handleHookHandler() {
 	applyClaudeTitleSync(instanceID, sessionID)
 
 	// Propagate Claude Code's /cd working-directory change (v2.1.169+) so the
-	// TUI/web display and transcript lookups track the current cwd.
-	applyClaudeCwdSync(instanceID, payload.Cwd)
+	// TUI/web display and transcript lookups track the current cwd, and record
+	// where Claude keys this session's transcript (one storage open per event).
+	applyClaudeHookSync(instanceID, sessionID, payload.Cwd, payload.TranscriptPath)
 
 	// Write cost event if this hook contains usage data
 	logCostDebug("hook event=%s instance=%s status=%s", payload.HookEventName, instanceID, status)

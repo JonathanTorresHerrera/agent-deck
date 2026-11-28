@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/asheshgoplani/agent-deck/internal/session"
+)
+
+// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01. The deck daemon's environment carried
+// CLAUDE_CONFIG_DIR for the Aida2 seat; an override launch named no account,
+// so the row was written with account "" while Claude ran (and wrote its
+// transcript) under Aida2. Every later reader — the rotator, the TUI, the
+// switch preflight — resolved the blank for itself and landed on claude-2.
+//
+// launchAccountFixture reproduces that host: global [claude].config_dir is
+// claude-2, both seats are configured, and a fake tmux on PATH means nothing
+// is ever spawned (the persisted row is what is under test).
+func launchAccountFixture(t *testing.T) (home, aida2 string) {
+	t.Helper()
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	aida2 = filepath.Join(home, "accounts", "Aida2")
+	claude2 := filepath.Join(home, "accounts", "claude-2")
+	configDir := filepath.Join(home, ".config", "agent-deck")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf("[claude]\nconfig_dir = %q\n\n[profiles.Aida2.claude]\nconfig_dir = %q\n\n[profiles.claude-2.claude]\nconfig_dir = %q\n", claude2, aida2, claude2)
+	if err := os.WriteFile(filepath.Join(configDir, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	fakeTmux := "#!/bin/sh\ncase \" $* \" in\n  *' has-session '*) exit 1 ;;\nesac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(fakeTmux), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Belt and braces: a claude that does nothing, ahead of any real one.
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return home, aida2
+}
+
+func launchedSessions(t *testing.T) []*session.Instance {
+	t.Helper()
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatalf("open storage: %v", err)
+	}
+	defer func() { _ = storage.Close() }()
+	sessions, err := storage.Load()
+	if err != nil {
+		t.Fatalf("load sessions: %v", err)
+	}
+	return sessions
+}
+
+func launchJSON(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("launch JSON: %v\n%s", err, stdout)
+	}
+	return out
+}
+
+func TestLaunchStampsTheResolvedAccountWhenNoneIsNamed(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", []string{"CLAUDE_CONFIG_DIR=" + aida2},
+		"launch", project, "-t", "account stamp", "-c", "claude", "--no-parent", "--no-wait", "--json")
+	if code != 0 {
+		t.Fatalf("launch exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	out := launchJSON(t, stdout)
+	if out["account"] != "Aida2" || out["account_source"] != "resolved:env" {
+		t.Fatalf("launch JSON account=%v account_source=%v, want Aida2 via resolved:env", out["account"], out["account_source"])
+	}
+	sessions := launchedSessions(t)
+	if len(sessions) != 1 || sessions[0].Account != "Aida2" {
+		t.Fatalf("persisted rows %d, account %q; want one row stamped Aida2", len(sessions), firstAccount(sessions))
+	}
+}
+
+func TestAddStampsTheResolvedAccountWhenNoneIsNamed(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", []string{"CLAUDE_CONFIG_DIR=" + aida2},
+		"add", project, "-t", "account stamp add", "-c", "claude", "--no-parent", "--json")
+	if code != 0 {
+		t.Fatalf("add exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if out := launchJSON(t, stdout); out["account"] != "Aida2" {
+		t.Fatalf("add JSON account=%v, want Aida2", out["account"])
+	}
+	sessions := launchedSessions(t)
+	if len(sessions) != 1 || sessions[0].Account != "Aida2" {
+		t.Fatalf("persisted rows %d, account %q; want one row stamped Aida2", len(sessions), firstAccount(sessions))
+	}
+}
+
+// A retry after a timed-out launch must return the session the first call
+// created — with its account — instead of creating a twin.
+func TestLaunchIdempotencyKeyReturnsTheOneSessionWithItsAccount(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"CLAUDE_CONFIG_DIR=" + aida2}
+	args := []string{"launch", project, "-t", "idempotent launch", "-c", "claude", "--no-parent", "--no-wait", "--json", "--idempotency-key", "wo-test-launch-1"}
+
+	firstOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code != 0 {
+		t.Fatalf("first launch exit %d\nstdout: %s\nstderr: %s", code, firstOut, stderr)
+	}
+	first := launchJSON(t, firstOut)
+	if first["replayed"] == true {
+		t.Fatalf("first launch reported a replay: %v", first)
+	}
+
+	secondOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code != 0 {
+		t.Fatalf("retry exit %d\nstdout: %s\nstderr: %s", code, secondOut, stderr)
+	}
+	second := launchJSON(t, secondOut)
+	if second["id"] != first["id"] || second["replayed"] != true || second["account"] != "Aida2" || second["idempotency_key"] != "wo-test-launch-1" {
+		t.Fatalf("retry = %v; want the first session %v replayed with account Aida2", second, first["id"])
+	}
+	sessions := launchedSessions(t)
+	if len(sessions) != 1 || sessions[0].LaunchIdempotencyKey != "wo-test-launch-1" || sessions[0].Account != "Aida2" {
+		t.Fatalf("rows %d (key %q, account %q); want exactly one keyed Aida2 row", len(sessions), firstKey(sessions), firstAccount(sessions))
+	}
+
+	// The same key for a different launch is a caller error, never a second row.
+	other := filepath.Join(home, "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherOut, otherErr, code := runAgentDeckEnv(t, home, "", env,
+		"launch", other, "-t", "idempotent launch", "-c", "claude", "--no-parent", "--no-wait", "--json", "--idempotency-key", "wo-test-launch-1")
+	if code == 0 || !strings.Contains(otherOut+otherErr, "idempotency key") {
+		t.Fatalf("reused key for another path: exit %d\nstdout: %s\nstderr: %s", code, otherOut, otherErr)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Fatalf("rows after a refused reuse = %d, want 1", n)
+	}
+}
+
+func TestLaunchIdempotencyKeyIsValidated(t *testing.T) {
+	home, _ := launchAccountFixture(t)
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil,
+		"launch", home, "-c", "shell", "--no-parent", "--no-wait", "--json", "--idempotency-key", "bad key with spaces")
+	if code == 0 || !strings.Contains(stdout+stderr, "idempotency key") {
+		t.Fatalf("invalid key accepted: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if n := len(launchedSessions(t)); n != 0 {
+		t.Fatalf("rows after an invalid key = %d, want 0", n)
+	}
+}
+
+func firstAccount(sessions []*session.Instance) string {
+	if len(sessions) == 0 {
+		return ""
+	}
+	return sessions[0].Account
+}
+
+func firstKey(sessions []*session.Instance) string {
+	if len(sessions) == 0 {
+		return ""
+	}
+	return sessions[0].LaunchIdempotencyKey
+}

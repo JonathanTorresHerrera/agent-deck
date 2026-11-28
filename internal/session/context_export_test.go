@@ -27,6 +27,7 @@ func TestContextExportClaudeRetainsExactSeededContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	inst := &Instance{Tool: "claude", ProjectPath: project, ClaudeSessionID: sid}
+	recordClaudeTestAccount(t, inst, config)
 
 	export, err := ExportClaudeContext(inst, 0)
 	if err != nil {
@@ -69,7 +70,9 @@ func TestContextExportRefusesClaudeWrongIdentityAndNewestFallback(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(dir, other+".jsonl"), []byte(`{"sessionId":"`+other+`"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := ExportClaudeContext(&Instance{Tool: "claude", ProjectPath: project, ClaudeSessionID: wanted}, 0)
+	inst := &Instance{Tool: "claude", ProjectPath: project, ClaudeSessionID: wanted}
+	recordClaudeTestAccount(t, inst, config)
+	_, err := ExportClaudeContext(inst, 0)
 	if err == nil {
 		t.Fatal("export selected a newest or neighbouring transcript")
 	}

@@ -35,6 +35,7 @@ func TestBuildClaudeToCodexHandoffPrompt_ReadsClaudeTranscript(t *testing.T) {
 		Tool:            "claude",
 		ClaudeSessionID: sessionID,
 	}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	prompt, info, err := BuildClaudeToCodexHandoffPrompt(inst, 32000)
 	if err != nil {
 		t.Fatalf("BuildClaudeToCodexHandoffPrompt: %v", err)
@@ -76,15 +77,18 @@ func TestBuildClaudeToCodexHandoffPrompt_UsesTheHostSpelledTranscriptUnderWSL(t 
 		t.Fatal(err)
 	}
 	inst := &Instance{Title: "wsl-handoff", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	prompt, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
 	if err != nil || !strings.Contains(prompt, "host spelling found me") {
 		t.Fatalf("host-spelled transcript: err=%v, prompt carries the transcript=%v", err, strings.Contains(prompt, "host spelling found me"))
 	}
 }
 
-// Outside WSL no host spelling exists, so a transcript filed under one is a differently encoded directory and is
-// refused rather than borrowed.
-func TestBuildClaudeToCodexHandoffPrompt_RejectsDifferentlyEncodedTranscript(t *testing.T) {
+// Outside WSL no host spelling exists, so a transcript filed under one is a differently encoded directory. Since
+// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 the exact ID inside the RECORDED account is evidence wherever Claude keyed it
+// (a session that moved into a worktree is re-keyed there), so it is found; a second real copy in the same account
+// is ambiguous and refused, and another account is never searched.
+func TestBuildClaudeToCodexHandoffPrompt_DifferentlyEncodedTranscriptIsFoundByExactIDInTheRecordedAccount(t *testing.T) {
 	claudeDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 	prev := hostSpellingsEnabled
@@ -102,9 +106,22 @@ func TestBuildClaudeToCodexHandoffPrompt_RejectsDifferentlyEncodedTranscript(t *
 		t.Fatal(err)
 	}
 	inst := &Instance{Title: "wsl-handoff", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
-	_, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
-	if err == nil || !strings.Contains(err.Error(), "no exact context artifact") {
-		t.Fatalf("differently encoded transcript error = %v, want exact-path refusal", err)
+	recordClaudeTestAccount(t, inst, claudeDir)
+	prompt, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
+	if err != nil || !strings.Contains(prompt, "WSL fallback found me") {
+		t.Fatalf("exact ID under another encoding in the recorded account: err=%v, prompt carries it=%v", err, strings.Contains(prompt, "WSL fallback found me"))
+	}
+
+	// A second real copy in the same account: refused as ambiguous, never guessed.
+	second := filepath.Join(claudeDir, "projects", "--elsewhere-home-user-proj")
+	if err := os.MkdirAll(second, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, sessionID+".jsonl"), []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("two real copies in one account: error = %v, want an ambiguity refusal", err)
 	}
 }
 
@@ -195,7 +212,9 @@ func TestBuildClaudeToCodexHandoffPrompt_RejectsForeignNativeIdentity(t *testing
 	if err := os.WriteFile(path, []byte(`{"sessionId":"foreign-session","type":"user","message":{"role":"user","content":"wrong identity"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := BuildClaudeToCodexHandoffPrompt(&Instance{Title: "foreign", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}, DefaultHandoffMaxChars)
+	inst := &Instance{Title: "foreign", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
+	_, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
 	if err == nil || !strings.Contains(err.Error(), "session identity mismatch") {
 		t.Fatalf("foreign native identity error = %v, want refusal", err)
 	}
@@ -217,7 +236,9 @@ func TestBuildClaudeToCodexHandoffPrompt_RejectsSymlinkedExactSource(t *testing.
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := BuildClaudeToCodexHandoffPrompt(&Instance{Title: "symlink", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}, DefaultHandoffMaxChars)
+	inst := &Instance{Title: "symlink", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
+	_, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
 	if err == nil || !strings.Contains(err.Error(), "unsafe exact Claude source path") {
 		t.Fatalf("symlink source error = %v, want refusal", err)
 	}
@@ -236,7 +257,9 @@ func TestBuildClaudeToCodexHandoffPrompt_RejectsMalformedNonTailRecord(t *testin
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := BuildClaudeToCodexHandoffPrompt(&Instance{Title: "malformed", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}, DefaultHandoffMaxChars)
+	inst := &Instance{Title: "malformed", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
+	_, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
 	if err == nil || !strings.Contains(err.Error(), "malformed JSONL record") {
 		t.Fatalf("malformed non-tail record error = %v, want refusal", err)
 	}
@@ -264,6 +287,7 @@ func TestBuildClaudeToCodexHandoffPrompt_TruncatesToTail(t *testing.T) {
 	}
 
 	inst := &Instance{Title: "trim-test", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	prompt, info, err := BuildClaudeToCodexHandoffPrompt(inst, 80)
 	if err != nil {
 		t.Fatalf("BuildClaudeToCodexHandoffPrompt: %v", err)
@@ -305,6 +329,7 @@ func TestBuildClaudeToCodexHandoffPrompt_ComplexClaudeContent(t *testing.T) {
 	}
 
 	inst := &Instance{Title: "complex-test", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	prompt, info, err := BuildClaudeToCodexHandoffPrompt(inst, 32000)
 	if err != nil {
 		t.Fatalf("BuildClaudeToCodexHandoffPrompt: %v", err)
@@ -354,6 +379,7 @@ func TestBuildClaudeToCodexHandoffPrompt_SkipsSidechainRecords(t *testing.T) {
 	}
 
 	inst := &Instance{Title: "sidechain-test", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	prompt, info, err := BuildClaudeToCodexHandoffPrompt(inst, 32000)
 	if err != nil {
 		t.Fatalf("BuildClaudeToCodexHandoffPrompt: %v", err)
@@ -389,6 +415,7 @@ func TestBuildClaudeToCodexHandoffPrompt_MaxCharsIsARealCeiling(t *testing.T) {
 	}
 
 	inst := &Instance{Title: "ceiling-test", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
+	recordClaudeTestAccount(t, inst, claudeDir)
 	maxChars := 500
 	prompt, info, err := BuildClaudeToCodexHandoffPrompt(inst, maxChars)
 	if err != nil {

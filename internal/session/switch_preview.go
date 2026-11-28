@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -395,6 +396,11 @@ func PreviewSwitchWithMaxBytesAndSnapshot(cfg *UserConfig, inst *Instance, targe
 	if capability == CapabilityNativeResume && preview.SourceSessionID != "" {
 		var artifactErr error
 		if IsClaudeCompatible(inst.Tool) {
+			if _, locateErr := locateExactClaudeSource(inst); errors.Is(locateErr, ErrClaudeSourceAccountBlank) {
+				// Not "maybe a fresh session": the record cannot say which seat holds it.
+				preview.Warnings = append(preview.Warnings, locateErr.Error())
+				return preview
+			}
 			_, artifactErr = uniqueRegularArtifact(claudeExactTranscriptCandidates(inst), preview.SourceSessionID+".jsonl")
 		} else if IsCodexCompatible(inst.Tool) {
 			var matches []string

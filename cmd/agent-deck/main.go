@@ -2576,6 +2576,13 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 
 	// Validate the selected slot before account-dependent loadout or registration.
 	newInstance.Account = selectedAccount
+	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: no Claude row is written with a blank
+	// account when the config dir it will run under is a configured account's.
+	addAccountSource, stampErr := stampCreationAccount(newInstance, *account)
+	if stampErr != nil {
+		out.Error(stampErr.Error(), ErrCodeInvalidOperation)
+		os.Exit(1)
+	}
 	if err := newInstance.ValidateAccount(); err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)
@@ -2817,6 +2824,7 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 		// the absence of any start-related field.
 		"started": false,
 	}
+	addAccountJSON(jsonData, newInstance, addAccountSource, "")
 	if sessionCommandInput != "" {
 		jsonData["command"] = sessionCommandInput
 		jsonData["resolved_command"] = newInstance.Command

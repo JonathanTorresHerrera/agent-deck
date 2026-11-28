@@ -106,6 +106,8 @@ func handleSession(profile string, args []string) {
 		handleSessionSet(profile, args[1:])
 	case "switch-account":
 		handleSessionSwitchAccount(profile, args[1:])
+	case "audit-accounts":
+		handleSessionAuditAccounts(profile, args[1:])
 	case "switch":
 		handleSessionSwitch(profile, args[1:])
 	case "switch-progress":
@@ -179,6 +181,7 @@ func printSessionHelp() {
 	fmt.Println("  set <id> <field> <value>  Update session property")
 	fmt.Println("  switch <id> --to-harness <harness> [--to-account <account>]  Switch account or create a confirmed fresh cross-harness target")
 	fmt.Println("  switch-account <id> <account>  Switch Claude account and migrate the conversation")
+	fmt.Println("  audit-accounts                 Read-only: list Claude sessions with a blank or mismatched account")
 	fmt.Println("  move <id> <path>        Move session to a new path (migrates Claude history)")
 	fmt.Println("  send <id> <message>     Send a message to a running session (--queue: never silently lost, see send-status; --image <path>)")
 	fmt.Println("  send-status <send-id>   State of a queued send: queued, typed, submitted, landed or failed")
@@ -2348,8 +2351,11 @@ func handleSessionSet(profile string, args []string) {
 	// #924 follow-up: the conversation follows the account. Capture the old
 	// account's config dir before SetField mutates resolution.
 	var preAccountConfigDir string
-	if field == session.FieldAccount && inst.Tool == "claude" {
-		preAccountConfigDir = session.GetClaudeConfigDirForInstance(inst)
+	if field == session.FieldAccount {
+		preAccountConfigDir = accountMigrationSourceDir(inst)
+		if inst.Tool == "claude" && strings.TrimSpace(inst.Account) == "" && !*jsonOutput && !quietMode {
+			fmt.Fprintln(os.Stderr, "Note: the session had no recorded account, so nothing is migrated (a blank account is never resolved from this process's config dir). This records the account the session already runs under; use `session switch-account` to move a conversation between accounts.")
+		}
 	}
 
 	// Delegate to session.SetField so CLI and TUI share validation. The

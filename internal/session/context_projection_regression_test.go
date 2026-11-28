@@ -27,7 +27,9 @@ func TestExportPortableContextProjectsBeforeReadableBudget(t *testing.T) {
 	if err := os.WriteFile(path, []byte(conversation), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	export, err := ExportPortableContext(&Instance{Tool: "claude", ProjectPath: project, ClaudeSessionID: sid}, ContextExportOptions{MaxBytes: 256})
+	inst := &Instance{Tool: "claude", ProjectPath: project, ClaudeSessionID: sid}
+	recordClaudeTestAccount(t, inst, config)
+	export, err := ExportPortableContext(inst, ContextExportOptions{MaxBytes: 256})
 	if err != nil {
 		t.Fatal(err)
 	}

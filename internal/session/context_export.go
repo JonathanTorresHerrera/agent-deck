@@ -151,7 +151,7 @@ func exportClaudeContext(inst *Instance, maxBytes int, portable bool) (*ContextE
 	if !inst.TranscriptIsResolvableLocally() {
 		return nil, fmt.Errorf("session %q is remote; transcript is not locally readable", inst.Title)
 	}
-	path, err := canonicalClaudeExactTranscriptPath(inst)
+	path, err := locateExactClaudeSource(inst)
 	if err != nil {
 		return nil, err
 	}
@@ -238,6 +238,12 @@ func exportPiContext(inst *Instance, sessionID string, maxBytes int, portable bo
 // project's exact-ID artifact into source evidence. All existing path
 // components are also required to be real directories/files; a symlinked
 // account/project/artifact path is refused rather than followed.
+//
+// Production callers use locateExactClaudeSource (claude_exact_source.go),
+// which refuses a blank account instead of resolving it from the reading
+// process's ambient config dir, honours Claude's own recorded transcript path
+// and finds a transcript re-keyed to another project dir of the SAME account.
+// This function remains the single-candidate spelling resolver.
 func canonicalClaudeExactTranscriptPath(inst *Instance) (string, error) {
 	if inst == nil {
 		return "", fmt.Errorf("Claude source instance is nil")
@@ -264,36 +270,16 @@ func canonicalClaudeExactTranscriptPath(inst *Instance) (string, error) {
 	if dir == "" {
 		return "", fmt.Errorf("source Claude config dir is empty")
 	}
-	workingDir := strings.TrimSpace(inst.EffectiveWorkingDir())
-	if workingDir == "" {
-		return "", fmt.Errorf("source Claude effective working directory is empty")
-	}
-	// claude.exe keys its project directory from the WINDOWS spelling of the launch cwd (D--Dev-Projects-x) while
-	// a WSL deck knows the same directory as /mnt/d/Dev_Projects/x (-mnt-d-Dev-Projects-x). Both spellings name
-	// one directory under one account, so trying the host spelling is not a search across accounts or projects:
-	// the first spelling whose transcript exists is the exact path, and the distro spelling stays the answer (and
-	// the callers' error) when neither exists. Before this, every switch-account of a Windows-launched Claude
-	// session failed on a missing source transcript (Jev rotation, 2026-10-01).
-	// Windows drive letters are case-insensitive and claude.exe spells them upper-case (D--...), while the mount keeps
-	// the lower-case letter (/mnt/d -> d:...): try the upper-case spelling first, then the mount spelling.
-	candidates := []string{workingDir}
-	for _, spelling := range hostPathSpellings(workingDir) {
-		if len(spelling) >= 2 && spelling[1] == ':' && spelling[0] >= 'a' && spelling[0] <= 'z' {
-			candidates = append(candidates, strings.ToUpper(spelling[:1])+spelling[1:])
-		}
-		candidates = append(candidates, spelling)
+	candidates, err := claudeExactCandidatePaths(inst, dir)
+	if err != nil {
+		return "", err
 	}
 	// The exact path is the first spelling whose transcript exists through REAL directories. The account sync
 	// bridges the distro spelling to the host spelling with a junction (projects/-mnt-d-x -> projects/D--x), and a
 	// symlinked component is refused below, so the bridged spelling must not win over the real one it points at.
 	var path string
 	var unsafe error
-	for i, spelling := range candidates {
-		encoded := ConvertToClaudeDirName(spelling)
-		if encoded == "" {
-			encoded = "-"
-		}
-		candidate := filepath.Join(dir, "projects", encoded, inst.ClaudeSessionID+".jsonl")
+	for i, candidate := range candidates {
 		if i == 0 {
 			path = candidate
 		}
@@ -317,11 +303,45 @@ func canonicalClaudeExactTranscriptPath(inst *Instance) (string, error) {
 	return path, nil
 }
 
+// claudeExactCandidatePaths spells, in priority order, the exact transcript
+// paths for inst's recorded working dir under one Claude config dir: the
+// distro spelling first, then the host spellings claude.exe keys by.
+func claudeExactCandidatePaths(inst *Instance, dir string) ([]string, error) {
+	workingDir := strings.TrimSpace(inst.EffectiveWorkingDir())
+	if workingDir == "" {
+		return nil, fmt.Errorf("source Claude effective working directory is empty")
+	}
+	// claude.exe keys its project directory from the WINDOWS spelling of the launch cwd (D--Dev-Projects-x) while
+	// a WSL deck knows the same directory as /mnt/d/Dev_Projects/x (-mnt-d-Dev-Projects-x). Both spellings name
+	// one directory under one account, so trying the host spelling is not a search across accounts or projects:
+	// the first spelling whose transcript exists is the exact path, and the distro spelling stays the answer (and
+	// the callers' error) when neither exists. Before this, every switch-account of a Windows-launched Claude
+	// session failed on a missing source transcript (Jev rotation, 2026-10-01).
+	// Windows drive letters are case-insensitive and claude.exe spells them upper-case (D--...), while the mount keeps
+	// the lower-case letter (/mnt/d -> d:...): try the upper-case spelling first, then the mount spelling.
+	candidates := []string{workingDir}
+	for _, spelling := range hostPathSpellings(workingDir) {
+		if len(spelling) >= 2 && spelling[1] == ':' && spelling[0] >= 'a' && spelling[0] <= 'z' {
+			candidates = append(candidates, strings.ToUpper(spelling[:1])+spelling[1:])
+		}
+		candidates = append(candidates, spelling)
+	}
+	paths := make([]string, 0, len(candidates))
+	for _, spelling := range candidates {
+		encoded := ConvertToClaudeDirName(spelling)
+		if encoded == "" {
+			encoded = "-"
+		}
+		paths = append(paths, filepath.Join(dir, "projects", encoded, inst.ClaudeSessionID+".jsonl"))
+	}
+	return paths, nil
+}
+
 // claudeExactTranscriptCandidates is retained for preview callers. It exposes
-// at most the canonical account-bound path; it never searches another account
-// or the raw ProjectPath as a fallback.
+// at most the one exact source locateExactClaudeSource proves; it never
+// searches another account or resolves a blank account from the ambient dir.
 func claudeExactTranscriptCandidates(inst *Instance) []string {
-	path, err := canonicalClaudeExactTranscriptPath(inst)
+	path, err := locateExactClaudeSource(inst)
 	if err != nil {
 		return nil
 	}
