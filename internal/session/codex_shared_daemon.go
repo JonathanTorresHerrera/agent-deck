@@ -104,6 +104,21 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 	return shared || strings.Contains(strings.ToLower(strings.Join(argv, " ")), "codex"), shared
 }
 
+// Intact argv can still name a launcher layout the executable-position rule
+// does not recognize. Exact daemon arguments then leave ownership unresolved:
+// do not admit its files as a pane's, or invent a confirmed daemon identity.
+func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
+	codex, shared = codexProcessArgvKind(argv)
+	if codex && !shared && codexExecutableArgvIndex(argv) < 0 {
+		for _, arg := range argv {
+			if arg == "app-server" || arg == "--managed-daemon" || strings.HasPrefix(arg, "--managed-daemon=") {
+				return false, false, errors.New("codex process probe: incomplete argv launcher identity")
+			}
+		}
+	}
+	return codex, shared, nil
+}
+
 // ps loses argument boundaries, including a launcher's script path when it
 // contains spaces. A package marker anywhere in that lossy text withholds
 // ownership; reconstructing only argv[0] from comm cannot repair argv[1].
@@ -133,8 +148,7 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 // prints. ps stays the fallback where /proc is unavailable.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		codex, shared = codexProcessArgvKind(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
-		return codex, shared, nil
+		return codexProcessIntactArgvKind(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}

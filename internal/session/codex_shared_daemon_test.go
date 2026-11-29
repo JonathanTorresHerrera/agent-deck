@@ -443,3 +443,80 @@ func TestCodexSharedDaemon_ResolvedPSExecutableKeepsOwnEvidence(t *testing.T) {
 	require.Equal(t, current, f.inst.LiveCodexThreadID())
 	require.Equal(t, old, f.inst.CodexSessionID, "identity observation must not mutate the stored binding")
 }
+
+func TestCodexProcessIntactArgvRefusesUnresolvedDaemonMarkers(t *testing.T) {
+	for _, marker := range []string{"app-server", "--managed-daemon", "--managed-daemon=1"} {
+		t.Run(marker, func(t *testing.T) {
+			codex, shared, err := codexProcessIntactArgvKind([]string{
+				"node", "--enable-source-maps", "/opt/tools/codex.js", marker,
+			})
+			require.EqualError(t, err, "codex process probe: incomplete argv launcher identity")
+			require.False(t, codex, "unresolved launcher files must not be admitted as pane-owned")
+			require.False(t, shared, "an incomplete probe must not invent a confirmed daemon identity")
+		})
+	}
+}
+
+func TestCodexProcessIntactArgvPreservesResolvedKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		argv          []string
+		codex, shared bool
+	}{
+		{"ordinary launcher after options", []string{"node", "--enable-source-maps", "/opt/tools/codex.js", "resume"}, true, false},
+		{"ordinary executable under app-server path", []string{"/opt/app-server/bin/codex", "resume"}, true, false},
+		{"ordinary script under app-server path", []string{"node", "--enable-source-maps", "/opt/app-server/tools/codex.js", "resume"}, true, false},
+		{"ordinary script under managed-daemon path", []string{"node", "--enable-source-maps", "/opt/--managed-daemon/tools/codex.js", "resume"}, true, false},
+		{"intact spaced daemon script", []string{"node", "/Users/First Middle Last/tools/codex.js", "app-server"}, true, true},
+		{"late package daemon", []string{"node", "--enable-source-maps", "/srv/packages/app-server-daemon/bin/server.js", "app-server"}, true, true},
+		{"other process", []string{"node", "--enable-source-maps", "/opt/tools/helper.js", "app-server"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessIntactArgvKind(tc.argv)
+			require.NoError(t, err)
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+		})
+	}
+}
+
+func TestCodexSharedDaemon_UnresolvedIntactLauncherCannotAdoptRider(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	host, rider := uniqueSID(t), uniqueSID(t)
+	f.rollout(t, host)
+	f.inst.CodexSessionID = host
+	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
+	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared, err := codexProcessIntactArgvKind([]string{
+			"node", "--enable-source-maps", "/opt/tools/codex.js", "app-server",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !codex {
+			return nil, nil
+		}
+		return []codexPaneProcess{{pid: 101, shared: shared}}, nil
+	}
+	fileReads := 0
+	codexProcessOpenFiles = func(pid int) ([]string, error) {
+		fileReads++
+		require.Equal(t, 101, pid)
+		return riderFiles, nil
+	}
+
+	paths, err := f.inst.openCodexProcessPaths()
+	require.EqualError(t, err, "codex process probe: incomplete argv launcher identity")
+	require.Empty(t, paths)
+	id, err := resolveCurrentCodexIdentity(f.inst, nil)
+	require.NoError(t, err, "the existing exact host binding remains usable")
+	require.Equal(t, host, id, "unresolved daemon arguments must not admit the rider rollout")
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	require.Empty(t, codexProcessHome(f.inst))
+	id, err = f.inst.queryCodexSessionFromHostProcFD()
+	require.EqualError(t, err, "codex process probe: incomplete argv launcher identity")
+	require.Empty(t, id)
+	require.Zero(t, fileReads, "an incomplete intact-argv probe must not read process files")
+	require.Equal(t, host, f.inst.CodexSessionID)
+}
