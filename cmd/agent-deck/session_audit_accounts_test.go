@@ -36,9 +36,16 @@ func TestSessionAuditAccountsListsBlankAndMismatchedSessionsReadOnly(t *testing.
 		{ID: "blank-1", Title: "blank seat", Tool: "claude", ProjectPath: "/mnt/d/Dev_Projects/hub", GroupPath: "Aida", ClaudeSessionID: blankSID, Status: session.StatusWaiting, CreatedAt: now},
 		{ID: "ok-1", Title: "recorded seat", Tool: "claude", ProjectPath: "/mnt/d/Dev_Projects/hub", GroupPath: "Aida", Account: "Aida2", ClaudeSessionID: okSID, Status: session.StatusWaiting, CreatedAt: now},
 	}
+	// blank-1 is a row written before WO-DECK-STAMP-ON-SAVE-01, when a save recorded no account. A save now stamps
+	// the account its config dir resolves to, so the legacy row is seeded while that dir is no account's home; the
+	// audit then runs with no ambient config dir, whatever the shell running the tests carries.
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "pre-stamp-home"))
+	session.ClearUserConfigCache()
 	if err := storage.SaveWithGroups(seed, nil); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	session.ClearUserConfigCache()
 	dir, err := session.GetProfileDir("ch_support_test")
 	if err != nil {
 		t.Fatal(err)

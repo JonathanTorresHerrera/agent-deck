@@ -451,6 +451,7 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	if s.db == nil {
 		return nil, fmt.Errorf("storage database not initialized")
 	}
+	s.stampNewClaudeAccounts(instances)
 	UpdateClaudeSessionsWithDedup(instances)
 	updates := make([]statedb.InstanceSnapshot, len(instances))
 	clearIntents := make([]bool, len(instances))
@@ -491,6 +492,46 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	s.finishGroupSave(groupBatch, result.Groups)
 	_ = s.db.Touch()
 	return result.Instances, nil
+}
+
+// stampNewClaudeAccounts records the account on each NEW Claude session that is
+// saved without one (WO-DECK-STAMP-ON-SAVE-01). Every creation path persists
+// through saveWithGroups: launch and add, the TUI dialog and its global-search
+// create, the web mutator, conductor setup and try. Only launch and add stamped
+// the account themselves (WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01). The others wrote
+// a blank row that every later reader resolved for itself: the TUI and the
+// rotator to [claude].config_dir, the creator to its own CLAUDE_CONFIG_DIR.
+//
+// New means this Storage never saved or loaded the instance (no storage
+// snapshot) and the database has no row with its id. A row that exists is
+// history and is never rewritten from today's environment; audit-accounts
+// reports it instead. Stamping never blocks a save: an account that cannot be
+// decided (no account owns the config dir, several do, or the config cannot be
+// read) leaves the row blank, as before. Called with s.mu held.
+func (s *Storage) stampNewClaudeAccounts(instances []*Instance) {
+	for _, inst := range instances {
+		if inst == nil || inst.storageSnapshot != nil || strings.TrimSpace(inst.Account) != "" || !IsClaudeCompatible(inst.Tool) {
+			continue
+		}
+		if exists, err := s.db.InstanceExists(inst.ID); err != nil || exists {
+			continue
+		}
+		stamp, err := StampResolvedClaudeAccount(inst)
+		switch {
+		case err != nil:
+			storageLog.Warn("account_stamp_failed", slog.String("instance", inst.ID), slog.String("error", err.Error()))
+		case stamp.Warning != "":
+			storageLog.Warn("account_not_stamped", slog.String("instance", inst.ID), slog.String("reason", stamp.Warning))
+		case stamp.Account != "":
+			storageLog.Info("account_stamped_on_save", slog.String("instance", inst.ID),
+				slog.String("account", stamp.Account), slog.String("source", stamp.Source))
+		default:
+			// No configured account's config_dir is the dir this session resolves to (a deck without account
+			// profiles, or a home outside them): nothing to record, said at info so a profile-less deck stays quiet.
+			storageLog.Info("account_not_stamped", slog.String("instance", inst.ID),
+				slog.String("reason", "no configured account's claude config_dir is "+stamp.ConfigDir))
+		}
+	}
 }
 
 // instanceStorageSnapshot belongs to the returned Instance, not to the Storage
