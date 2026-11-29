@@ -3960,6 +3960,26 @@ func codexProcFDProbeScript(procRoot string) string {
 	echo %q
 	exit 0
 }
+command -v tr >/dev/null 2>&1 || {
+	echo %q
+	exit 0
+}
+shared_codex() {
+	n=0
+	codex=0
+	while IFS= read -r arg; do
+		n=$((n + 1))
+		# Conservatively withhold any package marker in decoded argv.
+		case "$arg" in */app-server-daemon/*) return 0 ;; esac
+		if [ "$n" -le 2 ]; then
+			case "${arg##*/}" in *[cC][oO][dD][eE][xX]*) codex=1 ;; esac
+		fi
+		if [ "$codex" -eq 1 ] && [ "$n" -gt 1 ]; then
+			case "$arg" in app-server|--managed-daemon|--managed-daemon=*) return 0 ;; esac
+		fi
+	done
+	return 1
+}
 proc_root=%s
 saw_process=0
 incomplete=0
@@ -3970,6 +3990,15 @@ for p in "$proc_root"/[0-9]*; do
 	saw_process=1
 	if [ ! -d "$p" ]; then
 		incomplete=1
+		continue
+	fi
+	# Classify inside the container: a host PID classification cannot cover
+	# this scan. Missing/empty command evidence never admits that process's FDs.
+	if ! cmdline=$(tr '\000' '\n' 2>/dev/null < "$p/cmdline") || [ -z "$cmdline" ]; then
+		incomplete=1
+		continue
+	fi
+	if printf '%%s\n' "$cmdline" | shared_codex; then
 		continue
 	fi
 	d="$p/fd"
@@ -4000,6 +4029,7 @@ if [ "$incomplete" -ne 0 ]; then
 	echo %q
 fi`,
 		codexProbeMissingSentinel,
+		codexProbeIncompleteSentinel,
 		root,
 		codexProbeIncompleteSentinel,
 	)

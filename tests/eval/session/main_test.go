@@ -9,8 +9,8 @@ import (
 	"github.com/asheshgoplani/agent-deck/tests/eval/harness"
 )
 
-// Prepare the exact private CLI before m.Run starts the package test alarm;
-// the shared owner still releases its build directory on every return path.
+// Admit CI's externally prepared CLI before m.Run. Direct invocations may
+// build a package-private fallback; cleanup releases only that owned directory.
 func TestMain(m *testing.M) {
 	os.Exit(harness.RunPreparedTests(m.Run))
 }

@@ -3897,6 +3897,12 @@ func TestCodexProcFDProbeScriptCompleteness(t *testing.T) {
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
 	run := func(t *testing.T, root string) []byte {
 		t.Helper()
+		// These fixtures exercise FD completeness after a readable TUI argv.
+		if _, err := os.Stat(filepath.Join(root, "100")); err == nil {
+			if err := os.WriteFile(filepath.Join(root, "100", "cmdline"), []byte("codex\x00"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
 		if err != nil {
 			t.Fatalf("run procfd probe script: %v\n%s", err, out)

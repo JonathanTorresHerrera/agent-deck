@@ -14,8 +14,9 @@ import (
 
 const fixturePreparationTimeout = 3 * time.Minute
 
-// RunPreparedTests prepares the existing package-private CLI before m.Run starts
-// Go's test alarm. Preparation still consumes the unchanged workflow job budget.
+// RunPreparedTests admits CI's externally prepared CLI before m.Run. With no
+// supplied fixture, the private build fallback still consumes cmd/go's outer
+// watchdog; TestMain alone cannot give it an independent preparation budget.
 func RunPreparedTests(run func() int) int {
 	return runPreparedTests(buildAgentDeck, run, RemoveBuildArtifacts, os.Stderr)
 }

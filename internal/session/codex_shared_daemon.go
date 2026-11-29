@@ -100,6 +100,16 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 	return shared || strings.Contains(strings.ToLower(strings.Join(argv, " ")), "codex"), shared
 }
 
+// ps loses argument boundaries, including a launcher's script path when it
+// contains spaces. A package marker anywhere in that lossy text withholds
+// ownership; reconstructing only argv[0] from comm cannot repair argv[1].
+func codexProcessPSKind(comm, args string) (codex, shared bool) {
+	if strings.Contains(filepath.ToSlash(args), "/app-server-daemon/") {
+		return true, true
+	}
+	return codexProcessArgvKind(ArgvFromPS(comm, args))
+}
+
 // codexProcessKind reads a process's command line once and reports whether
 // it is a Codex process and whether it is the shared app-server daemon.
 //
@@ -121,7 +131,7 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}
 	args := strings.TrimSpace(string(argsOut))
-	codex, shared = codexProcessArgvKind(strings.Fields(args))
+	codex, shared = codexProcessPSKind("", args)
 	if shared {
 		return true, true, nil
 	}
@@ -132,7 +142,7 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 	// argv with spaces, and comm keeps that path whole.
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	comm, _ := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	codex, shared = codexProcessArgvKind(ArgvFromPS(string(comm), args))
+	codex, shared = codexProcessPSKind(string(comm), args)
 	return codex, shared, nil
 }
 

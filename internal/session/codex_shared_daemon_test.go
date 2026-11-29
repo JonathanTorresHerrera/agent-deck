@@ -288,10 +288,13 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"package daemon", "/srv/agents/packages/app-server-daemon/bin/app-server", "/srv/agents/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"package daemon with spaces", "/srv/Agent Home/packages/app-server-daemon/bin/app-server", "/srv/Agent Home/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"ordinary TUI", "/usr/bin/codex", "/usr/bin/codex resume", true, false},
+		{"launcher script path with spaces", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/.codex/packages/app-server-daemon/bin/server.js"`, true, true},
+		{"launcher with custom non-codex home", "/usr/bin/node", "/usr/bin/node /srv/Agent Home/packages/app-server-daemon/bin/server.js --listen unix://", true, true},
+		{"package marker without comm", "", "node /srv/Agent Home/packages/app-server-daemon/bin/server.js", true, true},
 		{"other process", "/usr/bin/sh", "/usr/bin/sh -c read", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			codex, shared := codexProcessArgvKind(ArgvFromPS(tc.comm, tc.args))
+			codex, shared := codexProcessPSKind(tc.comm, tc.args)
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 		})

@@ -24,7 +24,7 @@ func TestChainRequiresAppliedAnswerRecovery(t *testing.T) {
 		{"stop receipt is not answer recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			evidence := chainEvidence{lostAnswerAck: true}
+			evidence := chainEvidence{lostAnswerAck: true, observed: 2}
 			counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
 			evidence.receipt(tc.request, tc.response)
 			// Reproduce the original false-pass sequence: an applied Stop
@@ -42,13 +42,13 @@ func TestChainRequiresAppliedAnswerRecovery(t *testing.T) {
 
 func TestChainStillRequiresLostAckAndExactCounts(t *testing.T) {
 	counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
-	if (chainEvidence{answerApplied: true}).passed(counts) {
+	if (chainEvidence{answerApplied: true, observed: 2}).passed(counts) {
 		t.Fatal("accepted a chain without the lost Answer acknowledgment")
 	}
 	for operation, expected := range counts {
 		for _, delta := range []int{-1, 1} {
 			counts[operation] = expected + delta
-			if (chainEvidence{lostAnswerAck: true, answerApplied: true}).passed(counts) {
+			if (chainEvidence{lostAnswerAck: true, answerApplied: true, observed: 2}).passed(counts) {
 				t.Fatalf("accepted %s count %d", operation, counts[operation])
 			}
 			counts[operation] = expected
@@ -58,10 +58,22 @@ func TestChainStillRequiresLostAckAndExactCounts(t *testing.T) {
 
 func TestChainDoesNotFinishOnUnappliedStop(t *testing.T) {
 	for _, outcome := range []string{"refused", "indeterminate"} {
-		evidence := chainEvidence{lostAnswerAck: true, answerApplied: true}
+		evidence := chainEvidence{lostAnswerAck: true, answerApplied: true, observed: 2}
 		response := native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: outcome}}
 		if evidence.receipt(native.Request{Operation: "receipt"}, response) {
 			t.Fatalf("%s Stop receipt finished the chain", outcome)
+		}
+	}
+}
+
+// Preserve the exact request census while varying successfully delivered
+// observations: two refused observe exchanges must never yield a passing chain.
+func TestChainRequiresTwoDeliveredObservations(t *testing.T) {
+	counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
+	for _, observed := range []int{0, 1, 2, 3} {
+		evidence := chainEvidence{lostAnswerAck: true, answerApplied: true, observed: observed}
+		if got := evidence.passed(counts); got != (observed == 2) {
+			t.Fatalf("chain passed = %v with %d delivered observations", got, observed)
 		}
 	}
 }

@@ -157,6 +157,7 @@ func encode(response native.Response, request native.Request, source native.Sour
 type chainEvidence struct {
 	lostAnswerAck bool
 	answerApplied bool
+	observed      int
 }
 
 // A decoded refusal is a valid response, but cannot prove recovery of the
@@ -172,7 +173,7 @@ func (e *chainEvidence) receipt(request native.Request, response native.Response
 }
 
 func (e chainEvidence) passed(counts map[string]int) bool {
-	return e.lostAnswerAck && e.answerApplied && counts["answer"] == 1 && counts["stop"] == 1 && counts["receipt"] == 2 && counts["observe"] == 2
+	return e.lostAnswerAck && e.answerApplied && counts["answer"] == 1 && counts["stop"] == 1 && counts["receipt"] == 2 && counts["observe"] == 2 && e.observed == 2
 }
 
 func run() error {
@@ -272,6 +273,11 @@ func run() error {
 			}
 			if n, err := io.Copy(conn, bytes.NewReader(out)); err != nil || n != int64(len(out)) {
 				return false, closed
+			}
+			// Refused observe requests are valid protocol exchanges, but do
+			// not prove the expected observation reached the downstream peer.
+			if request.Operation == "observe" && response.Status == "observed" {
+				evidence.observed++
 			}
 			return evidence.receipt(request, response), nil
 		}()
