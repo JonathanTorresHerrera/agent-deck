@@ -317,18 +317,24 @@ func stepGroupView(w *widthRun) error {
 	// instance does not always open there (a release-gate run on g14 opened
 	// on backend), so put it there explicitly: Home, then wait for alpha's
 	// own preview.
+	cursorState := groupViewCursorDiagnostic("", false)
 	if err := w.s.waitFor(5*time.Second, func() (bool, error) {
+		cursorState = groupViewCursorDiagnostic("", false)
 		if _, err := w.s.exec("tmux", "send-keys", "-t", name, "Home"); err != nil {
 			return false, err
 		}
 		time.Sleep(80 * time.Millisecond)
 		pane, err := w.s.capturePane(name)
+		cursorState = groupViewCursorDiagnostic(pane, err == nil)
 		if err != nil {
 			return false, err
 		}
 		return strings.Contains(pane, "📁 alpha"), nil
 	}); err != nil {
-		return fmt.Errorf("group view cursor never reached alpha: %w", err)
+		// This scoped pane is removed on return; the generic retry logger
+		// captures the main pane. Retain closed state from the existing poll,
+		// with no extra command or added wait after its deadline.
+		return fmt.Errorf("group view cursor never reached alpha (%s): %w", cursorState, err)
 	}
 	var raw string
 	if err := w.s.waitFor(5*time.Second, func() (bool, error) {
@@ -651,14 +657,7 @@ func stepFork(w *widthRun) error {
 		if err != nil {
 			return false, err
 		}
-		if w.spec.width == 80 {
-			// The 24-line preview has no room to show the client's output.
-			return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-				strings.Contains(pane, "Status:  clean"), nil
-		}
-		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-			strings.Contains(pane, "Claude Code synthetic fixture") &&
-			!strings.Contains(pane, "Starting Claude session..."), nil
+		return forkPaneSettled(pane, w.spec.width), nil
 	}, 30*time.Second); err != nil {
 		return fmt.Errorf("forked client did not settle: %w", err)
 	}
