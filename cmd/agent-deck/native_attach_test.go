@@ -528,6 +528,8 @@ while True:
 			t.Fatal("latency detach hung")
 		}
 		terminal.Close()
+		// Retain the 30 chronological durations before sorting erases their order.
+		t.Logf("native-ssh-latency-order variant=%s samples=%v", label, samples)
 		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 		t.Logf("latency %s sorted=%v median=%v p95=%v max=%v", label, samples, samples[15], samples[28], samples[29])
 		return samples
