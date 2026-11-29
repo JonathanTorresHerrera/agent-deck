@@ -158,6 +158,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	modelID := fs.String("model", "", "Model ID/version to use for this session (claude, codex, gemini, opencode)")
 	effort := fs.String("effort", "", "Reasoning effort for this session (claude: low, medium, high, xhigh, max; codex: minimal, low, medium, high, xhigh, max, ultra)")
 	account := fs.String("account", "", "Named account slot (uses its per-tool config_dir; overrides AGENTDECK_ACCOUNT)")
+	idempotencyKey := fs.String("idempotency-key", "", "Caller key (1-128 of letters, digits, . _ : -): a retry with the same key returns the session this launch created, with its account, instead of creating a twin")
 	// Parity with `add` and the New Session dialog: sandbox, YOLO and the
 	// Claude Options rows.
 	sandbox := fs.Bool("sandbox", false, "Run session in Docker sandbox")
@@ -266,6 +267,13 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		out.Error(accountErr.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)
 	}
+	launchKey := strings.TrimSpace(*idempotencyKey)
+	if launchKey != "" {
+		if err := session.ValidateLaunchIdempotencyKey(launchKey); err != nil {
+			out.Error(err.Error(), ErrCodeInvalidOperation)
+			os.Exit(1)
+		}
+	}
 	sessionParent := mergeFlags(*parent, *parentShort)
 	if sessionParent != "" && *noParent {
 		out.Error("--parent and --no-parent cannot be used together", ErrCodeInvalidOperation)
@@ -347,6 +355,24 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		}
 	}
 	defer releaseLaunchRegistration()
+	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a caller that timed out retries with
+	// the same key. Under the registration lock, answer with the session the
+	// earlier call created (and its account) before any worktree or row is made.
+	// The retry is matched against what this call ASKS for, never against row
+	// fields that change after creation (path rewrites, prefixes, a record that
+	// followed the session into a worktree). The seat and model are left out on
+	// purpose: agent-deck-mcp's retry asks Jev again and can get another one, and
+	// refusing that retry would push the caller to a new key, which is the twin
+	// the key prevents. The replay reports the account the row runs under.
+	launchRequest := ""
+	if launchKey != "" {
+		launchRequest = session.LaunchRequestFingerprint(firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path,
+			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort),
+			initialMessage, *startupQuery, *resumeSession)
+		if replayKeyedLaunch(profile, launchKey, launchRequest, out) {
+			return
+		}
+	}
 	if _, err := session.ParseIdleTimeoutFlag(*idleTimeout); err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)
@@ -604,6 +630,15 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		newInstance.Command = sessionCommandResolved
 		newInstance.SubcommandPassthrough = sessionCommandIsPassthrough
 	}
+	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: no Claude row is written with a blank
+	// account when the config dir it will run under is a configured account's.
+	accountSource, stampErr := stampCreationAccount(newInstance, *account)
+	if stampErr != nil {
+		out.Error(stampErr.Error(), ErrCodeInvalidOperation)
+		os.Exit(1)
+	}
+	newInstance.LaunchIdempotencyKey = launchKey
+	newInstance.LaunchIdempotencyRequest = launchRequest
 	if err := newInstance.ValidateAccount(); err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)
@@ -818,6 +853,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 			"group":          newInstance.GroupPath,
 			"max_concurrent": maxC,
 		}
+		addAccountJSON(queuedJSON, newInstance, accountSource, launchKey)
 		addModelInfoJSON(queuedJSON, newInstance.LaunchModelInfo())
 		addEffortJSON(queuedJSON, newInstance)
 		addClaudeOptionsJSON(queuedJSON, newInstance)
@@ -981,6 +1017,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		"group":      newInstance.GroupPath,
 		"profile":    storage.Profile(),
 	}
+	addAccountJSON(jsonData, newInstance, accountSource, launchKey)
 	if sessionCommandInput != "" {
 		jsonData["command"] = sessionCommandInput
 		jsonData["resolved_command"] = newInstance.Command

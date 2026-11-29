@@ -284,6 +284,16 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if targetDir == "" {
 		return nil, fmt.Errorf("target Claude account %q has no resolved config dir", preview.TargetAccount)
 	}
+	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 review: refuse before anything is
+	// journaled or copied when the exact source is keyed to a dir the restarted
+	// session will not resume in (it would restart with an empty conversation).
+	if inst.ClaudeSessionID != "" {
+		if source, locateErr := locateExactClaudeSource(inst); locateErr == nil {
+			if err := claudeSourceResumesHere(inst, source); err != nil {
+				return nil, fmt.Errorf("exact source preflight failed: %w", err)
+			}
+		}
+	}
 
 	j := journal
 	if j == nil {
@@ -364,6 +374,13 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		finalExport, exportErr := ExportClaudeContext(inst, 0)
 		if exportErr != nil {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("final source export failed: %w", exportErr))
+		}
+		if err := claudeSourceResumesHere(inst, finalExport.Manifest.Artifact.Path); err != nil {
+			// Claude re-keyed the transcript after the early check. Restarting the
+			// source in its unchanged dir would open a fresh conversation over the
+			// original one (--resume finds nothing there), so leave it stopped.
+			return switchFailedAfterStop(journalPath, j, inst, false, fmt.Errorf(
+				"final source export: %w; the source was left stopped: restarting it in %s would open a fresh conversation, because its transcript is keyed elsewhere", err, inst.EffectiveWorkingDir()))
 		}
 		sourcePath, sourceHash = finalExport.Manifest.Artifact.Path, finalExport.Manifest.Artifact.SourceSHA256
 		j.SourcePath, j.SourceSHA256 = sourcePath, sourceHash

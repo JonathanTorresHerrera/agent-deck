@@ -276,6 +276,25 @@ type Instance struct {
 	// Claude Code integration
 	ClaudeSessionID  string    `json:"claude_session_id,omitempty"`
 	ClaudeDetectedAt time.Time `json:"claude_detected_at,omitempty"`
+	// ClaudeTranscriptPath and ClaudeTranscriptCwd are where Claude itself
+	// reported (in its hook payload) writing this session's transcript, and the
+	// cwd that transcript is keyed to. A session that moves into a worktree can
+	// be re-keyed there while ProjectPath still names the main checkout; the
+	// exact-source resolver uses this record inside the recorded account only
+	// (claude_transcript_record.go). Persisted in the tool_data extras zone by
+	// the hook-driven writer, never by full saves, so a stale snapshot cannot
+	// regress it.
+	ClaudeTranscriptPath string `json:"claude_transcript_path,omitempty"`
+	ClaudeTranscriptCwd  string `json:"claude_transcript_cwd,omitempty"`
+	// LaunchIdempotencyKey is the caller's key from `launch --idempotency-key`.
+	// It is written with the row's first insert, so a retry after a timed-out
+	// launch finds the session that call created instead of creating a twin
+	// (launch_idempotency.go). Persisted in the tool_data extras zone.
+	LaunchIdempotencyKey string `json:"launch_idempotency_key,omitempty"`
+	// LaunchIdempotencyRequest fingerprints what the keyed launch ASKED for
+	// (tool, path, branch, additional paths, title). A retry is matched against
+	// it, not against row fields that legitimately change after creation.
+	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
 	// claudeSessionIDsFromDiskScan records every conversation id this
 	// instance ever obtained from an mtime-based DISK SCAN rather than from a
 	// source identifying THIS session (own tmux env, own hook payload, an

@@ -82,9 +82,11 @@ func TestBuildClaudeToCodexHandoffPrompt_UsesTheHostSpelledTranscriptUnderWSL(t 
 	}
 }
 
-// Outside WSL no host spelling exists, so a transcript filed under one is a differently encoded directory and is
-// refused rather than borrowed.
-func TestBuildClaudeToCodexHandoffPrompt_RejectsDifferentlyEncodedTranscript(t *testing.T) {
+// Outside WSL no host spelling exists, so a transcript filed under one is a differently encoded directory. Since
+// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 the exact ID inside the session's own Claude home is evidence wherever Claude
+// keyed it (a session that moved into a worktree is re-keyed there), so it is found; a second real copy in the same
+// home is ambiguous and refused, and another account is never searched.
+func TestBuildClaudeToCodexHandoffPrompt_DifferentlyEncodedTranscriptIsFoundByExactIDInTheSameHome(t *testing.T) {
 	claudeDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 	prev := hostSpellingsEnabled
@@ -102,9 +104,21 @@ func TestBuildClaudeToCodexHandoffPrompt_RejectsDifferentlyEncodedTranscript(t *
 		t.Fatal(err)
 	}
 	inst := &Instance{Title: "wsl-handoff", ProjectPath: project, Tool: "claude", ClaudeSessionID: sessionID}
-	_, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
-	if err == nil || !strings.Contains(err.Error(), "no exact context artifact") {
-		t.Fatalf("differently encoded transcript error = %v, want exact-path refusal", err)
+	prompt, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars)
+	if err != nil || !strings.Contains(prompt, "WSL fallback found me") {
+		t.Fatalf("exact ID under another encoding in the same home: err=%v, prompt carries it=%v", err, strings.Contains(prompt, "WSL fallback found me"))
+	}
+
+	// A second real copy in the same home: refused as ambiguous, never guessed.
+	second := filepath.Join(claudeDir, "projects", "--elsewhere-home-user-proj")
+	if err := os.MkdirAll(second, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, sessionID+".jsonl"), []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := BuildClaudeToCodexHandoffPrompt(inst, DefaultHandoffMaxChars); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("two real copies in one home: error = %v, want an ambiguity refusal", err)
 	}
 }
 

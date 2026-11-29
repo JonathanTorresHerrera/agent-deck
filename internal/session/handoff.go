@@ -140,7 +140,7 @@ func claudeTranscriptPathIn(configDir string, inst *Instance, sessionID string) 
 // source data is an error; it must never borrow a matching ID from another
 // account.
 func locateExactHandoffTranscript(inst *Instance) (string, error) {
-	path, err := canonicalClaudeExactTranscriptPath(inst)
+	path, err := locateExactClaudeSource(inst)
 	if err != nil {
 		return "", err
 	}

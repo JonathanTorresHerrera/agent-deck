@@ -31,6 +31,8 @@
     	Group path (defaults to parent folder)
   -hint value
     	Durable hint key=value for recall (repeatable; e.g. --hint purpose="fix flaky auth test")
+  -idempotency-key string
+    	Caller key (1-128 of letters, digits, . _ : -): a retry with the same key returns the session this launch created, with its account, instead of creating a twin
   -idle-timeout string
     	Auto-stop session after this duration of no tmux output (Go duration: 30m, 1h, 24h). 0 or unset = disabled
   -inherit-group
