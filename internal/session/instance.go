@@ -3967,10 +3967,12 @@ command -v tr >/dev/null 2>&1 || {
 shared_codex() {
 	n=0
 	codex=0
+	daemon_marker=0
 	while IFS= read -r arg; do
 		n=$((n + 1))
 		# Conservatively withhold any package marker in decoded argv.
 		case "$arg" in */app-server-daemon/*) return 0 ;; esac
+		case "$arg" in app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1 ;; esac
 		if [ "$n" -le 2 ]; then
 			case "${arg##*/}" in *[cC][oO][dD][eE][xX]*) codex=1 ;; esac
 		fi
@@ -3978,6 +3980,11 @@ shared_codex() {
 			case "$arg" in app-server|--managed-daemon|--managed-daemon=*) return 0 ;; esac
 		fi
 	done
+	# An exact daemon marker cannot admit FDs when launcher options leave
+	# the executable unresolved. Keep this distinct from an ordinary TUI.
+	if [ "$codex" -eq 0 ] && [ "$daemon_marker" -eq 1 ]; then
+		return 2
+	fi
 	return 1
 }
 proc_root=%s
@@ -4000,6 +4007,12 @@ for p in "$proc_root"/[0-9]*; do
 	fi
 	if printf '%%s\n' "$cmdline" | shared_codex; then
 		continue
+	else
+		classification=$?
+		if [ "$classification" -ne 1 ]; then
+			incomplete=1
+			continue
+		fi
 	fi
 	d="$p/fd"
 	if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
