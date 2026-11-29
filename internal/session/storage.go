@@ -525,6 +525,11 @@ func (s *Storage) stampNewClaudeAccounts(instances []*Instance) {
 		case stamp.Account != "":
 			storageLog.Info("account_stamped_on_save", slog.String("instance", inst.ID),
 				slog.String("account", stamp.Account), slog.String("source", stamp.Source))
+		default:
+			// No configured account's config_dir is the dir this session resolves to (a deck without account
+			// profiles, or a home outside them): nothing to record, said at info so a profile-less deck stays quiet.
+			storageLog.Info("account_not_stamped", slog.String("instance", inst.ID),
+				slog.String("reason", "no configured account's claude config_dir is "+stamp.ConfigDir))
 		}
 	}
 }
