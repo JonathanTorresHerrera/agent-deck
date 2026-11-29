@@ -103,11 +103,17 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 // ps loses argument boundaries, including a launcher's script path when it
 // contains spaces. A package marker anywhere in that lossy text withholds
 // ownership; reconstructing only argv[0] from comm cannot repair argv[1].
-func codexProcessPSKind(comm, args string) (codex, shared bool) {
+// If daemon markers remain but the reconstructed argv cannot attribute them
+// to Codex, the probe is incomplete: its files must not become pane-owned.
+func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	if strings.Contains(filepath.ToSlash(args), "/app-server-daemon/") {
-		return true, true
+		return true, true, nil
 	}
-	return codexProcessArgvKind(ArgvFromPS(comm, args))
+	codex, shared = codexProcessArgvKind(ArgvFromPS(comm, args))
+	if codex && !shared && (strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon")) {
+		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
+	}
+	return codex, shared, nil
 }
 
 // codexProcessKind reads a process's command line once and reports whether
@@ -131,19 +137,18 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}
 	args := strings.TrimSpace(string(argsOut))
-	codex, shared = codexProcessPSKind("", args)
+	codex, shared, err = codexProcessPSKind("", args)
 	if shared {
 		return true, true, nil
 	}
 	if !strings.Contains(args, "app-server") && !strings.Contains(args, "--managed-daemon") {
-		return codex, false, nil
+		return codex, false, err
 	}
-	// Only a daemon whose executable path holds spaces gets here: ps joins
-	// argv with spaces, and comm keeps that path whole.
+	// comm can recover a spaced executable path, but not a launcher's script
+	// argument. Keep that latter ambiguity as an incomplete-probe error.
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	comm, _ := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	codex, shared = codexProcessPSKind(string(comm), args)
-	return codex, shared, nil
+	return codexProcessPSKind(string(comm), args)
 }
 
 // codexSharedDaemonEvidence picks, from the files a shared app-server daemon

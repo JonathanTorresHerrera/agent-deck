@@ -288,15 +288,96 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"package daemon", "/srv/agents/packages/app-server-daemon/bin/app-server", "/srv/agents/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"package daemon with spaces", "/srv/Agent Home/packages/app-server-daemon/bin/app-server", "/srv/Agent Home/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"ordinary TUI", "/usr/bin/codex", "/usr/bin/codex resume", true, false},
+		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
+		{"ordinary launcher TUI with spaced script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js resume", true, false},
+		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
 		{"launcher script path with spaces", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/.codex/packages/app-server-daemon/bin/server.js"`, true, true},
 		{"launcher with custom non-codex home", "/usr/bin/node", "/usr/bin/node /srv/Agent Home/packages/app-server-daemon/bin/server.js --listen unix://", true, true},
 		{"package marker without comm", "", "node /srv/Agent Home/packages/app-server-daemon/bin/server.js", true, true},
 		{"other process", "/usr/bin/sh", "/usr/bin/sh -c read", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			codex, shared := codexProcessPSKind(tc.comm, tc.args)
+			codex, shared, err := codexProcessPSKind(tc.comm, tc.args)
+			require.NoError(t, err)
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 		})
 	}
+}
+
+func TestCodexProcessKindFromPSRefusesAmbiguousLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm, args string
+	}{
+		{"unquoted script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server"},
+		{"quoted script", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/tools/codex.js" app-server`},
+		{"managed daemon flag", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js --managed-daemon"},
+		{"managed daemon value", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js --managed-daemon=1"},
+		{"missing comm", "", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessPSKind(tc.comm, tc.args)
+			require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			require.False(t, codex, "an incomplete probe must not admit pane-owned files")
+			require.False(t, shared, "lossy text must not manufacture a confirmed daemon identity")
+		})
+	}
+}
+
+func TestCodexProcessArgvKindPreservesIntactLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		argv          []string
+		codex, shared bool
+	}{
+		{"daemon", []string{"/usr/bin/node", "/Users/First Middle Last/tools/codex.js", "app-server"}, true, true},
+		{"managed daemon", []string{"/usr/bin/node", "/Users/First Middle Last/tools/codex.js", "--managed-daemon=1"}, true, true},
+		{"ordinary launcher TUI", []string{"/usr/bin/node", "/Users/First Middle Last/tools/codex.js", "resume"}, true, false},
+		{"other process", []string{"/usr/bin/node", "/Users/First Middle Last/tools/helper.js"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared := codexProcessArgvKind(tc.argv)
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+		})
+	}
+}
+
+func TestCodexSharedDaemon_AmbiguousPSLauncherCannotAdoptRider(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	host, rider := uniqueSID(t), uniqueSID(t)
+	f.rollout(t, host)
+	f.inst.CodexSessionID = host
+	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
+	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared, err := codexProcessPSKind("/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server")
+		if err != nil {
+			return nil, err
+		}
+		if !codex {
+			return nil, nil
+		}
+		return []codexPaneProcess{{pid: 101, shared: shared}}, nil
+	}
+	fileReads := 0
+	codexProcessOpenFiles = func(pid int) ([]string, error) {
+		fileReads++
+		require.Equal(t, 101, pid)
+		return riderFiles, nil
+	}
+
+	paths, err := f.inst.openCodexProcessPaths()
+	require.ErrorContains(t, err, "incomplete ps launcher arguments")
+	require.Empty(t, paths)
+	id, err := resolveCurrentCodexIdentity(f.inst, nil)
+	require.NoError(t, err, "the existing exact host binding remains usable")
+	require.Equal(t, host, id, "a lossy launcher probe must never adopt the rider rollout")
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	require.Empty(t, codexProcessHome(f.inst))
+	id, err = f.inst.queryCodexSessionFromHostProcFD()
+	require.ErrorContains(t, err, "incomplete ps launcher arguments")
+	require.Empty(t, id)
+	require.Zero(t, fileReads, "uncertain process files are not ownership evidence")
+	require.Equal(t, host, f.inst.CodexSessionID)
 }
