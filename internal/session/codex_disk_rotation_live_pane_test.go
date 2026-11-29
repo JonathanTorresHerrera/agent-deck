@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -38,8 +39,9 @@ func TestCodexDiskScan_DoesNotMoveABoundSessionWhileCodexRuns(t *testing.T) {
 	stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 200}}, nil)
 
 	id, err := resolveCurrentCodexIdentity(inst, nil)
-	require.NoError(t, err)
-	require.Equal(t, own, id, "a bound rider moved onto %s, a sibling's newer thread in the same project", sibling)
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id, "a bound rider must not resolve either its cached thread or unowned newer thread %s", sibling)
+	require.Equal(t, own, inst.CodexSessionID)
 
 	inst.UpdateCodexSession(nil)
 	require.Equal(t, own, inst.CodexSessionID)
@@ -77,8 +79,9 @@ func TestCodexDiskScan_RefusalIsLoggedOnce(t *testing.T) {
 
 	for range 3 {
 		id, err := resolveCurrentCodexIdentity(inst, nil)
-		require.NoError(t, err)
-		require.Equal(t, own, id)
+		require.ErrorContains(t, err, "uncertain Codex session ID")
+		require.Empty(t, id)
+		require.Equal(t, own, inst.CodexSessionID)
 	}
 	require.Equal(t, 1, countDiskMoveRefusals(t, sibling), "every status pass would log the same refusal")
 }
@@ -90,8 +93,9 @@ func TestCodexDiskScan_IncompleteProbeOfALivePaneDoesNotMove(t *testing.T) {
 
 	stubCodexPaneExists(t, true)
 	id, err := resolveCurrentCodexIdentity(inst, nil)
-	require.NoError(t, err)
-	require.Equal(t, own, id, "a pane whose process tree could not be read may still run Codex")
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id)
+	require.Equal(t, own, inst.CodexSessionID, "a pane whose process tree could not be read may still run Codex")
 
 	// No pane at all: nothing runs there, and the disk branch decides as before.
 	stubCodexPaneExists(t, false)
@@ -118,4 +122,53 @@ func TestCodexDiskScan_StillFollowsRotationWithoutCodexInThePane(t *testing.T) {
 	id, err := resolveCurrentCodexIdentity(inst, nil)
 	require.NoError(t, err)
 	require.Equal(t, newer, id, "with no Codex process in the pane the disk branch keeps following rotation")
+}
+
+func TestCodexDiskScan_KnownPeerDoesNotMakeCurrentBindingUncertain(t *testing.T) {
+	inst, own, sibling := riderWithNewerSibling(t)
+	stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 200}}, nil)
+
+	id, err := resolveCurrentCodexIdentity(inst, map[string]bool{sibling: true})
+	require.NoError(t, err)
+	require.Equal(t, own, id)
+}
+
+func TestCodexDiskScan_UncertainRiderSwitchDoesNotExportCachedThread(t *testing.T) {
+	inst, own, newer := riderWithNewerSibling(t)
+	// The same disk evidence can be the rider's own /new or a sibling's thread.
+	// Neither authorizes exporting the cached thread to another account.
+	stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 200}}, nil)
+	storage := newTestStorage(t)
+	require.NoError(t, storage.Save([]*Instance{inst}))
+	sourcePath := codexRolloutPathInHome(own, inst.ResolvedCodexHome())
+	sourceBefore, err := os.ReadFile(sourcePath)
+	require.NoError(t, err)
+	targetHome := filepath.Join(t.TempDir(), "work")
+	cfg := &UserConfig{Profiles: map[string]ProfileSettings{"work": {Codex: ProfileCodexSettings{ConfigDir: targetHome}}}}
+	oldRunning, oldStop, oldStart := nativeSwitchRunning, nativeSwitchStop, nativeSwitchStart
+	t.Cleanup(func() { nativeSwitchRunning, nativeSwitchStop, nativeSwitchStart = oldRunning, oldStop, oldStart })
+	starts, stops := 0, 0
+	nativeSwitchRunning = func(*Instance) bool { return true }
+	nativeSwitchStop = func(*Instance) error { stops++; return nil }
+	nativeSwitchStart = func(*Instance) error { starts++; return nil }
+
+	result, err := ExecuteHarnessSwitch(cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, Storage: storage})
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	if result != nil {
+		require.False(t, result.Committed)
+	}
+	require.Zero(t, starts)
+	require.Zero(t, stops)
+	require.Equal(t, own, inst.CodexSessionID, "must not adopt unowned newer thread %s", newer)
+	require.Empty(t, inst.Account)
+	rows, err := storage.Load()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, own, rows[0].CodexSessionID)
+	require.Empty(t, rows[0].Account)
+	sourceAfter, err := os.ReadFile(sourcePath)
+	require.NoError(t, err)
+	require.Equal(t, sourceBefore, sourceAfter)
+	_, err = os.Stat(filepath.Join(targetHome, "sessions"))
+	require.True(t, os.IsNotExist(err), "uncertain switch must not install a rollout")
 }

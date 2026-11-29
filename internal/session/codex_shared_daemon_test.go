@@ -245,13 +245,19 @@ func TestCodexProcessKindMarksTheSharedDaemon(t *testing.T) {
 	require.NoError(t, err)
 	start := func(args ...string) int {
 		cmd := &exec.Cmd{Path: sh, Args: args}
+		input, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = input.Close() })
 		require.NoError(t, cmd.Start())
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
 		return cmd.Process.Pid
 	}
-	daemon := start("codex", "-c", "sleep 300; :", "app-server")
-	tui := start("codex", "-c", "sleep 300; :", "resume")
-	other := start("sh", "-c", "sleep 300; :")
+	// read is a shell builtin: the held pipe preserves argv without spawning
+	// a sleep child that would outlive cleanup of the shell.
+	daemon := start("codex", "-c", "read -r _", "app-server")
+	tui := start("codex", "-c", "read -r _", "resume")
+	other := start("sh", "-c", "read -r _")
+	packageDaemon := start("/srv/agents/packages/app-server-daemon/releases/0.172.0/bin/app-server", "-c", "read -r _")
 	time.Sleep(50 * time.Millisecond)
 
 	for _, tc := range []struct {
@@ -262,10 +268,32 @@ func TestCodexProcessKindMarksTheSharedDaemon(t *testing.T) {
 		{"daemon", daemon, true, true},
 		{"tui", tui, true, false},
 		{"other", other, false, false},
+		{"package daemon without codex in argv", packageDaemon, true, true},
 	} {
 		codex, shared, err := codexProcessKind(tc.pid)
 		require.NoError(t, err, tc.name)
 		require.Equal(t, tc.codex, codex, tc.name)
 		require.Equal(t, tc.shared, shared, tc.name)
+		children, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", tc.pid, tc.pid))
+		require.NoError(t, err, tc.name)
+		require.Empty(t, strings.TrimSpace(string(children)), "classification helper must not leave child processes: %s", tc.name)
+	}
+}
+
+func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm, args string
+		codex, shared    bool
+	}{
+		{"package daemon", "/srv/agents/packages/app-server-daemon/bin/app-server", "/srv/agents/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
+		{"package daemon with spaces", "/srv/Agent Home/packages/app-server-daemon/bin/app-server", "/srv/Agent Home/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
+		{"ordinary TUI", "/usr/bin/codex", "/usr/bin/codex resume", true, false},
+		{"other process", "/usr/bin/sh", "/usr/bin/sh -c read", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared := codexProcessArgvKind(ArgvFromPS(tc.comm, tc.args))
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+		})
 	}
 }

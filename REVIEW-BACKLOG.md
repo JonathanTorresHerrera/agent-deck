@@ -1,6 +1,6 @@
 # Review backlog (fork)
 
-Each finding below was checked against the code and deferred. Every entry gives the reviewer leg that raised it and the verdict.
+Each finding below records the reviewer leg and its disposition. Historical deferrals remain visible; later corrections identify the source repair and its verification limits.
 
 ## PR #26: the shared app-server daemon vs the pane probes (WO-DECK-CODEX-DELIVERY-01 follow-up, 2026-11-26)
 
@@ -11,11 +11,17 @@ Each finding below was checked against the code and deferred. Every entry gives 
 
 ### Re-review of `fc8ebeca..2c590363` (the classifier fix cd8c7a3f and this file, 2026-11-27)
 
-Those two commits came after the PR review pass, so they got their own review: Codex only, one API pass (gpt-5.4-mini, escalated to gpt-5.5 on a HIGH, $0.24). Neither finding below needs a code change: every misreading it describes fails closed.
+Those two commits came after the PR review pass, so they got their own review: Codex only, one API pass (gpt-5.4-mini, escalated to gpt-5.5 on a HIGH, $0.24). Both were initially deferred as fail-closed. PR #29's later review corrected that assessment for the substring prefilter and disk branch.
 
 | Severity | Where | Finding | Leg | Verdict / next step |
 |---|---|---|---|---|
 | Low | `internal/session/codex_shared_daemon.go`, `IsCodexAppServerArgv`, the package-path loop | `argv[1]` counts as the daemon when it merely contains `/app-server-daemon/`, even as a data argument rather than the program a launcher runs. | Codex (HIGH in both passes) | **Real mechanism, overstated.** By design a process read as the daemon only loses trust: the pane probes stop treating its files as the pane's own and never move a binding on them. The notify writer routes by the thread's store binding instead of the inherited instance id, and drops the event for an unbound thread. Nothing misattributes. Only a process whose first argument is a path inside the daemon package triggers it; neither the deck nor Codex starts one. Next step, only if a real false positive appears: accept `argv[1]` only behind an interpreter (node and the like). |
-| Low | `codexProcessKind`, the `codex` substring prefilter | A daemon whose command line holds no `codex` at all is not a Codex process to the pane probes. That needs a custom CODEX_HOME without `codex` in its path and a binary not named `codex*`. | Codex (escalation, MEDIUM) | **Real, overstated, and older than this delta** (the Patch 53 prefilter). The probes then never read that daemon's files, so they cannot be trusted either: it fails closed. The notify writer has no prefilter and still classifies it as the daemon. Next step, if such an install appears: test `IsCodexAppServerArgv` before the prefilter. |
+| Low | `codexProcessKind`, the `codex` substring prefilter | A daemon whose command line holds no `codex` at all is not a Codex process to the pane probes. That needs a custom CODEX_HOME without `codex` in its path and a binary not named `codex*`. | Codex (escalation, MEDIUM); corrected by CodeRabbit PR #29 comments 4730851780/4730851787 | **Historical deferral corrected; source repaired.** Omitting daemon files fails closed only for process-file probes. If every process in the pane tree is unclassified and enumeration succeeds, `codexPaneMayRunCodex` returns false and the disk branch can move a bound pane onto a newer same-project sibling thread. A classified pane process prevents that move. Both `/proc` and `ps` paths now recognize `IsCodexAppServerArgv` before the substring fallback: the daemon counts as live Codex, so the disk move is refused. |
 
 Refuted: "the narrowed `ps` fallback can miss a daemon" (Codex routine pass, HIGH). `/app-server-daemon/` itself contains `app-server`, so every daemon marker passes the new guard and still reaches the `comm` re-read. Codex's own escalation pass refuted it too.
+
+## PR #29 current-head review (2026-11-29)
+
+CodeRabbit review 6102303545 covered base `a0f8013f` through `d7f4261c`, with all 23 changed paths explicitly selected. Its five findings are addressed in the source follow-up: applied Answer recovery is required before the qualification fixture reports success (4730851772); classifier test shells use a held-stdin builtin without child processes (4730851778); package daemons are recognized before substring filtering (4730851780); an unattributable newer live-pane rollout returns uncertainty instead of certifying a cached ID for account export/resume (4730851783); and the historical disk-branch claim above is corrected (4730851787). The existing binding remains intact when identity is uncertain. Focused regressions cover refused/indeterminate Answer recovery, unchanged count requirements, process classification and switch refusal before start/stop, target installation or registry identity changes.
+
+This records source repairs, not new CI or operational acceptance. TruffleHog 3.99.8 did not complete: the review reports exit 1 on `tests/eval/README.md`, `internal/nativeprovider/testdata/native-chain-proxy/main.go`, `cmd/agent-deck/testdata/goldens/help_session.golden`, and one unnamed file. This is an incomplete scanner result, not a clean scan or a reported secret. Existing configuration warnings also remain. Historical native latency, Eval timeout, apt setup and built-in rest-shard retry observations are retained separately; this follow-up does not establish their causes or activate a provider.

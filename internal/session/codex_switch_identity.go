@@ -12,7 +12,8 @@ import (
 
 // resolveCurrentCodexIdentity never ranks unrelated conversations by mtime.
 // A live process-owned user thread wins; otherwise exactly one newer user
-// rollout in this launch's cwd/home may advance the cached binding. Subagents,
+// rollout in this launch's cwd/home may advance an unbound or non-live pane.
+// A newer rollout without ownership evidence leaves a bound live pane uncertain. Subagents,
 // exec/title threads, peer-owned IDs and copied historical files cannot bind.
 func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (string, error) {
 	if inst == nil || !inst.CodexRolloutIsResolvableLocally() {
@@ -83,6 +84,9 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 			return candidates[0], nil
 		}
 		noteCodexDiskMoveRefused(inst, candidates[0])
+		// Retaining the cached binding is safe for status, but it does not
+		// establish which thread an account switch may export or resume.
+		return "", fmt.Errorf("uncertain Codex session ID: live pane has a newer rollout without process-owned evidence; refusing to guess")
 	}
 	if inst.CodexSessionID != "" {
 		path := codexRolloutPathInHome(inst.CodexSessionID, home)

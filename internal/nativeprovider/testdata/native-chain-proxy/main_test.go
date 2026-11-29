@@ -1,0 +1,67 @@
+//go:build linux
+
+package main
+
+import (
+	"testing"
+
+	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
+)
+
+func TestChainRequiresAppliedAnswerRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		request  native.Request
+		response native.Response
+		passed   bool
+	}{
+		{"applied recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, true},
+		{"receipt conflict", native.Request{Operation: "receipt"}, native.Response{Status: "refused", Code: "receipt_conflict"}, false},
+		{"refused answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "refused"}}, false},
+		{"indeterminate answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "indeterminate"}}, false},
+		{"missing receipt", native.Request{Operation: "receipt"}, native.Response{Status: "receipt"}, false},
+		{"direct answer is not recovery", native.Request{Operation: "answer"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, false},
+		{"stop receipt is not answer recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := chainEvidence{lostAnswerAck: true}
+			counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
+			evidence.receipt(tc.request, tc.response)
+			// Reproduce the original false-pass sequence: an applied Stop
+			// follows the Answer lookup, with every original count satisfied.
+			stop := native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}
+			if !evidence.receipt(native.Request{Operation: "receipt"}, stop) {
+				t.Fatal("applied Stop receipt did not finish the sequence")
+			}
+			if got := evidence.passed(counts); got != tc.passed {
+				t.Fatalf("chain passed = %v, want %v", got, tc.passed)
+			}
+		})
+	}
+}
+
+func TestChainStillRequiresLostAckAndExactCounts(t *testing.T) {
+	counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
+	if (chainEvidence{answerApplied: true}).passed(counts) {
+		t.Fatal("accepted a chain without the lost Answer acknowledgment")
+	}
+	for operation, expected := range counts {
+		for _, delta := range []int{-1, 1} {
+			counts[operation] = expected + delta
+			if (chainEvidence{lostAnswerAck: true, answerApplied: true}).passed(counts) {
+				t.Fatalf("accepted %s count %d", operation, counts[operation])
+			}
+			counts[operation] = expected
+		}
+	}
+}
+
+func TestChainDoesNotFinishOnUnappliedStop(t *testing.T) {
+	for _, outcome := range []string{"refused", "indeterminate"} {
+		evidence := chainEvidence{lostAnswerAck: true, answerApplied: true}
+		response := native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: outcome}}
+		if evidence.receipt(native.Request{Operation: "receipt"}, response) {
+			t.Fatalf("%s Stop receipt finished the chain", outcome)
+		}
+	}
+}

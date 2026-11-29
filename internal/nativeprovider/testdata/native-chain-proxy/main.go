@@ -154,6 +154,27 @@ func encode(response native.Response, request native.Request, source native.Sour
 	return native.Frame(body)
 }
 
+type chainEvidence struct {
+	lostAnswerAck bool
+	answerApplied bool
+}
+
+// A decoded refusal is a valid response, but cannot prove recovery of the
+// lost Answer. Record only applied receipts read back by a receipt request.
+func (e *chainEvidence) receipt(request native.Request, response native.Response) bool {
+	if request.Operation != "receipt" || response.Status != "receipt" || response.Receipt == nil || response.Receipt.Outcome != "applied" {
+		return false
+	}
+	if response.Receipt.Operation == "answer" {
+		e.answerApplied = true
+	}
+	return response.Receipt.Operation == "stop"
+}
+
+func (e chainEvidence) passed(counts map[string]int) bool {
+	return e.lostAnswerAck && e.answerApplied && counts["answer"] == 1 && counts["stop"] == 1 && counts["receipt"] == 2 && counts["observe"] == 2
+}
+
 func run() error {
 	var admitted admission
 	var ready readiness
@@ -194,7 +215,7 @@ func run() error {
 	}
 	originals := map[string]native.Request{}
 	counts := map[string]int{"observe": 0, "answer": 0, "receipt": 0, "stop": 0}
-	lost := false
+	evidence := chainEvidence{}
 	for number := 0; number < 16; number++ {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -236,8 +257,8 @@ func run() error {
 			}
 			response, err := proxy.Exchange(context.Background(), request, original)
 			if err != nil {
-				if request.Operation == "answer" && !lost && errors.Is(err, native.ErrUncertain) {
-					lost = true
+				if request.Operation == "answer" && !evidence.lostAnswerAck && errors.Is(err, native.ErrUncertain) {
+					evidence.lostAnswerAck = true
 					return false, nil // Preserve the real native lost acknowledgment. Never retry.
 				}
 				return false, closed
@@ -252,14 +273,13 @@ func run() error {
 			if n, err := io.Copy(conn, bytes.NewReader(out)); err != nil || n != int64(len(out)) {
 				return false, closed
 			}
-			return request.Operation == "receipt" && response.Status == "receipt" && response.Receipt != nil &&
-				response.Receipt.Operation == "stop" && response.Receipt.Outcome == "applied", nil
+			return evidence.receipt(request, response), nil
 		}()
 		if err != nil {
 			return closed
 		}
 		if done {
-			if !lost || counts["answer"] != 1 || counts["stop"] != 1 || counts["receipt"] != 2 || counts["observe"] != 2 {
+			if !evidence.passed(counts) {
 				return closed
 			}
 			return publish("proxy-result.json", map[string]any{"protocol": protocol, "passed": true, "requests": counts,

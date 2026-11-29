@@ -165,6 +165,8 @@ jobs:
         run: |
           if [ "${{ matrix.shard.packages }}" = "REST" ]; then
             pkgs=$(go list ./... | grep -vE '/cmd/|/internal/session|/internal/ui|/internal/web|/tests/' | tr '\n' ' ')
+            # Go's ./... excludes testdata; run the pure chain-receipt regression here.
+            pkgs="$pkgs ./internal/nativeprovider/testdata/native-chain-proxy"
           elif [ "${{ matrix.shard.packages }}" = "PROOF" ]; then
             pkgs="PROOF"
           else

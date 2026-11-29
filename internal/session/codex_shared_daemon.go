@@ -94,6 +94,12 @@ func openFilesOfProcess(pid int) ([]string, error) {
 	return procfdOpenVnodePaths(pid)
 }
 
+// Package daemons need not contain "codex" in either their home or binary name.
+func codexProcessArgvKind(argv []string) (codex, shared bool) {
+	shared = IsCodexAppServerArgv(argv)
+	return shared || strings.Contains(strings.ToLower(strings.Join(argv, " ")), "codex"), shared
+}
+
 // codexProcessKind reads a process's command line once and reports whether
 // it is a Codex process and whether it is the shared app-server daemon.
 //
@@ -104,11 +110,8 @@ func openFilesOfProcess(pid int) ([]string, error) {
 // prints. ps stays the fallback where /proc is unavailable.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		codex = strings.Contains(strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " ")), "codex")
-		if !codex {
-			return false, false, nil
-		}
-		return true, IsCodexAppServerArgv(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")), nil
+		codex, shared = codexProcessArgvKind(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
+		return codex, shared, nil
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}
@@ -118,20 +121,19 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}
 	args := strings.TrimSpace(string(argsOut))
-	if !strings.Contains(strings.ToLower(args), "codex") {
-		return false, false, nil
-	}
-	if IsCodexAppServerArgv(strings.Fields(args)) {
+	codex, shared = codexProcessArgvKind(strings.Fields(args))
+	if shared {
 		return true, true, nil
 	}
 	if !strings.Contains(args, "app-server") && !strings.Contains(args, "--managed-daemon") {
-		return true, false, nil
+		return codex, false, nil
 	}
 	// Only a daemon whose executable path holds spaces gets here: ps joins
 	// argv with spaces, and comm keeps that path whole.
 	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
 	comm, _ := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	return true, IsCodexAppServerArgv(ArgvFromPS(string(comm), args)), nil
+	codex, shared = codexProcessArgvKind(ArgvFromPS(string(comm), args))
+	return codex, shared, nil
 }
 
 // codexSharedDaemonEvidence picks, from the files a shared app-server daemon
