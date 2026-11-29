@@ -26,23 +26,16 @@ import (
 // managed app-server-daemon package, whatever its name, or a Codex binary run
 // as `codex app-server ...` or with --managed-daemon. Any one marker is
 // enough; a daemon that carried none would read as a pane, so they are
-// deliberately redundant. Unlike a pane process, the daemon may also sit
-// second, behind a launcher such as node: reading a process as the daemon
-// only ever withholds trust from what it holds, so erring this way fails
-// closed.
+// deliberately redundant. A package marker can follow launcher options:
+// reading a process as the daemon only ever withholds trust from what it
+// holds, so erring this way fails closed.
 func IsCodexAppServerArgv(argv []string) bool {
-	for i := 0; i < len(argv) && i < 2; i++ {
-		if strings.Contains(filepath.ToSlash(argv[i]), "/app-server-daemon/") {
+	for _, arg := range argv {
+		if strings.Contains(filepath.ToSlash(arg), "/app-server-daemon/") {
 			return true
 		}
 	}
-	k := -1
-	for i := 0; i < len(argv) && i < 2; i++ {
-		if strings.Contains(strings.ToLower(filepath.Base(argv[i])), "codex") {
-			k = i
-			break
-		}
-	}
+	k := codexExecutableArgvIndex(argv)
 	if k < 0 {
 		return false
 	}
@@ -52,6 +45,17 @@ func IsCodexAppServerArgv(argv []string) bool {
 		}
 	}
 	return false
+}
+
+// Keep the existing executable-position rule for non-package processes:
+// Codex itself, or its intact script immediately behind a launcher.
+func codexExecutableArgvIndex(argv []string) int {
+	for i := 0; i < len(argv) && i < 2; i++ {
+		if strings.Contains(strings.ToLower(filepath.Base(argv[i])), "codex") {
+			return i
+		}
+	}
+	return -1
 }
 
 // ArgvFromPS rebuilds argv from ps output. ps joins arguments with spaces, so
@@ -103,14 +107,17 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 // ps loses argument boundaries, including a launcher's script path when it
 // contains spaces. A package marker anywhere in that lossy text withholds
 // ownership; reconstructing only argv[0] from comm cannot repair argv[1].
-// If daemon markers remain but the reconstructed argv cannot attribute them
-// to Codex, the probe is incomplete: its files must not become pane-owned.
+// If daemon markers remain but the reconstructed argv cannot identify the
+// Codex executable, the probe is incomplete: its files must not become
+// pane-owned. An identified executable's directory name is not a daemon flag.
 func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	if strings.Contains(filepath.ToSlash(args), "/app-server-daemon/") {
 		return true, true, nil
 	}
-	codex, shared = codexProcessArgvKind(ArgvFromPS(comm, args))
-	if codex && !shared && (strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon")) {
+	argv := ArgvFromPS(comm, args)
+	codex, shared = codexProcessArgvKind(argv)
+	if codex && !shared && codexExecutableArgvIndex(argv) < 0 &&
+		(strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon")) {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
 	return codex, shared, nil

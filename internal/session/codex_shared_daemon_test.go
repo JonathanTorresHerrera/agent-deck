@@ -227,6 +227,8 @@ func TestIsCodexAppServerArgv(t *testing.T) {
 		{"daemon helper", []string{pkg + "codex-code-mode-host", "--listen", "grpc+stdio://"}, true},
 		{"package binary not named codex", []string{pkg + "app-server", "--listen", "unix://"}, true},
 		{"behind a launcher", []string{"/usr/bin/node", pkg + "server.js"}, true},
+		{"behind launcher options", []string{"node", "--enable-source-maps", "/home/u/.codex/packages/app-server-daemon/bin/server.js", "app-server"}, true},
+		{"later package marker without codex text", []string{"node", "--enable-source-maps", "/srv/agents/packages/app-server-daemon/bin/server.js"}, true},
 		{"another install run as app-server", []string{"/opt/bin/codex", "app-server"}, true},
 		{"managed daemon flag", []string{"/opt/bin/codex", "serve", "--managed-daemon=1"}, true},
 		{"tui", []string{"/opt/bin/codex", "--yolo", "resume", "01b0"}, false},
@@ -288,6 +290,9 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"package daemon", "/srv/agents/packages/app-server-daemon/bin/app-server", "/srv/agents/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"package daemon with spaces", "/srv/Agent Home/packages/app-server-daemon/bin/app-server", "/srv/Agent Home/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"ordinary TUI", "/usr/bin/codex", "/usr/bin/codex resume", true, false},
+		{"ordinary TUI under app-server path", "/opt/app-server/bin/codex", "/opt/app-server/bin/codex resume 01b0", true, false},
+		{"ordinary launcher TUI under app-server path", "/usr/bin/node", "/usr/bin/node /opt/app-server/tools/codex.js resume 01b0", true, false},
+		{"ordinary TUI under managed-daemon path", "/opt/--managed-daemon/bin/codex", "/opt/--managed-daemon/bin/codex resume 01b0", true, false},
 		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
 		{"ordinary launcher TUI with spaced script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js resume", true, false},
 		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
@@ -380,4 +385,61 @@ func TestCodexSharedDaemon_AmbiguousPSLauncherCannotAdoptRider(t *testing.T) {
 	require.Empty(t, id)
 	require.Zero(t, fileReads, "uncertain process files are not ownership evidence")
 	require.Equal(t, host, f.inst.CodexSessionID)
+}
+
+func TestCodexSharedDaemon_LatePackageMarkerCannotAdoptRider(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	host, rider := uniqueSID(t), uniqueSID(t)
+	f.rollout(t, host)
+	f.inst.CodexSessionID = host
+	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
+	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared := codexProcessArgvKind([]string{
+			"node", "--enable-source-maps", "/home/u/.codex/packages/app-server-daemon/bin/server.js", "app-server",
+		})
+		if !codex {
+			return nil, nil
+		}
+		return []codexPaneProcess{{pid: 101, shared: shared}}, nil
+	}
+
+	paths, err := f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Empty(t, paths, "a late package marker must not turn shared rider files into pane-owned evidence")
+	id, err := resolveCurrentCodexIdentity(f.inst, nil)
+	require.NoError(t, err)
+	require.Equal(t, host, id)
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	require.Equal(t, host, f.inst.CodexSessionID)
+}
+
+func TestCodexSharedDaemon_ResolvedPSExecutableKeepsOwnEvidence(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	old, current := uniqueSID(t), uniqueSID(t)
+	f.rollout(t, old)
+	f.inst.CodexSessionID = old
+	// Both rollouts predate the launch window; only actual process ownership
+	// may select current rather than retaining the cached old binding.
+	currentFiles := []string{f.rollout(t, current), f.lock(current)}
+	stubCodexPaneProcesses(t, nil, map[int][]string{101: currentFiles})
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared, err := codexProcessPSKind("/opt/app-server/bin/codex", "/opt/app-server/bin/codex resume "+current)
+		if err != nil {
+			return nil, err
+		}
+		if !codex {
+			return nil, nil
+		}
+		return []codexPaneProcess{{pid: 101, shared: shared}}, nil
+	}
+
+	paths, err := f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, currentFiles, paths)
+	id, err := resolveCurrentCodexIdentity(f.inst, nil)
+	require.NoError(t, err)
+	require.Equal(t, current, id, "a resolved TUI's install directory must not hide its own conversation")
+	require.Equal(t, current, f.inst.LiveCodexThreadID())
+	require.Equal(t, old, f.inst.CodexSessionID, "identity observation must not mutate the stored binding")
 }
