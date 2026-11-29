@@ -38,7 +38,10 @@ func launchAccountFixture(t *testing.T) (home, aida2 string) {
 		t.Fatal(err)
 	}
 	binDir := t.TempDir()
-	fakeTmux := "#!/bin/sh\ncase \" $* \" in\n  *' has-session '*) exit 1 ;;\nesac\nexit 0\n"
+	// has-session fails (no session is alive) until a test marks the launched
+	// sessions alive with markLaunchedSessionsAlive.
+	fakeTmux := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in\n  *' has-session '*) [ -f %q ] && exit 0; exit 1 ;;\nesac\nexit 0\n",
+		filepath.Join(home, ".fake-tmux-alive"))
 	if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(fakeTmux), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +51,15 @@ func launchAccountFixture(t *testing.T) (home, aida2 string) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return home, aida2
+}
+
+// markLaunchedSessionsAlive makes the fixture's tmux answer has-session for
+// every session, as a real tmux does after a launch that got as far as Start().
+func markLaunchedSessionsAlive(t *testing.T, home string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, ".fake-tmux-alive"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func launchedSessions(t *testing.T) []*session.Instance {
@@ -135,6 +147,7 @@ func TestLaunchIdempotencyKeyReturnsTheOneSessionWithItsAccount(t *testing.T) {
 	if first["replayed"] == true {
 		t.Fatalf("first launch reported a replay: %v", first)
 	}
+	markLaunchedSessionsAlive(t, home)
 
 	secondOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
 	if code != 0 {
@@ -199,6 +212,7 @@ func TestLaunchIdempotencyKeyReplaysAfterTheRecordMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = storage.Close()
+	markLaunchedSessionsAlive(t, home)
 
 	secondOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
 	if code != 0 {
@@ -207,6 +221,41 @@ func TestLaunchIdempotencyKeyReplaysAfterTheRecordMoved(t *testing.T) {
 	second := launchJSON(t, secondOut)
 	if second["id"] != first["id"] || second["replayed"] != true {
 		t.Fatalf("retry = %v; want the first session %v replayed", second, first["id"])
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Fatalf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// Review finding (MCP #61, Major 1): the keyed row is inserted before Start().
+// A launch that dies in between (Start() fails, or the caller's 60 s timeout
+// kills it) leaves a row with no tmux session. Answering its retry with that
+// row as a success would have the caller type its brief into nothing; before
+// the key existed the retry got an honest "already exists" error.
+func TestLaunchIdempotencyKeyRefusesASessionThatIsNotRunning(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"CLAUDE_CONFIG_DIR=" + aida2}
+	args := []string{"launch", project, "-t", "never started", "-c", "claude", "--no-parent", "--no-wait", "--json", "--idempotency-key", "wo-dead-1"}
+	firstOut, stderr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code != 0 {
+		t.Fatalf("first launch exit %d\nstdout: %s\nstderr: %s", code, firstOut, stderr)
+	}
+	id, _ := launchJSON(t, firstOut)["id"].(string)
+
+	// The fixture's tmux has no session for it: the launch did not survive.
+	retryOut, retryErr, code := runAgentDeckEnv(t, home, "", env, args...)
+	if code == 0 {
+		t.Fatalf("the retry for a session with no tmux session was answered as a success:\n%s", retryOut)
+	}
+	msg := retryOut + retryErr
+	for _, want := range []string{"idempotency key wo-dead-1", id, "not running", "agent-deck session start " + id} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("refusal must contain %q:\n%s", want, msg)
+		}
 	}
 	if n := len(launchedSessions(t)); n != 1 {
 		t.Fatalf("rows = %d, want 1 (no twin)", n)

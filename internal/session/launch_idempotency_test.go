@@ -55,6 +55,21 @@ func TestLaunchIdempotencyKeyPersistsWithTheRow(t *testing.T) {
 	}
 }
 
+// Review finding (MCP #61, scenario B): agent-deck-mcp frees a key after 24 h
+// (IDEMPOTENCY_TTL_MS). A deck that matched keys forever answered that freed
+// key with the old session, so the MCP typed a new brief into it.
+func TestFindLaunchByIdempotencyKeyIgnoresKeysOlderThanTheTTL(t *testing.T) {
+	now := time.Now()
+	old := &Instance{ID: "old", LaunchIdempotencyKey: "k1", CreatedAt: now.Add(-25 * time.Hour)}
+	if got := FindLaunchByIdempotencyKey([]*Instance{old}, "k1"); got != nil {
+		t.Fatalf("a key used 25 h ago replayed session %s; the MCP frees keys after 24 h", got.ID)
+	}
+	fresh := &Instance{ID: "fresh", LaunchIdempotencyKey: "k1", CreatedAt: now.Add(-time.Hour)}
+	if got := FindLaunchByIdempotencyKey([]*Instance{old, fresh}, "k1"); got == nil || got.ID != "fresh" {
+		t.Fatalf("got %v, want the session created an hour ago", got)
+	}
+}
+
 func TestValidateLaunchIdempotencyKey(t *testing.T) {
 	for _, ok := range []string{"a", "wo-ops-dashboard-operations-rework-01-20261128", "k.1:2_3", strings.Repeat("x", 128)} {
 		if err := ValidateLaunchIdempotencyKey(ok); err != nil {

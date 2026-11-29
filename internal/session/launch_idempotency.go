@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // launchIdempotencyKeyPattern matches agent-deck-mcp's IDEMPOTENCY_KEY, so a
@@ -24,21 +25,34 @@ func ValidateLaunchIdempotencyKey(key string) error {
 	return nil
 }
 
-// FindLaunchByIdempotencyKey returns the live (non-archived) session a launch
-// with this key created, or nil. WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a launch
-// that timed out on the caller's side can still have created its row; the
-// retry with the same key must answer with that one session, not a twin.
+// LaunchIdempotencyTTL is how long a launch key answers with its session. It
+// matches agent-deck-mcp's IDEMPOTENCY_TTL_MS (24 h): after that the MCP treats
+// the key as unused, so the deck must not hand back the old session either.
+const LaunchIdempotencyTTL = 24 * time.Hour
+
+// FindLaunchByIdempotencyKey returns the non-archived session a launch with
+// this key created within LaunchIdempotencyTTL (the newest, if several), or
+// nil. WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a launch that timed out on the
+// caller's side can still have created its row; the retry with the same key
+// must answer with that one session, not a twin.
 func FindLaunchByIdempotencyKey(instances []*Instance, key string) *Instance {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil
 	}
+	var found *Instance
 	for _, inst := range instances {
-		if inst != nil && !inst.IsArchived() && inst.LaunchIdempotencyKey == key {
-			return inst
+		if inst == nil || inst.IsArchived() || inst.LaunchIdempotencyKey != key {
+			continue
+		}
+		if !inst.CreatedAt.IsZero() && time.Since(inst.CreatedAt) > LaunchIdempotencyTTL {
+			continue
+		}
+		if found == nil || inst.CreatedAt.After(found.CreatedAt) {
+			found = inst
 		}
 	}
-	return nil
+	return found
 }
 
 const toolDataLaunchIdempotencyRequest = "launch_idempotency_request"

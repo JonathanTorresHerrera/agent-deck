@@ -50,12 +50,20 @@ func addAccountJSON(data map[string]interface{}, inst *session.Instance, source,
 	}
 }
 
+// launchReplayAlive reports whether a keyed session can be handed back to a
+// retry: it is queued (no tmux session by design) or its tmux session exists.
+// The row is inserted before Start(), so a launch that died in between (Start
+// failed, or the caller's timeout killed it) leaves a row with neither.
+func launchReplayAlive(inst *session.Instance) bool {
+	return inst.Status == session.StatusQueued || inst.Exists()
+}
+
 // replayKeyedLaunch answers a launch retried with an idempotency key that an
 // earlier call already used: it prints that session (with its account) and
-// returns true. The same key for a different request (another fingerprint)
-// exits with an error; an unused key returns false and the launch proceeds.
-// The caller holds the registration lock, so a concurrent first call cannot
-// insert in between.
+// returns true. The same key for a different request (another fingerprint),
+// or for a session that is not running, exits with an error; an unused key
+// returns false and the launch proceeds. The caller holds the registration
+// lock, so a concurrent first call cannot insert in between.
 func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	storage, instances, _, err := loadSessionData(profile)
 	if err != nil {
@@ -71,6 +79,11 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	if existing.LaunchIdempotencyRequest != "" && existing.LaunchIdempotencyRequest != request {
 		out.Error(fmt.Sprintf("idempotency key %s was already used by session %s (%q) for a different launch (its tool, path, branch, additional paths or title differ); use a new key for a different launch",
 			key, existing.ID, existing.Title), ErrCodeInvalidOperation)
+		os.Exit(1)
+	}
+	if !launchReplayAlive(existing) {
+		out.Error(fmt.Sprintf("idempotency key %s belongs to session %s (%q), which is not running (status %s, no tmux session): its launch did not finish, or it stopped since. Start it with `agent-deck session start %s`, or remove it, then retry; a new key launches a new session",
+			key, existing.ID, existing.Title, existing.Status, existing.ID), ErrCodeInvalidOperation)
 		os.Exit(1)
 	}
 	data := map[string]interface{}{
