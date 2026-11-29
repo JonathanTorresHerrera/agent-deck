@@ -3,10 +3,12 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // ErrClaudeSourceAccountBlank marks a Claude session whose record holds no
@@ -18,6 +20,17 @@ var ErrClaudeSourceAccountBlank = errors.New("Claude session has no recorded acc
 
 // errAmbiguousClaudeSource marks two real exact-ID transcripts in one account.
 var errAmbiguousClaudeSource = errors.New("ambiguous exact context artifact")
+
+// errUnsafeClaudeSource marks a recorded working dir whose own transcript is
+// reachable only through a symlink: an unsafe source, not a missing one.
+var errUnsafeClaudeSource = errors.New("unsafe exact Claude source path")
+
+// absentPathErr reports whether err means the path does not exist (or runs
+// through a non-directory). A permission or I/O failure is never absence: a
+// copy that could not be inspected may be the one that makes a source ambiguous.
+func absentPathErr(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
 
 // locateExactClaudeSource returns the one transcript that may prove a Claude
 // session's source bytes. The account comes from the session record only, and
@@ -99,7 +112,10 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 	for _, candidate := range candidates {
 		tried = append(tried, filepath.Base(filepath.Dir(candidate)))
 		if _, statErr := os.Lstat(candidate); statErr != nil {
-			continue
+			if absentPathErr(statErr) {
+				continue
+			}
+			return "", fmt.Errorf("inspect %s: %w", candidate, statErr)
 		}
 		if err := ensureNoSymlinkPath(candidate); err != nil {
 			skipped = append(skipped, err.Error())
@@ -155,7 +171,7 @@ func locateExactClaudeSource(inst *Instance) (string, error) {
 	if unsafeCanonical {
 		// The recorded working dir's own transcript exists only through a
 		// symlink: an unsafe source, not a missing one.
-		return "", fmt.Errorf("unsafe exact Claude source path: %s", msg)
+		return "", fmt.Errorf("%w: %s", errUnsafeClaudeSource, msg)
 	}
 	return "", fmt.Errorf("%w for %s: %s", errNoExactContextArtifact, name, msg)
 }
@@ -237,7 +253,10 @@ func scanProjectsForExactTranscript(projects, name string) (matches []string, sc
 		dir := filepath.Join(projects, entry.Name())
 		info, statErr := os.Lstat(dir)
 		if statErr != nil {
-			continue
+			if absentPathErr(statErr) {
+				continue // removed since the listing
+			}
+			return nil, scanned, skipped, fmt.Errorf("inspect %s: %w", dir, statErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
@@ -249,7 +268,15 @@ func scanProjectsForExactTranscript(projects, name string) (matches []string, sc
 			continue
 		}
 		scanned++
-		if candidate := filepath.Join(dir, name); regularNonSymlinkFile(candidate) {
+		candidate := filepath.Join(dir, name)
+		cinfo, cerr := os.Lstat(candidate)
+		if cerr != nil {
+			if absentPathErr(cerr) {
+				continue
+			}
+			return nil, scanned, skipped, fmt.Errorf("inspect %s: %w", candidate, cerr)
+		}
+		if cinfo.Mode().IsRegular() {
 			matches = append(matches, candidate)
 		}
 	}

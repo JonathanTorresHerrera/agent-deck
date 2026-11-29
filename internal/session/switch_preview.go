@@ -398,7 +398,12 @@ func PreviewSwitchWithMaxBytesAndSnapshot(cfg *UserConfig, inst *Instance, targe
 		if IsClaudeCompatible(inst.Tool) {
 			if _, locateErr := locateExactClaudeSource(inst); errors.Is(locateErr, ErrClaudeSourceAccountBlank) {
 				// Not "maybe a fresh session": the record cannot say which seat holds it.
-				preview.Warnings = append(preview.Warnings, locateErr.Error())
+				if preview.TargetAccount != inst.Account {
+					// The switch itself refuses this (its export returns the same error).
+					preview.Refusal = &SwitchRefusal{Code: "blank-account", Message: locateErr.Error()}
+				} else {
+					preview.Warnings = append(preview.Warnings, locateErr.Error()) // the no-op stays a no-op
+				}
 				return preview
 			}
 			_, artifactErr = uniqueRegularArtifact(claudeExactTranscriptCandidates(inst), preview.SourceSessionID+".jsonl")

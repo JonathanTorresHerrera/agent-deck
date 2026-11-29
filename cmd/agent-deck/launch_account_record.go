@@ -77,7 +77,7 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 		return false
 	}
 	if existing.LaunchIdempotencyRequest != "" && existing.LaunchIdempotencyRequest != request {
-		out.Error(fmt.Sprintf("idempotency key %s was already used by session %s (%q) for a different launch (its tool, path, branch, additional paths or title differ); use a new key for a different launch",
+		out.Error(fmt.Sprintf("idempotency key %s was already used by session %s (%q) for a different launch (its tool, path, branch, additional paths, title, initial message, startup query or resume session differ); use a new key for a different launch",
 			key, existing.ID, existing.Title), ErrCodeInvalidOperation)
 		os.Exit(1)
 	}

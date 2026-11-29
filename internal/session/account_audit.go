@@ -29,6 +29,12 @@ const (
 	AuditTranscriptAmbiguous = "transcript_ambiguous"
 	// AuditTranscriptMissing: no configured account holds the exact transcript.
 	AuditTranscriptMissing = "transcript_missing"
+	// AuditTranscriptUnreadable: the recorded account could not be inspected
+	// (permission or I/O error), so whether it holds the transcript is unknown.
+	AuditTranscriptUnreadable = "transcript_unreadable"
+	// AuditTranscriptScanIncomplete: not found in any account the audit could
+	// read, but some account's project dirs could not be read.
+	AuditTranscriptScanIncomplete = "transcript_scan_incomplete"
 )
 
 // AccountAuditRow is one live Claude session's account health.
@@ -56,9 +62,15 @@ type AccountAuditRow struct {
 // AuditClaudeSessionAccounts checks every non-archived Claude session for a
 // blank account or a transcript that does not live under its recorded
 // account. It only reads: config, the given rows, and directory listings.
-func AuditClaudeSessionAccounts(instances []*Instance) []AccountAuditRow {
-	cfg, _ := LoadUserConfig()
-	index := buildClaudeTranscriptIndex(cfg)
+func AuditClaudeSessionAccounts(instances []*Instance) ([]AccountAuditRow, error) {
+	// A malformed config.toml falls back to defaults, which would report every
+	// configured account as unconfigured. Say what is wrong instead. A missing
+	// file is not an error.
+	cfg, err := LoadUserConfig()
+	if err != nil {
+		return nil, fmt.Errorf("read config.toml: %w", err)
+	}
+	index, unreadable := buildClaudeTranscriptIndex(cfg)
 	var rows []AccountAuditRow
 	for _, inst := range instances {
 		if inst == nil || inst.IsArchived() || !IsClaudeCompatible(inst.Tool) {
@@ -95,16 +107,23 @@ func AuditClaudeSessionAccounts(instances []*Instance) []AccountAuditRow {
 				row.Detail = err.Error()
 			default:
 				row.Detail = err.Error()
-				if foundOutside(row.FoundUnder, account) {
+				switch {
+				case !errors.Is(err, errNoExactContextArtifact) && !errors.Is(err, errUnsafeClaudeSource):
+					// The recorded account could not be inspected: nothing is known.
+					row.Issues = append(row.Issues, AuditTranscriptUnreadable)
+				case foundOutside(row.FoundUnder, account):
 					row.Issues = append(row.Issues, AuditTranscriptInOtherAccount)
-				} else {
+				case len(unreadable) > 0:
+					row.Issues = append(row.Issues, AuditTranscriptScanIncomplete)
+					row.Detail += "; not inspected: " + strings.Join(unreadable, "; ")
+				default:
 					row.Issues = append(row.Issues, AuditTranscriptMissing)
 				}
 			}
 		}
 		rows = append(rows, row)
 	}
-	return rows
+	return rows, nil
 }
 
 func foundOutside(locations []string, account string) bool {
@@ -117,9 +136,11 @@ func foundOutside(locations []string, account string) bool {
 }
 
 // buildClaudeTranscriptIndex lists, once, every <sid>.jsonl in every real
-// project dir of every configured Claude account, keyed by file name.
-func buildClaudeTranscriptIndex(cfg *UserConfig) map[string][]string {
-	index := map[string][]string{}
+// project dir of every configured Claude account, keyed by file name. A dir
+// that does not exist is empty; one that could not be read is returned in
+// unreadable, so no caller mistakes it for "holds nothing".
+func buildClaudeTranscriptIndex(cfg *UserConfig) (index map[string][]string, unreadable []string) {
+	index = map[string][]string{}
 	dirs := ConfiguredClaudeAccountDirs(cfg)
 	accounts := make([]string, 0, len(dirs))
 	for a := range dirs {
@@ -130,15 +151,28 @@ func buildClaudeTranscriptIndex(cfg *UserConfig) map[string][]string {
 		projects := filepath.Join(dirs[account], "projects")
 		entries, err := os.ReadDir(projects)
 		if err != nil {
+			if !absentPathErr(err) {
+				unreadable = append(unreadable, err.Error())
+			}
 			continue
 		}
 		for _, entry := range entries {
 			dir := filepath.Join(projects, entry.Name())
-			if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			info, err := os.Lstat(dir)
+			if err != nil {
+				if !absentPathErr(err) {
+					unreadable = append(unreadable, err.Error())
+				}
+				continue
+			}
+			if !info.IsDir() {
 				continue // symlinked bridges and files are never evidence
 			}
 			files, err := os.ReadDir(dir)
 			if err != nil {
+				if !absentPathErr(err) {
+					unreadable = append(unreadable, err.Error())
+				}
 				continue
 			}
 			for _, f := range files {
@@ -149,7 +183,7 @@ func buildClaudeTranscriptIndex(cfg *UserConfig) map[string][]string {
 			}
 		}
 	}
-	return index
+	return index, unreadable
 }
 
 // AuditInstanceFromRow builds the minimal Instance the audit needs from a row

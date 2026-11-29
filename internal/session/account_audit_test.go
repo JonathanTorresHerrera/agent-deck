@@ -2,12 +2,72 @@ package session
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
+
+// lockDirForTest removes every permission from dir until the test ends.
+func lockDirForTest(t *testing.T, dir string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+}
+
+// CodeRabbit on #31 (Minor): a malformed config.toml made LoadUserConfig fall
+// back to defaults, so every configured account looked unconfigured and the
+// audit "succeeded". The parse error must reach the caller.
+func TestAuditClaudeSessionAccounts_ReportsAConfigError(t *testing.T) {
+	home := withTempHome(t)
+	writeConfig(t, home, "[profiles.Aida2.claude\nconfig_dir = \"x\"\n")
+	ClearUserConfigCache()
+	if _, err := AuditClaudeSessionAccounts([]*Instance{exactSourceInstance("Aida2")}); err == nil {
+		t.Fatal("audit with a malformed config.toml succeeded; want the parse error")
+	}
+}
+
+// CodeRabbit on #31 (Minors): an account whose projects dir could not be read
+// was reported as if it had been searched. "transcript_missing" and
+// "transcript_in_other_account" claim facts the audit never established.
+func TestAuditClaudeSessionAccounts_UninspectableIsNotMissing(t *testing.T) {
+	t.Run("the recorded account cannot be read", func(t *testing.T) {
+		aida2, _, _ := exactSourceFixture(t)
+		writeExactTranscript(t, aida2, "D--Dev-Projects-hub")
+		lockDirForTest(t, filepath.Join(aida2, "projects"))
+		rows, err := AuditClaudeSessionAccounts([]*Instance{exactSourceInstance("Aida2")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || !reflect.DeepEqual(rows[0].Issues, []string{AuditTranscriptUnreadable}) || !strings.Contains(rows[0].Detail, "permission denied") {
+			t.Fatalf("rows = %+v; want one %s row naming the error", rows, AuditTranscriptUnreadable)
+		}
+	})
+	t.Run("another account that may hold it cannot be read", func(t *testing.T) {
+		aida2, _, _ := exactSourceFixture(t)
+		writeExactTranscript(t, aida2, "D--Dev-Projects-hub")
+		lockDirForTest(t, filepath.Join(aida2, "projects"))
+		rows, err := AuditClaudeSessionAccounts([]*Instance{exactSourceInstance("claude-5")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || !reflect.DeepEqual(rows[0].Issues, []string{AuditTranscriptScanIncomplete}) || !strings.Contains(rows[0].Detail, filepath.Join(aida2, "projects")) {
+			t.Fatalf("rows = %+v; want one %s row naming the unread dir", rows, AuditTranscriptScanIncomplete)
+		}
+	})
+}
 
 // WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 item 6: list every live Claude session
 // whose record cannot name its seat (blank account) or whose exact transcript
@@ -28,7 +88,10 @@ func TestAuditClaudeSessionAccounts_FlagsBlankAndMismatchedAccounts(t *testing.T
 	archived.ID, archived.ArchivedAt = "archived-1", time.Now()
 	shell := &Instance{ID: "shell-1", Tool: "shell", Title: "shell"}
 
-	rows := AuditClaudeSessionAccounts([]*Instance{blank, mismatched, healthy, moved, archived, shell})
+	rows, err := AuditClaudeSessionAccounts([]*Instance{blank, mismatched, healthy, moved, archived, shell})
+	if err != nil {
+		t.Fatal(err)
+	}
 	byID := map[string]AccountAuditRow{}
 	for _, r := range rows {
 		byID[r.ID] = r

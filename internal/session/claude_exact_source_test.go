@@ -91,6 +91,45 @@ func TestLocateExactClaudeSource_BlankAccountIsLoud(t *testing.T) {
 	}
 }
 
+// CodeRabbit on #31 (Minor): an unreadable project dir hid its copy of the
+// exact transcript, so the scan returned the readable copy as the unambiguous
+// source. An inspection failure other than "does not exist" must refuse.
+func TestLocateExactClaudeSource_UnreadableProjectDirIsNotAbsence(t *testing.T) {
+	aida2, _, _ := exactSourceFixture(t)
+	writeExactTranscript(t, aida2, "D--Dev-Projects-hub-wt-a")
+	locked := filepath.Dir(writeExactTranscript(t, aida2, "D--Dev-Projects-hub-wt-b"))
+	lockDirForTest(t, locked)
+
+	path, err := locateExactClaudeSource(exactSourceInstance("Aida2"))
+	if err == nil {
+		t.Fatalf("got %q although %s could not be inspected; want a refusal", path, locked)
+	}
+	if !strings.Contains(err.Error(), locked) || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("error %v should name %s and the permission error", err, locked)
+	}
+}
+
+// CodeRabbit on #31 (Minor): for a blank-account session where several seats
+// exist, the preview only warned while the switch itself refuses
+// (ErrClaudeSourceAccountBlank). An account change must show the refusal up
+// front; the same-account no-op stays a warning.
+func TestPreviewSwitch_BlankAccountRefusesAnAccountChange(t *testing.T) {
+	aida2, _, _ := exactSourceFixture(t)
+	writeExactTranscript(t, aida2, "D--Dev-Projects-hub")
+	inst := exactSourceInstance("")
+	cfg, err := LoadUserConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := PreviewSwitch(cfg, inst, SwitchPreviewTarget{Account: "claude-5"})
+	if preview.Refusal == nil || !strings.Contains(preview.Refusal.Message, "no recorded account") {
+		t.Fatalf("account change for a blank-account session: refusal %+v, warnings %v; want a refusal", preview.Refusal, preview.Warnings)
+	}
+	if same := PreviewSwitch(cfg, inst, SwitchPreviewTarget{}); same.Refusal != nil {
+		t.Fatalf("the same-account no-op was refused: %+v", same.Refusal)
+	}
+}
+
 // An install with NO configured Claude accounts has exactly one Claude home:
 // a blank account is not ambiguous there, so the only home is the source (the
 // pre-change behavior every account-less install relies on, e.g. handoff).

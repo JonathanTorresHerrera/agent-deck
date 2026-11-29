@@ -262,6 +262,49 @@ func TestLaunchIdempotencyKeyRefusesASessionThatIsNotRunning(t *testing.T) {
 	}
 }
 
+// CodeRabbit on #31 (Major): the request fingerprint left out the initial
+// message, the startup query and --resume-session, so a keyed retry asking for
+// a different message replayed the first session as a success and the new
+// message was never sent. Those now refuse like any other changed request.
+// --account and --model stay out on purpose: agent-deck-mcp's retry asks Jev
+// again and can get another seat or model; refusing it would push the caller
+// to a new key, which is the twin this key exists to prevent. The replay
+// reports the account the row really runs under.
+func TestLaunchIdempotencyKeyComparesTheRequestButNotTheSeat(t *testing.T) {
+	home, aida2 := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"CLAUDE_CONFIG_DIR=" + aida2}
+	keyed := func(extra ...string) []string {
+		return append([]string{"launch", project, "-t", "keyed message", "-c", "claude", "--no-parent", "--no-wait", "--json", "--idempotency-key", "wo-msg-1"}, extra...)
+	}
+	firstOut, stderr, code := runAgentDeckEnv(t, home, "", env, keyed("--startup-query", "review the diff")...)
+	if code != 0 {
+		t.Fatalf("first launch exit %d\nstdout: %s\nstderr: %s", code, firstOut, stderr)
+	}
+	first := launchJSON(t, firstOut)
+	markLaunchedSessionsAlive(t, home)
+
+	changedOut, changedErr, code := runAgentDeckEnv(t, home, "", env, keyed("--startup-query", "delete generated files")...)
+	if code == 0 || !strings.Contains(changedOut+changedErr, "idempotency key wo-msg-1") {
+		t.Fatalf("a retry asking for another startup query was not refused: exit %d\nstdout: %s\nstderr: %s", code, changedOut, changedErr)
+	}
+
+	seatOut, seatErr, code := runAgentDeckEnv(t, home, "", env, keyed("--startup-query", "review the diff", "--account", "claude-2")...)
+	if code != 0 {
+		t.Fatalf("a retry that only names another seat must replay: exit %d\nstdout: %s\nstderr: %s", code, seatOut, seatErr)
+	}
+	again := launchJSON(t, seatOut)
+	if again["id"] != first["id"] || again["replayed"] != true || again["account"] != "Aida2" {
+		t.Fatalf("retry = %v; want the first session %v replayed with the account it runs under (Aida2)", again, first["id"])
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Fatalf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
 func TestLaunchIdempotencyKeyIsValidated(t *testing.T) {
 	home, _ := launchAccountFixture(t)
 	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil,

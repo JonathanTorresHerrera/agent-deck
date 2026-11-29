@@ -376,7 +376,11 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("final source export failed: %w", exportErr))
 		}
 		if err := claudeSourceResumesHere(inst, finalExport.Manifest.Artifact.Path); err != nil {
-			return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("final source export: %w", err))
+			// Claude re-keyed the transcript after the early check. Restarting the
+			// source in its unchanged dir would open a fresh conversation over the
+			// original one (--resume finds nothing there), so leave it stopped.
+			return switchFailedAfterStop(journalPath, j, inst, false, fmt.Errorf(
+				"final source export: %w; the source was left stopped: restarting it in %s would open a fresh conversation, because its transcript is keyed elsewhere", err, inst.EffectiveWorkingDir()))
 		}
 		sourcePath, sourceHash = finalExport.Manifest.Artifact.Path, finalExport.Manifest.Artifact.SourceSHA256
 		j.SourcePath, j.SourceSHA256 = sourcePath, sourceHash

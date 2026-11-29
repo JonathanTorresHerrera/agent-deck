@@ -360,11 +360,15 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// earlier call created (and its account) before any worktree or row is made.
 	// The retry is matched against what this call ASKS for, never against row
 	// fields that change after creation (path rewrites, prefixes, a record that
-	// followed the session into a worktree).
+	// followed the session into a worktree). The seat and model are left out on
+	// purpose: agent-deck-mcp's retry asks Jev again and can get another one, and
+	// refusing that retry would push the caller to a new key, which is the twin
+	// the key prevents. The replay reports the account the row runs under.
 	launchRequest := ""
 	if launchKey != "" {
 		launchRequest = session.LaunchRequestFingerprint(firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path,
-			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort))
+			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort),
+			initialMessage, *startupQuery, *resumeSession)
 		if replayKeyedLaunch(profile, launchKey, launchRequest, out) {
 			return
 		}

@@ -48,7 +48,11 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		out.Error(err.Error(), ErrCodeNotFound)
 		os.Exit(1)
 	}
-	rows := session.AuditClaudeSessionAccounts(instances)
+	rows, err := session.AuditClaudeSessionAccounts(instances)
+	if err != nil {
+		out.Error(err.Error(), ErrCodeInvalidOperation)
+		os.Exit(1)
+	}
 	flagged := 0
 	shown := make([]session.AccountAuditRow, 0, len(rows))
 	for _, r := range rows {
