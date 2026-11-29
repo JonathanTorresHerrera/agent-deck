@@ -59,6 +59,22 @@ GOTOOLCHAIN=go1.26.10 go test -tags eval_smoke -v \
 across all CI workflows (bumped from 1.24.0 in #1054 to close stdlib CVEs
 and unblock dependabot bumps that require Go 1.25+).
 
+The CLI-backed packages prepare their existing private binary once in
+`TestMain`, before `m.Run()` starts the three-minute package test alarm.
+Preparation has its own three-minute deadline and remains inside the existing
+six-minute CI job limit. The same owner removes its directory after preparation
+failure or test completion. Test cases, assertions and workflow commands are
+unchanged; this is fixture preparation, not native acceptance.
+
+Each preparation emits one bounded `eval_fixture_preparation_v1` JSON receipt
+with elapsed time, the test toolchain and an optional observed binary digest. The existing
+exact CI checkout binds the source; this observation adds no executable acceptance
+gate. Receipts contain no paths, arguments, environment or subprocess output;
+build failures keep their existing error diagnostics and fail before tests. A
+separate elapsed summary is emitted when the test phase returns. The prior package
+timeout does not prove compilation was its cause; fresh receipts provide the
+missing timing evidence.
+
 ## Writing a new eval case
 
 The mental model: you are writing the test a user would run if they

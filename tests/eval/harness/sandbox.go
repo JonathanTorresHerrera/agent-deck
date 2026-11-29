@@ -186,8 +186,8 @@ func buildAgentDeck() (string, error) {
 		cmd := exec.Command("go", "build", "-o", out, "./cmd/agent-deck")
 		cmd.Dir = root
 		cmd.Env = os.Environ()
-		if b, err := cmd.CombinedOutput(); err != nil {
-			buildErr = fmt.Errorf("go build: %v\n%s", err, string(b))
+		if err := runFixtureBuild(cmd, fixturePreparationTimeout); err != nil {
+			buildErr = err
 			return
 		}
 		buildBin = out
