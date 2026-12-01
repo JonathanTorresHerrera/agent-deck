@@ -221,6 +221,37 @@ func TestTmuxSeesSameMounts(t *testing.T) {
 	require.True(t, tmuxSeesSameMounts(socket))
 }
 
+// Without a socket name, tmux follows $TMUX. From a pane of another server,
+// that isn't the default one, where such a session runs. A fake stands in for
+// tmux here, because tests may not follow $TMUX to any real server.
+func TestTmuxSeesSameMounts_NotThroughAnotherServer(t *testing.T) {
+	if _, err := os.Stat("/proc/self/ns/mnt"); err != nil {
+		t.Skip("this system has no mount namespaces")
+	}
+	ask := tmuxServerPID
+	t.Cleanup(func() { tmuxServerPID = ask })
+	here, other := strconv.Itoa(os.Getpid()), strconv.Itoa(os.Getppid()) // both run where this test does
+	for name, c := range map[string]struct {
+		pids   map[string]string
+		socket string
+		want   bool
+	}{
+		"the default server":                {map[string]string{"": here, "default": here}, "", true},
+		"another server":                    {map[string]string{"": other, "default": here}, "", false},
+		"no default server":                 {map[string]string{"": here}, "", false},
+		"no server at all":                  {map[string]string{}, "", false},
+		"a named one is asked directly":     {map[string]string{"own": here, "": other, "default": other}, "own", true},
+		"a named one that gives no number":  {map[string]string{"own": "x"}, "own", false},
+		"a named one that doesn't answer":   {map[string]string{"": here, "default": here}, "own", false},
+		"an answer that isn't a process ID": {map[string]string{"": "self", "default": "self"}, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmuxServerPID = func(socketName string) string { return c.pids[socketName] }
+			require.Equal(t, c.want, tmuxSeesSameMounts(c.socket))
+		})
+	}
+}
+
 func TestTmuxSeesSameMounts_NotInAnotherNamespace(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
