@@ -149,15 +149,26 @@ var tmuxServerPID = func(socketName string) string {
 	return strings.TrimSpace(string(pid))
 }
 
-// sameMountNamespace checks that pid is in this process's mount namespace. proc
-// is "/proc", or a test's own folder. In any doubt, the answer is no.
+// sameMountNamespace checks that pid is in this process's mount namespace and
+// has the same root. Chroot changes only the root, and then the same path can
+// be another folder too. proc is "/proc", or a test's own folder. In any doubt,
+// the answer is no.
 func sameMountNamespace(proc string, pid int) bool {
-	theirs, err := os.Readlink(filepath.Join(proc, strconv.Itoa(pid), "ns", "mnt"))
+	self, other := filepath.Join(proc, "self"), filepath.Join(proc, strconv.Itoa(pid))
+	theirs, err := os.Readlink(filepath.Join(other, "ns", "mnt"))
 	if err != nil {
 		return false
 	}
-	ours, err := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
-	return err == nil && ours == theirs
+	ours, err := os.Readlink(filepath.Join(self, "ns", "mnt"))
+	if err != nil || ours != theirs {
+		return false
+	}
+	theirRoot, err := os.Stat(filepath.Join(other, "root"))
+	if err != nil {
+		return false
+	}
+	ourRoot, err := os.Stat(filepath.Join(self, "root"))
+	return err == nil && os.SameFile(ourRoot, theirRoot)
 }
 
 var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
