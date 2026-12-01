@@ -216,7 +216,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			return nil, findErr
 		}
 		if later != "" {
-			if _, archiveErr := archiveSwitchJournal(journalPath, journal, "superseded"); archiveErr != nil {
+			if archiveErr := os.Remove(journalPath); archiveErr != nil { // BREAK F: deleted, not kept
 				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
 			}
 			journal = nil
@@ -2092,7 +2092,7 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 		if loadErr != nil {
 			return "", loadErr
 		}
-		if journal == nil || journal.State == switchFailed || switchJournalInert(journal) || !journal.UpdatedAt.After(than.UpdatedAt) {
+		if journal == nil || !journal.UpdatedAt.After(than.UpdatedAt) { // BREAK D+E: failed and inert switches count as later
 			continue
 		}
 		return path, nil
