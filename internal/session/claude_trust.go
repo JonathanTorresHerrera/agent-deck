@@ -121,23 +121,36 @@ var readFolderMount = func(dir string) folderMount {
 
 // folderMountLimit is how long asking the kernel about a folder may take. A
 // drive that doesn't answer can block it forever, and a switch asks after it
-// has stopped its session. Tests shorten it.
-var folderMountLimit = 2 * time.Second
+// has stopped its session. A sleeping disk needs a few seconds. Tests change it.
+var folderMountLimit = 10 * time.Second
 
 // tmuxSeesSameMounts checks that the tmux server on this socket is in this
 // process's mount namespace. In another one, such as that of a WSL terminal
 // that runs as administrator, the same path can be another folder. Without a
 // server, or in any doubt, the answer is no. Tests replace it.
 var tmuxSeesSameMounts = func(socketName string) bool {
+	pid, err := strconv.Atoi(tmuxServerPID(socketName))
+	return err == nil && sameMountNamespace("/proc", pid)
+}
+
+// tmuxServerPID returns the process ID of the tmux server on this socket, or
+// "". Tests replace it.
+var tmuxServerPID = func(socketName string) string {
 	pid, err := tmux.OutputBounded(socketName, "display-message", "-p", "#{pid}")
 	if err != nil {
-		return false
+		return ""
 	}
-	theirs, err := os.Readlink("/proc/" + strings.TrimSpace(string(pid)) + "/ns/mnt")
+	return strings.TrimSpace(string(pid))
+}
+
+// sameMountNamespace checks that pid is in this process's mount namespace. proc
+// is "/proc", or a test's own folder. In any doubt, the answer is no.
+func sameMountNamespace(proc string, pid int) bool {
+	theirs, err := os.Readlink(filepath.Join(proc, strconv.Itoa(pid), "ns", "mnt"))
 	if err != nil {
 		return false
 	}
-	ours, err := os.Readlink("/proc/self/ns/mnt")
+	ours, err := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
 	return err == nil && ours == theirs
 }
 
@@ -181,14 +194,15 @@ func claudeWindowsDir(dir string, on folderMount) string {
 	return ""
 }
 
-// trustedWindowsDir returns the Windows path of inst's own folder, if a switch
-// may trust it too, or "". It doesn't use hostPathSpellings, which goes by the
-// name alone. That is fine for finding a transcript, but not for trust.
-func trustedWindowsDir(inst *Instance) string {
+// trustedWindowsDir returns the Windows path of dir, a session's own folder, if
+// a switch may trust it too, or "". socketName is the session's tmux socket. It
+// doesn't use hostPathSpellings, which goes by the name alone. That is fine for
+// finding a transcript, but not for trust.
+func trustedWindowsDir(dir, socketName string) string {
 	if !hostSpellingsEnabled() { // only WSL has Windows drives
 		return ""
 	}
-	dir, read := inst.EffectiveWorkingDir(), readFolderMount
+	read := readFolderMount
 	answer := make(chan folderMount, 1)
 	go func() { answer <- read(dir) }()
 	var on folderMount // stays empty if the answer takes too long
@@ -197,7 +211,7 @@ func trustedWindowsDir(inst *Instance) string {
 	case <-time.After(folderMountLimit):
 	}
 	path := claudeWindowsDir(dir, on)
-	if path == "" || !tmuxSeesSameMounts(inst.TmuxSocketName) { // the session runs where tmux is
+	if path == "" || !tmuxSeesSameMounts(socketName) { // the session runs where tmux is
 		return ""
 	}
 	return path

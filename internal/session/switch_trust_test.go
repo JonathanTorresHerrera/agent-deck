@@ -42,7 +42,11 @@ func trustedBySwitch(t *testing.T, f *switchLeftoverFixture, world trustWorld) [
 		readFolderMount, tmuxSeesSameMounts, hostSpellingsEnabled, folderMountLimit = read, sees, wsl, limit
 	})
 	hostSpellingsEnabled = func() bool { return !world.notWSL }
-	tmuxSeesSameMounts = func(string) bool { return !world.tmuxElsewhere }
+	tmuxSeesSameMounts = func(socketName string) bool {
+		require.Equal(t, "own-socket", socketName, "only the session's own tmux server counts")
+		return !world.tmuxElsewhere
+	}
+	folderMountLimit = time.Minute
 	if world.slow > 0 {
 		folderMountLimit = world.slow / 100
 	}
@@ -54,6 +58,7 @@ func trustedBySwitch(t *testing.T, f *switchLeftoverFixture, world trustWorld) [
 	}
 	f.transcript(t, "work", f.project)
 	inst := f.claude("own-folder", "work")
+	inst.TmuxSocketName = "own-socket"
 
 	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
 	require.NoError(t, err)

@@ -190,6 +190,23 @@ func startMountTestServer(t *testing.T, name string, wrap ...string) (socket, pi
 	return socket, pid
 }
 
+// GitHub's Linux machines don't allow a real second namespace, so fake links
+// test the comparison there too.
+func TestSameMountNamespace(t *testing.T) {
+	proc := t.TempDir()
+	link := func(process, namespace string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(proc, process, "ns"), 0o700))
+		require.NoError(t, os.Symlink(namespace, filepath.Join(proc, process, "ns", "mnt")))
+	}
+	link("1", "mnt:[1]")
+	require.False(t, sameMountNamespace(proc, 1), "this process's own can't be read")
+	link("self", "mnt:[1]")
+	link("2", "mnt:[2]")
+	require.True(t, sameMountNamespace(proc, 1))
+	require.False(t, sameMountNamespace(proc, 2), "another one")
+	require.False(t, sameMountNamespace(proc, 3), "tmux's can't be read")
+}
+
 // If tmux is in another mount namespace, a session's folder can be another one
 // there than it is for this process.
 func TestTmuxSeesSameMounts(t *testing.T) {
