@@ -5,10 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/atomicfile"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // PreAcceptClaudeTrust adds a `projects[parentDir].hasTrustDialogAccepted = true`
@@ -25,11 +30,18 @@ import (
 // If claudeJSONPath does not exist, it is created with the new entry. If it
 // exists but is malformed, an error is returned without touching the file.
 func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
+	return preAcceptClaudeTrust(claudeJSONPath, parentDir)
+}
+
+// preAcceptClaudeTrust is PreAcceptClaudeTrust for several folders, in one write.
+func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 	if claudeJSONPath == "" {
 		return fmt.Errorf("claudeJSONPath is empty")
 	}
-	if parentDir == "" {
-		return fmt.Errorf("parentDir is empty")
+	for _, dir := range dirs {
+		if dir == "" {
+			return fmt.Errorf("parentDir is empty")
+		}
 	}
 
 	cfg := map[string]any{}
@@ -47,18 +59,20 @@ func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	if projects == nil {
 		projects = map[string]any{}
 	}
-	entry, _ := projects[parentDir].(map[string]any)
-	if entry == nil {
-		entry = map[string]any{}
-	}
-	// Log the first grant for this folder (upstream #2876): a trust grant is
+	// Log the first grant for each folder (upstream #2876): a trust grant is
 	// an audit event, not a silent side effect of a launch.
-	granted := false
-	if accepted, _ := entry["hasTrustDialogAccepted"].(bool); !accepted {
-		granted = true
+	var granted []string
+	for _, dir := range dirs {
+		entry, _ := projects[dir].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if accepted, _ := entry["hasTrustDialogAccepted"].(bool); !accepted {
+			granted = append(granted, dir)
+		}
+		entry["hasTrustDialogAccepted"] = true
+		projects[dir] = entry
 	}
-	entry["hasTrustDialogAccepted"] = true
-	projects[parentDir] = entry
 	cfg["projects"] = projects
 
 	if err := os.MkdirAll(filepath.Dir(claudeJSONPath), 0o755); err != nil {
@@ -72,10 +86,152 @@ func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	if err := atomicfile.WriteFile(claudeJSONPath, out, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", claudeJSONPath, err)
 	}
-	if granted {
-		logFolderTrustGranted("claude", parentDir, "config", claudeJSONPath)
+	for _, dir := range granted {
+		logFolderTrustGranted("claude", dir, "config", claudeJSONPath)
 	}
 	return nil
+}
+
+// folderMount is what the kernel says about a folder: its real path, the ID of
+// the mount it's on, and the mount table (mountinfo). All are empty if it can't
+// tell, as on macOS.
+type folderMount struct{ path, id, mounts string }
+
+var mountIDRE = regexp.MustCompile(`(?m)^mnt_id:\s*(\d+)$`)
+
+// readFolderMount asks the kernel about dir. It opens only a folder, so a pipe
+// can't block it. Tests replace it.
+var readFolderMount = func(dir string) folderMount {
+	folder, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return folderMount{}
+	}
+	defer folder.Close() // while it's open, its mount keeps its ID
+	fd := strconv.FormatUint(uint64(folder.Fd()), 10)
+	path, pathErr := os.Readlink("/proc/self/fd/" + fd)
+	info, infoErr := os.ReadFile("/proc/self/fdinfo/" + fd)
+	mounts, mountsErr := os.ReadFile("/proc/self/mountinfo")
+	again, againErr := os.Readlink("/proc/self/fd/" + fd) // its mount may have moved in the meantime
+	id := mountIDRE.FindSubmatch(info)
+	if pathErr != nil || infoErr != nil || mountsErr != nil || againErr != nil || again != path || id == nil {
+		return folderMount{}
+	}
+	return folderMount{path, string(id[1]), string(mounts)}
+}
+
+// folderMountLimit is how long asking the kernel about a folder may take. A
+// drive that doesn't answer can block it forever, and a switch asks after it
+// has stopped its session. A sleeping disk needs a few seconds. Tests change it.
+var folderMountLimit = 10 * time.Second
+
+// tmuxSeesSameMounts checks that the tmux server on this socket is in this
+// process's mount namespace. In another one, such as that of a WSL terminal
+// that runs as administrator, the same path can be another folder. Without a
+// server, or in any doubt, the answer is no. Tests replace it.
+var tmuxSeesSameMounts = func(socketName string) bool {
+	server := tmuxServerPID(socketName)
+	if socketName == "" && tmuxServerPID("default") != server {
+		// Without a name, tmux follows $TMUX. That isn't the default server, so
+		// it's unclear which one the session is on, or will start on.
+		return false
+	}
+	pid, err := strconv.Atoi(server)
+	return err == nil && sameMountNamespace("/proc", pid)
+}
+
+// tmuxServerPID returns the process ID of the tmux server on this socket, or
+// "". Tests replace it.
+var tmuxServerPID = func(socketName string) string {
+	pid, err := tmux.OutputBounded(socketName, "display-message", "-p", "#{pid}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(pid))
+}
+
+// sameMountNamespace checks that pid is in this process's mount namespace and
+// has the same root. Chroot changes only the root, and then the same path can
+// be another folder too. proc is "/proc", or a test's own folder. In any doubt,
+// the answer is no.
+func sameMountNamespace(proc string, pid int) bool {
+	self, other := filepath.Join(proc, "self"), filepath.Join(proc, strconv.Itoa(pid))
+	theirs, err := os.Readlink(filepath.Join(other, "ns", "mnt"))
+	if err != nil {
+		return false
+	}
+	ours, err := os.Readlink(filepath.Join(self, "ns", "mnt"))
+	if err != nil || ours != theirs {
+		return false
+	}
+	theirRoot, err := os.Stat(filepath.Join(other, "root"))
+	if err != nil {
+		return false
+	}
+	ourRoot, err := os.Stat(filepath.Join(self, "root"))
+	return err == nil && os.SameFile(ourRoot, theirRoot)
+}
+
+var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
+
+// otherNameRE finds names that Linux allows, but that Windows reads as another
+// folder or as none. For example, "a\b" is b in a, and "work." is "work". It
+// also finds invalid UTF-8, which JSON would save as U+FFFD.
+var otherNameRE = regexp.MustCompile(`[\x00-\x1f"*:<>?\\|\x{FFFD}]|[. ](/|$)`)
+
+// claudeWindowsDir returns the path Windows Claude uses for dir, a folder on a
+// Windows drive that WSL mounts: "D:/work" for "/mnt/d/work". on is what the
+// kernel says about dir. Its name alone proves nothing: /mnt/d can also be a
+// Linux disk or just a part of a drive, it can be hidden, and links can lead
+// anywhere. The path would then be another folder's, so in any doubt, it
+// returns "". A whole drive gives "" too, because it is the parent of every
+// folder on it.
+func claudeWindowsDir(dir string, on folderMount) string {
+	if on.path != filepath.Clean(dir) {
+		return "" // a link leads somewhere else
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, line := range strings.Split(on.mounts, "\n") {
+		// "<id> <parent> <device> <root> <mount point> ... - <type> <source> <options>"
+		// Only a plain space separates fields. Names can hold any other kind.
+		left, right, _ := strings.Cut(line, " - ")
+		at, from := strings.Split(left, " "), strings.Split(right, " ")
+		if len(at) < 5 || len(from) < 3 || at[0] != on.id {
+			continue
+		}
+		// It must be WSL's own mount of a whole drive. Any other root than "/"
+		// is only a part of the drive.
+		source := unescape.Replace(from[1])
+		wsl := from[0] == "drvfs" || from[0] == "9p" && strings.Contains(","+from[2], ",aname=drvfs;path="+source+";")
+		rest, below := strings.CutPrefix(on.path, unescape.Replace(at[4])+"/")
+		if !below || at[3] != "/" || !wsl || !windowsDriveRE.MatchString(source) || otherNameRE.MatchString(rest) {
+			return ""
+		}
+		return strings.ToUpper(source[:2]) + "/" + rest
+	}
+	return ""
+}
+
+// trustedWindowsDir returns the Windows path of dir, a session's own folder, if
+// a switch may trust it too, or "". socketName is the session's tmux socket. It
+// doesn't use hostPathSpellings, which goes by the name alone. That is fine for
+// finding a transcript, but not for trust.
+func trustedWindowsDir(dir, socketName string) string {
+	if !hostSpellingsEnabled() { // only WSL has Windows drives
+		return ""
+	}
+	read := readFolderMount
+	answer := make(chan folderMount, 1)
+	go func() { answer <- read(dir) }()
+	var on folderMount // stays empty if the answer takes too long
+	select {
+	case on = <-answer:
+	case <-time.After(folderMountLimit):
+	}
+	path := claudeWindowsDir(dir, on)
+	if path == "" || !tmuxSeesSameMounts(socketName) { // the session runs where tmux is
+		return ""
+	}
+	return path
 }
 
 // ClaudeTrustConfigPaths lists the .claude.json files whose trust entry a
