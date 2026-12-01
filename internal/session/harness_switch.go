@@ -490,7 +490,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	// path. Both paths are the session's own folder. Trust is a permission, so
 	// never add another one, such as a parent or a worktree's main repo.
 	trusted := []string{inst.EffectiveWorkingDir()}
-	if dir := claudeWindowsDir(trusted[0], readFolderMount(trusted[0])); dir != "" {
+	if dir := trustedWindowsDir(inst); dir != "" {
 		trusted = append(trusted, dir)
 	}
 	if trustErr := preAcceptClaudeTrust(filepath.Join(targetDir, ".claude.json"), trusted...); trustErr != nil {

@@ -108,11 +108,12 @@ var readFolderMount = func(dir string) folderMount {
 	}
 	defer folder.Close() // while it's open, its mount keeps its ID
 	fd := strconv.FormatUint(uint64(folder.Fd()), 10)
-	path, _ := os.Readlink("/proc/self/fd/" + fd)
-	info, _ := os.ReadFile("/proc/self/fdinfo/" + fd)
-	mounts, _ := os.ReadFile("/proc/self/mountinfo")
+	path, pathErr := os.Readlink("/proc/self/fd/" + fd)
+	info, infoErr := os.ReadFile("/proc/self/fdinfo/" + fd)
+	mounts, mountsErr := os.ReadFile("/proc/self/mountinfo")
+	again, againErr := os.Readlink("/proc/self/fd/" + fd) // its mount may have moved in the meantime
 	id := mountIDRE.FindSubmatch(info)
-	if id == nil {
+	if pathErr != nil || infoErr != nil || mountsErr != nil || againErr != nil || again != path || id == nil {
 		return folderMount{}
 	}
 	return folderMount{path, string(id[1]), string(mounts)}
@@ -143,8 +144,9 @@ var tmuxSeesSameMounts = func(socketName string) bool {
 var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
 
 // otherNameRE finds names that Linux allows, but that Windows reads as another
-// folder or as none. For example, "a\b" is b in a, and "work." is "work".
-var otherNameRE = regexp.MustCompile(`[\x00-\x1f"*:<>?\\|]|[. ](/|$)`)
+// folder or as none. For example, "a\b" is b in a, and "work." is "work". It
+// also finds invalid UTF-8, which JSON would save as U+FFFD.
+var otherNameRE = regexp.MustCompile(`[\x00-\x1f"*:<>?\\|\x{FFFD}]|[. ](/|$)`)
 
 // claudeWindowsDir returns the path Windows Claude uses for dir, a folder on a
 // Windows drive that WSL mounts: "D:/work" for "/mnt/d/work". on is what the
@@ -160,15 +162,16 @@ func claudeWindowsDir(dir string, on folderMount) string {
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 	for _, line := range strings.Split(on.mounts, "\n") {
 		// "<id> <parent> <device> <root> <mount point> ... - <type> <source> <options>"
+		// Only a plain space separates fields. Names can hold any other kind.
 		left, right, _ := strings.Cut(line, " - ")
-		at, from := strings.Fields(left), strings.Fields(right)
+		at, from := strings.Split(left, " "), strings.Split(right, " ")
 		if len(at) < 5 || len(from) < 3 || at[0] != on.id {
 			continue
 		}
 		// It must be WSL's own mount of a whole drive. Any other root than "/"
 		// is only a part of the drive.
 		source := unescape.Replace(from[1])
-		wsl := from[0] == "drvfs" || from[0] == "9p" && strings.Contains(from[2], "aname=drvfs;path="+source+";")
+		wsl := from[0] == "drvfs" || from[0] == "9p" && strings.Contains(","+from[2], ",aname=drvfs;path="+source+";")
 		rest, below := strings.CutPrefix(on.path, unescape.Replace(at[4])+"/")
 		if !below || at[3] != "/" || !wsl || !windowsDriveRE.MatchString(source) || otherNameRE.MatchString(rest) {
 			return ""
@@ -176,6 +179,28 @@ func claudeWindowsDir(dir string, on folderMount) string {
 		return strings.ToUpper(source[:2]) + "/" + rest
 	}
 	return ""
+}
+
+// trustedWindowsDir returns the Windows path of inst's own folder, if a switch
+// may trust it too, or "". It doesn't use hostPathSpellings, which goes by the
+// name alone. That is fine for finding a transcript, but not for trust.
+func trustedWindowsDir(inst *Instance) string {
+	if !hostSpellingsEnabled() { // only WSL has Windows drives
+		return ""
+	}
+	dir, read := inst.EffectiveWorkingDir(), readFolderMount
+	answer := make(chan folderMount, 1)
+	go func() { answer <- read(dir) }()
+	var on folderMount // stays empty if the answer takes too long
+	select {
+	case on = <-answer:
+	case <-time.After(folderMountLimit):
+	}
+	path := claudeWindowsDir(dir, on)
+	if path == "" || !tmuxSeesSameMounts(inst.TmuxSocketName) { // the session runs where tmux is
+		return ""
+	}
+	return path
 }
 
 // ClaudeTrustConfigPaths lists the .claude.json files whose trust entry a
