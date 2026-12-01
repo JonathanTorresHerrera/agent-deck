@@ -146,6 +146,9 @@ type switchJournal struct {
 	// omitted) and upstream's never do. It stays when the journal is resumed
 	// and saved again. See switchJournalInert.
 	SavedByOtherBuild bool `json:"saved_by_other_build,omitempty"`
+	// StageCreated marks a StageDir that a build with removeFailedSwitchStage
+	// made. Older builds never set it, and drop it when they save the journal.
+	StageCreated bool `json:"stage_created,omitempty"`
 }
 
 // ExecuteHarnessSwitch is the only mutating account/harness switch entry
@@ -257,8 +260,12 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		// A failed journal is a tombstone, not permission to replay an old
 		// mutation, and it must never block every future retry either: archive
 		// it as history at this exact operation path and start a fresh attempt.
-		if _, archiveErr := archiveFailedSwitchJournal(journalPath, journal); archiveErr != nil {
+		archived, archiveErr := archiveFailedSwitchJournal(journalPath, journal)
+		if archiveErr != nil {
 			return nil, fmt.Errorf("previous switch failed: %s; preserving that failure as history also failed: %w", journal.Failure, archiveErr)
+		}
+		if archived != "" {
+			removeFailedSwitchStage(journal)
 		}
 		journal = nil
 	}
@@ -342,6 +349,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, j, closable, fmt.Errorf("create switch staging directory: %w", err))
 		}
+		j.StageCreated = true
 	}
 	if sourcePath != "" {
 		stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
@@ -581,6 +589,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
+		j.StageCreated = true
 	}
 	stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
 	if _, statErr := os.Stat(stagePath); os.IsNotExist(statErr) {
@@ -1017,6 +1026,66 @@ func cleanupCompletedSwitchArtifacts(j *switchJournal) {
 	if j.PromptPath != "" && !strings.HasPrefix(filepath.Clean(j.PromptPath), filepath.Clean(j.StageDir)+string(os.PathSeparator)) {
 		_ = os.Remove(j.PromptPath)
 	}
+}
+
+// removeFailedSwitchStage removes a failed switch's staged copy after its
+// journal is archived: nothing reads that copy again, and each failed attempt
+// would otherwise keep a full copy of the conversation for good. It removes
+// only a folder that was made for this journal (StageCreated), directly in this
+// session's staging root, and only while the source still has every byte of it.
+// A source can go missing after its switch failed, and then the copy may be all
+// that is left. In any doubt the copy stays. A copy that can't be removed is
+// harmless, so it never fails the retry.
+func removeFailedSwitchStage(j *switchJournal) {
+	root, err := switchStageRoot(j.Source.InstanceID)
+	if err != nil || !j.StageCreated || j.SourcePath == "" || j.StageDir != filepath.Join(root, filepath.Base(j.StageDir)) {
+		return
+	}
+	// The staging folder mirrors the source's: a transcript or rollout, and
+	// Claude's sidecar folder beside it.
+	sourceDir := filepath.Dir(j.SourcePath)
+	err = filepath.WalkDir(j.StageDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(j.StageDir, path)
+		if err != nil {
+			return err
+		}
+		return requireSameOrLonger(filepath.Join(sourceDir, rel), path)
+	})
+	if err == nil {
+		_ = os.RemoveAll(j.StageDir)
+	}
+}
+
+// requireSameOrLonger checks that path holds all of copied: the same bytes, or
+// those bytes and then more, as a transcript that grew does.
+func requireSameOrLonger(path, copied string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if copiedInfo, err := os.Stat(copied); err != nil {
+		return err
+	} else if os.SameFile(info, copiedInfo) {
+		return fmt.Errorf("%s is the copy itself", path)
+	}
+	if grown, err := strictBytePrefix(copied, path); err != nil || grown {
+		return err
+	}
+	want, err := sha256File(copied)
+	if err != nil {
+		return err
+	}
+	got, err := sha256File(path)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("%s no longer holds everything in %s", path, copied)
+	}
+	return nil
 }
 
 func switchFailedNative(path string, j *switchJournal, cause error) (*HarnessSwitchResult, error) {
