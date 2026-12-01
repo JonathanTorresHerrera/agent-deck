@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -274,6 +275,25 @@ func TestSwitchLeftover_AWriteDuringTheJournalSaveDoesNotFailTheSwitch(t *testin
 	require.Equal(t, "personal", inst.Account)
 }
 
+// A changed source gets the whole check again, not just a new hash: another
+// session's transcript is refused before the source is stopped.
+func TestSwitchLeftover_AnotherTranscriptDuringTheJournalSaveIsRefusedBeforeTheStop(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	source := f.transcript(t, "work", f.project)
+	f.running = true
+	inst := f.claude("replaced", "work")
+	onJournalSave(t, switchPrepared, func() error {
+		return os.WriteFile(source, []byte(`{"sessionId":"99999999-2222-3333-4444-555555555555","type":"user","message":"another session, longer"}`+"\n"), 0o600)
+	})
+
+	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{})
+	require.ErrorContains(t, err, "exact source preflight failed")
+	require.Zero(t, f.stops, "the source must keep running")
+	for _, journal := range switchJournalsOf(t, inst.ID) {
+		require.Equal(t, switchFailed, journal.State)
+	}
+}
+
 // An error after the journal is saved, but before the source is stopped, must
 // close the journal. Claude and Codex have the same steps there.
 func TestSwitchLeftover_ErrorBeforeTheStopClosesTheJournal(t *testing.T) {
@@ -385,7 +405,7 @@ func TestSwitchLeftover_SourceGoneAfterTheSave(t *testing.T) {
 			onJournalSave(t, saved, func() error { return os.Remove(source) })
 
 			_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
-			require.ErrorContains(t, err, "no such file")
+			require.ErrorContains(t, err, "no exact context artifact")
 			journals := switchJournalsOf(t, inst.ID)
 			require.Len(t, journals, 1)
 			for _, journal := range journals {
@@ -464,6 +484,15 @@ func TestSwitchLeftover_AnotherBuildsJournalIsNeverClosed(t *testing.T) {
 		savedByAnotherBuild(t, path)
 		requireSwitchBlockedBy(t, f, inst, path)
 	})
+	t.Run("named like the field our builds write", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		f.transcript(t, "work", f.project)
+		inst := f.claude("foreign-named", "work")
+		inst.Title = "codex_detected_at"
+		path := seedSwitchJournal(t, inst, "spare", nil)
+		savedByAnotherBuild(t, path)
+		requireSwitchBlockedBy(t, f, inst, path)
+	})
 	t.Run("failed retry", func(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
 		inst := f.claude("foreign-retry", "work") // no transcript, so the preflight fails
@@ -510,17 +539,67 @@ func requireSwitchBlockedBy(t *testing.T, f *switchLeftoverFixture, inst *Instan
 	require.Equal(t, account, inst.Account)
 }
 
-// An inert leftover is no way around a blocking one.
+// An inert leftover is no way around a blocking one. The scan goes in file-name
+// order, so pick an ID whose inert journal comes first.
 func TestSwitchLeftover_AnInertJournalDoesNotHideABlockingOne(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
 	f.transcript(t, "work", f.project)
-	inst := f.claude("inert-and-blocking", "")
-	seedSwitchJournal(t, inst, "work", nil)
-	inst.Account = "work"
-	blocking := seedSwitchJournal(t, inst, "spare", inState(switchInstalled))
+	var inst *Instance
+	var inert, blocking string
+	for i := 0; inert == "" || inert > blocking; i++ {
+		inst = f.claude("inert-and-blocking-"+strconv.Itoa(i), "")
+		inert = seedSwitchJournal(t, inst, "work", nil)
+		inst.Account = "work"
+		blocking = seedSwitchJournal(t, inst, "spare", inState(switchInstalled))
+	}
 
 	requireSwitchBlockedBy(t, f, inst, blocking)
-	require.Len(t, switchJournalsOf(t, inst.ID), 2, "nothing is deleted")
+	require.NoFileExists(t, inert)
+	require.Len(t, switchJournalsOf(t, inst.ID), 2, "the inert journal is archived, not deleted")
+}
+
+// Two blocking journals never block each other's own retries: that would leave
+// no way out.
+func TestSwitchLeftover_ABlockingJournalsOwnRetryIsNeverBlocked(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	f.transcript(t, "work", f.project)
+	inst := f.claude("two-blocking", "work")
+	seedSwitchJournal(t, inst, "spare", inState(switchInstalled))
+	seedSwitchJournal(t, inst, "personal", inState(switchStaged))
+
+	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+	require.NoError(t, err)
+	require.Equal(t, "personal", inst.Account)
+}
+
+// Nor is the request's own inert journal: a retry of it is refused while
+// another request's journal may have stopped the source. That one can still be
+// retried, and then the inert one no longer matters.
+func TestSwitchLeftover_AnInertRetryDoesNotGoAroundABlockingOne(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	f.transcript(t, "work", f.project)
+	inst := f.claude("inert-retry", "work")
+	blocking := seedSwitchJournal(t, inst, "spare", inState(switchStaged))
+	own := seedSwitchJournal(t, inst, "personal", nil)
+
+	requireSwitchBlockedBy(t, f, inst, blocking)
+	require.Equal(t, switchPrepared, loadedSwitchJournal(t, own).State)
+	_, err := SwitchAccount(f.cfg, inst, "spare", AccountSwitchOptions{NoRestart: true})
+	require.NoError(t, err)
+	require.Equal(t, "spare", inst.Account)
+}
+
+func TestSwitchLeftover_ALoneInertJournalIsStillRetried(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	f.transcript(t, "work", f.project)
+	inst := f.claude("lone-inert", "work")
+	own := seedSwitchJournal(t, inst, "personal", nil)
+
+	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+	require.NoError(t, err)
+	require.Equal(t, "personal", inst.Account)
+	require.Equal(t, switchCommitted, loadedSwitchJournal(t, own).State, "the retry resumed its own journal")
+	require.Len(t, switchJournalsOf(t, inst.ID), 1)
 }
 
 // Nor is the request's own failed journal. Without this, closing a failed

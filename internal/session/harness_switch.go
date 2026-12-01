@@ -212,9 +212,11 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			return resultFromCompletedJournal(preview, completed), nil
 		}
 	}
-	// This request's own failed journal must not hide another request's
-	// unfinished one: that switch may have stopped the source.
-	if journal == nil || journal.State == switchFailed {
+	// This request's own failed or inert journal must not hide another
+	// request's unfinished one: that switch may have stopped the source. A
+	// journal that may itself have stopped the source is always resumed. Two of
+	// them would otherwise block each other's retries, with no way out.
+	if journal == nil || journal.State == switchFailed || switchJournalInert(journal) {
 		if incompletePath, findErr := blockingSwitchJournalPath(inst.ID, journalPath); findErr != nil {
 			return nil, findErr
 		} else if incompletePath != "" {
@@ -294,21 +296,15 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		return nil, fmt.Errorf("target Claude account %q has no resolved config dir", preview.TargetAccount)
 	}
 	closable := journal == nil || switchJournalInert(journal)
-	// Prove the exact source before anything is journaled or copied, including
-	// that it is keyed to the dir the restarted session resumes in (it would
-	// restart with an empty conversation otherwise).
+	// Prove the exact source before anything is journaled or copied.
 	var sourcePath, sourceHash string
 	var sourceBytes int64
 	if inst.ClaudeSessionID != "" {
-		export, err := ExportClaudeContext(inst, 0)
-		if err == nil {
-			err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
-		}
+		source, err := provenClaudeSource(inst)
 		if err != nil {
-			return switchFailedBeforeStop(journalPath, journal, closable, fmt.Errorf("exact source preflight failed: %w", err))
+			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
-		artifact := export.Manifest.Artifact
-		sourcePath, sourceHash, sourceBytes = artifact.Path, artifact.SourceSHA256, artifact.SourceBytes
+		sourcePath, sourceHash, sourceBytes = source.Path, source.SourceSHA256, source.SourceBytes
 	}
 
 	j := journal
@@ -322,12 +318,15 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	}
 	if sourcePath != "" {
 		// A running session may have written while the journal was saved.
-		// Transcripts only grow, so the size shows it without hashing a large
-		// one twice. The staged copy is still checked against this hash.
+		// Transcripts only grow, so the size shows it without reading a large
+		// one twice. A changed source gets the whole check again, before the
+		// stop. The staged copy is still checked against this hash.
 		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes {
-			if sourceHash, err = sha256File(sourcePath); err != nil {
+			source, err := provenClaudeSource(inst)
+			if err != nil {
 				return switchFailedBeforeStop(journalPath, j, closable, err)
 			}
+			sourcePath, sourceHash = source.Path, source.SourceSHA256
 		}
 		j.SourcePath, j.SourceSHA256 = sourcePath, sourceHash
 	}
@@ -868,6 +867,20 @@ var (
 
 func startNativeSwitchInstance(inst *Instance) error {
 	return nativeSwitchStart(inst)
+}
+
+// provenClaudeSource reads a native Claude switch's exact source and checks its
+// identity, and that it is keyed to the dir the restarted session resumes in (it
+// would restart with an empty conversation otherwise).
+func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
+	export, err := ExportClaudeContext(inst, 0)
+	if err == nil {
+		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
+	}
+	if err != nil {
+		return ContextArtifact{}, fmt.Errorf("exact source preflight failed: %w", err)
+	}
+	return export.Manifest.Artifact, nil
 }
 
 // stopNativeClaudeSource stops a native Claude switch's source, but never while
@@ -1934,7 +1947,13 @@ func loadSwitchJournal(path string) (*switchJournal, error) {
 	if err := json.Unmarshal(data, &j); err != nil {
 		return nil, fmt.Errorf("read switch journal: %w", err)
 	}
-	if !bytes.Contains(data, []byte(`"codex_detected_at"`)) {
+	var saved struct {
+		Source map[string]json.RawMessage `json:"source"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, fmt.Errorf("read switch journal: %w", err)
+	}
+	if _, ours := saved.Source["codex_detected_at"]; !ours {
 		j.SavedByOtherBuild = true
 	}
 	return &j, nil
