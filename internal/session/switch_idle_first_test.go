@@ -391,7 +391,7 @@ func realWait(t *testing.T, pane *scriptedSwitchPane, tool string) error {
 	fastSwitchClock(t)
 	source := switchSource
 	t.Cleanup(func() { switchSource = source })
-	switchSource = func(*Instance) (switchExitPane, string, error) { return pane, tool, nil }
+	switchSource = func(*Instance) (switchWaitPane, string, error) { return pane, tool, nil }
 	return productionSwitchWaitIdle(nil)
 }
 

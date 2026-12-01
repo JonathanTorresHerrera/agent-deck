@@ -178,6 +178,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	if err != nil {
 		return nil, err
 	}
+	requestPath := journalPath
 	lock, err := AcquireConfigFileLock(journalPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
@@ -267,7 +268,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		if archived != "" {
 			removeFailedSwitchStage(journal)
 		}
-		journal = nil
+		journal, journalPath = nil, requestPath // the failed one can be at the old path
 	}
 	if IsClaudeCompatible(preview.SourceTool) && IsClaudeCompatible(preview.TargetHarness) {
 		return executeNativeClaudeSwitch(cfg, inst, preview, opts, journalPath, journal)
@@ -304,12 +305,11 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	}
 	closable := journal == nil || switchJournalInert(journal)
 	// The copy below can be gigabytes, and a session that stays busy can't be
-	// switched. So wait for it before anything is read, saved or copied. If it
-	// stops by itself, there is nothing left to wait for. A journal that may
-	// have stopped its source is resumed as before.
+	// switched. So wait for it before anything is read, saved or copied. A
+	// journal that may have stopped its source is resumed as before.
 	if closable && wasRunning {
 		setSwitchStep(opts, "waiting_for_idle")
-		if err := nativeSwitchWaitIdle(inst); err != nil && nativeSwitchRunning(inst) {
+		if err := nativeSwitchWaitIdle(inst); err != nil {
 			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
 	}
@@ -553,17 +553,25 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	wasRunning := nativeSwitchRunning(inst)
 	if preview.TargetAccount != inst.Account {
-		// As for Claude. Until it is idle, a session can also change its ID, so
-		// wait before reading that too. Any resumed journal is handled as before.
-		if journal == nil && wasRunning {
-			setSwitchStep(opts, "waiting_for_idle")
-			if err := nativeSwitchWaitIdle(inst); err != nil && nativeSwitchRunning(inst) {
-				return nil, err
-			}
-		}
+		// Only a running Codex proves which conversation is its own. So that is
+		// read before the wait, in case it stops by itself. If it still runs
+		// after the wait, it is read again, because it can change until then.
 		setSwitchStep(opts, "resolve_session_id")
 		if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
 			return nil, fmt.Errorf("resolve Codex session ID: %w", err)
+		}
+		// As for Claude. Any resumed journal is handled as before.
+		if journal == nil && wasRunning {
+			setSwitchStep(opts, "waiting_for_idle")
+			if err := nativeSwitchWaitIdle(inst); err != nil {
+				return nil, err
+			}
+			if nativeSwitchRunning(inst) {
+				setSwitchStep(opts, "resolve_session_id")
+				if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
+					return nil, fmt.Errorf("resolve Codex session ID: %w", err)
+				}
+			}
 		}
 		inst.runtimeCodexHome = inst.getCodexHomeDir()
 		preview.SourceSessionID = inst.CodexSessionID

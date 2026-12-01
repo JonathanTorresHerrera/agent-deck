@@ -31,6 +31,12 @@ type switchExitPane interface {
 	ForgetCachedExistence()
 }
 
+// switchWaitPane can also ask tmux whether the source still exists.
+type switchWaitPane interface {
+	switchExitPane
+	ProbeExists() (bool, error)
+}
+
 type switchStopError struct {
 	Cause             error
 	ExitSubmitted     bool
@@ -69,7 +75,7 @@ var switchExitAlive = func(pid int) bool {
 
 // switchSourcePane returns the pane of a session that a switch can stop, and
 // the agent in it ("claude" or "codex").
-func switchSourcePane(inst *Instance) (switchExitPane, string, error) {
+func switchSourcePane(inst *Instance) (switchWaitPane, string, error) {
 	if inst == nil {
 		return nil, "", switchStopFailure(errors.New("switch source is nil"), false, false)
 	}
@@ -91,17 +97,23 @@ func switchSourcePane(inst *Instance) (switchExitPane, string, error) {
 
 // gracefulSwitchWaitIdle waits until gracefulSwitchStop could ask the source to
 // exit. A switch calls it before it copies the conversation, so a session that
-// stays busy is never copied. It only looks at the screen. The stop closes
-// Claude's exit dialog or weekly-limit menu, after "staged" is saved.
+// stays busy is never copied. It only looks at the screen. The stop deals with
+// Claude's exit dialog and weekly-limit menu, after "staged" is saved.
+//
+// If the source stops by itself, there is nothing left to wait for. Only tmux
+// saying that it's gone counts. tmux itself can fail too, for example when
+// memory is low, while the source still runs.
 func gracefulSwitchWaitIdle(inst *Instance) error {
 	pane, tool, err := switchSource(inst)
 	if err != nil {
 		return err
 	}
-	if _, err = waitSwitchIdle(pane, tool, true); err != nil {
-		// The source may have stopped by itself. The caller checks that next,
-		// so a cached answer must not say that it still exists.
-		pane.ForgetCachedExistence()
+	if _, err = waitSwitchIdle(pane, tool, true); err == nil {
+		return nil
+	}
+	if exists, probeErr := pane.ProbeExists(); probeErr == nil && !exists {
+		pane.ForgetCachedExistence() // or the switch could still try to stop it
+		return nil
 	}
 	return err
 }
