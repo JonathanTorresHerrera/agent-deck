@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ import (
 // keyboard, so the source never counted as idle. Option 3 spends money.
 func weeklyLimitMenuLines() []string {
 	return []string{
-		"  ⎿ \u00a0You've hit your weekly limit · resets Dec 2, 12am (America/Denver)",
+		"  ⎿ \u00a0You've hit your weekly limit · resets Dec 2, 12am (America/New_York)",
 		"     /usage-credits to finish what you’re working on.",
 		strings.Repeat("▔", 60),
 		"  What do you want to do?",
@@ -57,16 +58,23 @@ func fastSwitchClock(t *testing.T) {
 
 func TestGracefulSwitchExitClosesTheWeeklyLimitMenuWithOneEsc(t *testing.T) {
 	for name, frame := range map[string]string{
-		"> marker, first option":    menuFrame(nil),
-		"❯ marker, first option":    menuFrame(replaceLine("> 1.", "❯ 1.")),
-		"third option highlighted":  menuFrame(func(l []string) []string { return replaceLine("    3.", "  > 3.")(replaceLine("  > 1.", "    1.")(l)) }),
+		"> marker, first option":   menuFrame(nil),
+		"❯ marker, first option":   menuFrame(replaceLine("> 1.", "❯ 1.")),
+		"third option highlighted": menuFrame(func(l []string) []string { return replaceLine("    3.", "  > 3.")(replaceLine("  > 1.", "    1.")(l)) }),
+		"limit message wrapped": menuFrame(func(l []string) []string {
+			wrapped := []string{"  ⎿ \u00a0You've hit your weekly limit · resets", "     Dec 2, 12am (America/New_York)", "     /usage-credits to finish what", "     you’re working on."}
+			return append(wrapped, l[2:]...)
+		}),
+		"option 2 without its date": menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at 12am")),
+		"message without its date":  menuFrame(replaceLine("resets Dec 2, 12am", "resets 12am")),
 		"a different reset time":    menuFrame(replaceLine("Dec 2, 12am", "Jan 14, 3:30pm")),
 		"colour codes in the frame": menuFrame(replaceLine("What do you want to do?", "\x1b[1mWhat do you want to do?\x1b[0m")),
 	} {
 		t.Run(name, func(t *testing.T) {
 			fastSwitchClock(t)
-			// The menu stays for a moment after Esc, then the input box is back.
-			pane := &scriptedSwitchPane{frames: []string{frame, frame, claudeSwitchFrame(""), claudeSwitchFrame("")}}
+			// It is there on two checks in a row, and for a moment after Esc.
+			// Then the input box is back.
+			pane := &scriptedSwitchPane{frames: []string{frame, frame, frame, claudeSwitchFrame(""), claudeSwitchFrame("")}}
 			if err := gracefulSwitchExit(pane, "claude", nil); err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +97,7 @@ func TestGracefulSwitchExitNeedsTheInputBoxBackAfterEsc(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fastSwitchClock(t)
-			pane := &scriptedSwitchPane{frames: []string{menuFrame(nil), after}}
+			pane := &scriptedSwitchPane{frames: []string{menuFrame(nil), menuFrame(nil), after}}
 			err := gracefulSwitchExit(pane, "claude", nil)
 			if err == nil || !strings.Contains(err.Error(), "did not become idle") {
 				t.Fatalf("the switch must stop here: %v", err)
@@ -124,6 +132,15 @@ func TestGracefulSwitchExitPressesNothingOnAnyOtherScreen(t *testing.T) {
 		"an extra option": menuFrame(func(l []string) []string {
 			return replaceLine("    3. Switch", "    3. Upgrade your plan\n    4. Switch")(l)
 		}),
+		"option 1 has more text":        menuFrame(replaceLine("limit to reset", "limit to reset now")),
+		"option 2 is reworded":          menuFrame(replaceLine("continue automatically", "carry on automatically")),
+		"option 2 has another date":     menuFrame(replaceLine("automatically at Dec 2", "automatically at Dec 3")),
+		"option 2 has another time":     menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at 2am")),
+		"message has no time zone":      menuFrame(replaceLine(" (America/New_York)", "")),
+		"option 2 has no date":          menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at")),
+		"option 3 is reworded":          menuFrame(replaceLine("3. Switch to usage credits", "3. Buy usage credits")),
+		"no border above the question":  menuFrame(replaceLine(strings.Repeat("▔", 60), "")),
+		"another border":                menuFrame(replaceLine(strings.Repeat("▔", 60), strings.Repeat("─", 60))),
 		"options in another order":      menuFrame(func(l []string) []string { l[5], l[7] = l[7], l[5]; return l }),
 		"different option text":         menuFrame(replaceLine("Stop and wait for limit to reset", "Stop and wait")),
 		"a different question":          menuFrame(replaceLine("What do you want to do?", "Continue?")),
@@ -154,3 +171,70 @@ func TestGracefulSwitchExitPressesNothingOnAnyOtherScreen(t *testing.T) {
 		}
 	})
 }
+
+// A menu that is drawn for a moment, or on a screen that is still changing, may
+// be gone before Esc gets there.
+func TestGracefulSwitchExitNeedsTheSameMenuTwiceInARow(t *testing.T) {
+	other := menuFrame(replaceLine("Dec 2", "Dec 9"))
+	for name, frames := range map[string][]string{
+		"seen only once":           {menuFrame(nil), claudeSwitchFrame("operator draft")},
+		"seen twice, not in a row": {menuFrame(nil), claudeSwitchFrame("operator draft"), menuFrame(nil), claudeSwitchFrame("operator draft")},
+		"the menu changed":         {menuFrame(nil), other, claudeSwitchFrame("operator draft")},
+		"the text above changed":   {"1 line\n" + menuFrame(nil), "2 lines\n" + menuFrame(nil), claudeSwitchFrame("operator draft")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fastSwitchClock(t)
+			pane := &scriptedSwitchPane{frames: frames}
+			if err := gracefulSwitchExit(pane, "claude", nil); err == nil || !strings.Contains(err.Error(), "did not become idle") {
+				t.Fatalf("the switch must stop here: %v", err)
+			}
+			if len(pane.keys) != 0 || pane.exitKeys != 0 || len(pane.typed) != 0 {
+				t.Fatalf("nothing may be pressed: %+v", pane)
+			}
+		})
+	}
+}
+
+// A conversation can quote Claude's dialog about background work right above
+// the real menu. That dialog is answered with Enter, which here would choose
+// the menu's highlighted option.
+func TestGracefulSwitchExitNeverAnswersAQuotedExitDialogAboveTheMenu(t *testing.T) {
+	for name, marked := range map[string]int{"option 1 marked": 1, "option 2 marked": 2, "option 3 marked": 3} {
+		for _, selected := range []string{"1.", "3."} {
+			t.Run(name+", menu on "+selected, func(t *testing.T) {
+				fastSwitchClock(t)
+				menu := menuFrame(func(l []string) []string {
+					if selected == "3." {
+						l = replaceLine("    3.", "  > 3.")(replaceLine("  > 1.", "    1.")(l))
+					}
+					return l
+				})
+				frame := claudeBackgroundExitFrame(marked) + "\n" + menu
+				pane := &scriptedSwitchPane{frames: []string{frame, frame, claudeSwitchFrame(""), claudeSwitchFrame("")}}
+				if err := gracefulSwitchExit(pane, "claude", nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Join(pane.keys, ","); got != "Escape" {
+					t.Fatalf("keys pressed = %q, want exactly one Escape", got)
+				}
+			})
+		}
+	}
+	// The real dialog is still answered.
+	if selected, open := claudeBackgroundExitSelection(claudeBackgroundExitFrame(2)); !open || selected != 2 {
+		t.Fatalf("the real dialog was not seen: %d, %v", selected, open)
+	}
+}
+
+func TestGracefulSwitchExitStopsIfEscCannotBeSent(t *testing.T) {
+	fastSwitchClock(t)
+	pane := &failingKeyPane{scriptedSwitchPane{frames: []string{menuFrame(nil)}}}
+	err := gracefulSwitchExit(pane, "claude", nil)
+	if err == nil || !strings.Contains(err.Error(), "close the weekly-limit menu") || pane.reads != 2 || pane.exitKeys != 0 {
+		t.Fatalf("a failed Esc must stop the switch at once: %v, %+v", err, pane)
+	}
+}
+
+type failingKeyPane struct{ scriptedSwitchPane }
+
+func (p *failingKeyPane) SendNamedKey(string) error { return errors.New("pane is gone") }

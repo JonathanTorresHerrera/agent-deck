@@ -110,7 +110,7 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 		return switchStopFailure(errors.New("cannot identify switch source process: invalid pane PID"), false, false)
 	}
 	deadline := switchExitNow().Add(switchIdleWait)
-	exitDialogOpen, limitMenuClosed := false, false
+	exitDialogOpen, limitMenuClosed, limitMenu := false, false, ""
 	for {
 		raw, captureErr := pane.CapturePaneFresh()
 		if captureErr != nil {
@@ -126,13 +126,19 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 			}
 			// An account at its weekly limit keeps this menu open, so its session
 			// could never be moved to another account. Esc closes it without
-			// choosing anything. It is pressed once, and the loop still waits
-			// for an empty input box before the exit keys.
-			if !limitMenuClosed && claudeWeeklyLimitMenuOpen(raw) {
-				limitMenuClosed = true
-				if err := pane.SendNamedKey("Escape"); err != nil {
-					return switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
+			// choosing anything. It is pressed once, and only if two checks in a
+			// row saw the same screen, so it can't land on one that only showed
+			// the menu for a moment. The loop still waits for an empty input box
+			// before the exit keys.
+			if !limitMenuClosed {
+				menu := claudeWeeklyLimitMenu(raw)
+				if menu != "" && menu == limitMenu {
+					limitMenuClosed = true
+					if err := pane.SendNamedKey("Escape"); err != nil {
+						return switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
+					}
 				}
+				limitMenu = menu
 			}
 		}
 		if !switchExitNow().Before(deadline) {
@@ -196,6 +202,12 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 // Claude asks what to do with scheduled tasks before exiting. Only this
 // exact dialog is safe to automate; other dialogs still block the switch.
 func claudeBackgroundExitSelection(raw string) (int, bool) {
+	// Text from that dialog can be quoted above the weekly-limit menu, which
+	// supplies "Enter to confirm". Enter there would choose the menu's
+	// highlighted option, and one of them spends money.
+	if claudeWeeklyLimitMenu(raw) != "" {
+		return 0, false
+	}
 	lines := strings.Split(tmux.StripANSI(raw), "\n")
 	if len(lines) > 30 {
 		lines = lines[len(lines)-30:]
@@ -225,12 +237,14 @@ func claudeBackgroundExitSelection(raw string) (int, bool) {
 	return 0, false
 }
 
-// claudeWeeklyLimitMenuOpen reports whether the screen ends with exactly the
-// menu Claude shows at its weekly limit: its question, its three options in
-// order with one highlighted, and its footer as the last line, under the limit
-// message. One option spends money, so nothing may ever choose one: the only
-// key this menu may get is Esc. Any other wording is another dialog.
-func claudeWeeklyLimitMenuOpen(raw string) bool {
+// claudeWeeklyLimitMenu returns the screen's text, without blank lines, if it
+// ends with exactly the menu Claude shows at its weekly limit, or "". From the
+// bottom up, that is: its footer, its three options in order with one
+// highlighted, its question, its border, and just above it the limit message
+// with the same reset time as option 2. The message may be wrapped. One option spends
+// money, so nothing may ever choose one: the only key this menu may get is Esc.
+// Any other wording is another dialog.
+func claudeWeeklyLimitMenu(raw string) string {
 	var lines []string
 	for _, line := range strings.Split(tmux.StripANSI(raw), "\n") {
 		if line = strings.TrimSpace(line); line != "" {
@@ -238,25 +252,37 @@ func claudeWeeklyLimitMenuOpen(raw string) bool {
 		}
 	}
 	top := len(lines) - 5
-	if top < 1 || lines[top] != "What do you want to do?" || lines[top+4] != "Enter to confirm · Esc to cancel" {
-		return false
+	if top < 2 || strings.Trim(lines[top-1], "▔") != "" || lines[top] != "What do you want to do?" ||
+		lines[top+4] != "Enter to confirm · Esc to cancel" {
+		return ""
 	}
 	highlighted := 0
-	for i, want := range []string{"1. Stop and wait for limit to reset", "2. Wait here, then continue automatically at ", "3. Switch to usage credits"} {
-		option := lines[top+1+i]
+	var options [3]string
+	for i := range options {
+		options[i] = lines[top+1+i]
 		for _, marker := range []string{"> ", "❯ "} {
-			if rest, ok := strings.CutPrefix(option, marker); ok {
+			if rest, ok := strings.CutPrefix(options[i], marker); ok {
 				highlighted++
-				option = strings.TrimSpace(rest)
+				options[i] = strings.TrimSpace(rest)
 				break
 			}
 		}
-		if option != want && (i != 1 || !strings.HasPrefix(option, want)) { // option 2 ends with a date
-			return false
-		}
 	}
-	above := lines[max(0, top-3):top]
-	return highlighted == 1 && strings.Contains(strings.Join(above, "\n"), "hit your weekly limit")
+	resumes, ok := strings.CutPrefix(options[1], "2. Wait here, then continue automatically at ")
+	above := strings.Join(strings.Fields(strings.Join(lines[max(0, top-6):top-1], " ")), " ")
+	_, message, found := strings.Cut(above, "hit your weekly limit · resets ")
+	resets, _, zoned := strings.Cut(message, " (")
+	if highlighted != 1 || options[0] != "1. Stop and wait for limit to reset" || !ok || options[2] != "3. Switch to usage credits" ||
+		!found || !zoned || !sameResetTime(resets, resumes) {
+		return ""
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sameResetTime reports whether Claude shows the same reset time twice. Near the
+// reset it may leave out the date, so "Dec 2, 12am" and "12am" match.
+func sameResetTime(a, b string) bool {
+	return a != "" && b != "" && (a == b || strings.HasSuffix(a, ", "+b) || strings.HasSuffix(b, ", "+a))
 }
 
 func confirmClaudeBackgroundExit(pane switchExitPane) error {
