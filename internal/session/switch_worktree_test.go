@@ -46,6 +46,7 @@ func TestClaudeInWorktree_TheNewestRecordCounts(t *testing.T) {
 		{"a half-written last line", inWorktreeRecord + leftWorktree[:len(leftWorktree)/2], true},
 		{"a message that quotes a record", leftWorktree + message(inWorktreeRecord), false},
 		{"a record inside another one", leftWorktree + `{"type":"progress","data":` + strings.TrimSpace(inWorktreeRecord) + "}\n", false},
+		{"another kind of record", leftWorktree + `{"type":"progress","about":"worktree-state","worktreeSession":{"worktreePath":"/repo/w"}}` + "\n", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "transcript.jsonl")
@@ -59,6 +60,8 @@ func TestClaudeInWorktree_TheNewestRecordCounts(t *testing.T) {
 	t.Run("a transcript that can't be read", func(t *testing.T) {
 		_, err := claudeInWorktree(filepath.Join(t.TempDir(), "missing.jsonl"))
 		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = claudeInWorktree(t.TempDir()) // a folder can be opened, but not read
+		require.Error(t, err)
 	})
 }
 
@@ -119,6 +122,17 @@ func TestSwitchWorktree_AStoppedSessionIsSwitched(t *testing.T) {
 	}
 }
 
+// stopOnPane runs the real stop on a fake pane. Its agent never exits, so
+// nothing is torn down.
+func stopOnPane(t *testing.T, inst *Instance, pane *scriptedSwitchPane, tool string) error {
+	t.Helper()
+	source, alive := switchSource, switchExitAlive
+	t.Cleanup(func() { switchSource, switchExitAlive = source, alive })
+	switchSource = func(*Instance) (switchWaitPane, string, error) { return pane, tool, nil }
+	switchExitAlive = func(int) bool { return true }
+	return gracefulSwitchStop(inst)
+}
+
 // A session can also enter a worktree later, during the copy or while the stop
 // waits for it. So the stop itself looks right before it presses the exit keys.
 // That protects every switch that stops a Claude session, also to another tool.
@@ -142,18 +156,15 @@ func TestSwitchWorktree_TheStopLooksRightBeforeTheExitKeys(t *testing.T) {
 			tt.change(t, s)
 			pane := &scriptedSwitchPane{frames: []string{claudeSwitchFrame("a draft"), claudeSwitchFrame("")}}
 			fastSwitchClock(t)
-			source, sleep, alive := switchSource, switchExitSleep, switchExitAlive
-			t.Cleanup(func() { switchSource, switchExitSleep, switchExitAlive = source, sleep, alive })
-			switchSource = func(*Instance) (switchWaitPane, string, error) { return pane, "claude", nil }
+			sleep := switchExitSleep
 			switchExitSleep = func(d time.Duration) {
 				if tt.waiting != "" && pane.exitKeys == 0 {
 					s.write(t, tt.waiting)
 				}
 				sleep(d)
 			}
-			switchExitAlive = func(int) bool { return true } // so nothing is torn down
 
-			err := gracefulSwitchStop(s.inst)
+			err := stopOnPane(t, s.inst, pane, "claude")
 			if tt.refused == "" {
 				require.ErrorContains(t, err, "did not exit within")
 				require.Equal(t, 1, pane.exitKeys)
@@ -168,4 +179,15 @@ func TestSwitchWorktree_TheStopLooksRightBeforeTheExitKeys(t *testing.T) {
 			require.False(t, stopErr.ExitSubmitted || stopErr.Terminated)
 		})
 	}
+}
+
+// Only Claude moves its conversation like this. A session that now uses another
+// tool can still have the ID of an old Claude conversation.
+func TestSwitchWorktree_OtherToolsAreNotChecked(t *testing.T) {
+	s := stagingSwitches["claude"](t, "codex-after-claude")
+	s.write(t, inWorktreeRecord)
+	fastSwitchClock(t)
+	pane := &scriptedSwitchPane{frames: []string{"› Ask Codex to do anything\n  model footer\n"}}
+	// The fake pane doesn't show "/exit" as Codex would, so the stop ends there.
+	require.ErrorContains(t, stopOnPane(t, s.inst, pane, "codex"), "send agent exit command")
 }
