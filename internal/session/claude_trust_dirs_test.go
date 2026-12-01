@@ -191,21 +191,41 @@ func startMountTestServer(t *testing.T, name string, wrap ...string) (socket, pi
 }
 
 // GitHub's Linux machines don't allow a real second namespace, so fake links
-// test the comparison there too.
+// test the comparison there too. After chroot, a process has another root: it's
+// in the same namespace, but the same path can be another folder.
 func TestSameMountNamespace(t *testing.T) {
-	proc := t.TempDir()
-	link := func(process, namespace string) {
+	proc, here, jail := t.TempDir(), t.TempDir(), t.TempDir()
+	link := func(process, namespace, root string) {
 		require.NoError(t, os.MkdirAll(filepath.Join(proc, process, "ns"), 0o700))
 		require.NoError(t, os.Symlink(namespace, filepath.Join(proc, process, "ns", "mnt")))
+		if root != "" {
+			require.NoError(t, os.Symlink(root, filepath.Join(proc, process, "root")))
+		}
 	}
 	require.False(t, sameMountNamespace(proc, 1), "neither can be read")
-	link("1", "mnt:[1]")
+	link("1", "mnt:[1]", here)
 	require.False(t, sameMountNamespace(proc, 1), "this process's own can't be read")
-	link("self", "mnt:[1]")
-	link("2", "mnt:[2]")
+	link("self", "mnt:[1]", here)
+	link("2", "mnt:[2]", here)
+	link("4", "mnt:[1]", jail)
+	link("5", "mnt:[1]", "")
+	link("6", "mnt:[1]", here+"/.") // the same folder by another path
 	require.True(t, sameMountNamespace(proc, 1))
-	require.False(t, sameMountNamespace(proc, 2), "another one")
-	require.False(t, sameMountNamespace(proc, 3), "tmux's can't be read")
+	require.True(t, sameMountNamespace(proc, 6), "only the folder itself counts, not its path")
+	for name, pid := range map[string]int{
+		"another namespace":             2,
+		"tmux's can't be read":          3,
+		"another root, as after chroot": 4,
+		"tmux's root can't be read":     5,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.False(t, sameMountNamespace(proc, pid))
+		})
+	}
+	t.Run("this process's root can't be read", func(t *testing.T) {
+		require.NoError(t, os.Remove(filepath.Join(proc, "self", "root")))
+		require.False(t, sameMountNamespace(proc, 1))
+	})
 }
 
 // If tmux is in another mount namespace, a session's folder can be another one
