@@ -118,29 +118,39 @@ func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(
 	}
 }
 
-// Builds before journal version 3 named their journals differently, and a
-// request found a completed one of theirs by a scan. The same rule holds.
+// Builds before journal version 3 named their journals differently: first one
+// per session, then one per request, which a request found by a scan. The same
+// rule holds for a completed journal of theirs.
 func TestSwitchReplay_AnOlderBuildsCompletedJournalIsHistoryOnceTheSessionSwitchedAgain(t *testing.T) {
-	f := newSwitchLeftoverFixture(t)
-	work := f.transcript(t, "work", f.project)
-	personal := f.transcript(t, "personal", f.project) // that build's switch to personal left this copy
-	inst := f.claude("legacy-repeat", "work")
-	source := identityForInstance(inst)
-	source.StorageTool = "" // version 2 did not save it
-	target := source
-	target.Account = "personal"
-	legacyPath, err := switchJournalPathForRequest(inst.ID, "v2-legacy-request")
-	require.NoError(t, err)
-	require.NoError(t, writeSwitchJournal(legacyPath, &switchJournal{Version: 2, OperationID: "legacy-completed", State: switchCompleted,
-		Source: source, Target: target, NoStart: true, RequestGeneration: "v2-legacy-request"}))
-	legacy := mustReadSwitchFixture(t, legacyPath)
-	// The session then came back to work with this build, and wrote more there.
-	seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
-	appendTurn(t, work, sessionTurn("written on work after coming back"))
+	for name, place := range map[string]func(*Instance) (string, error){
+		"one per session": func(inst *Instance) (string, error) { return switchJournalPath(inst.ID) },
+		"one per request": func(inst *Instance) (string, error) {
+			return switchJournalPathForRequest(inst.ID, "v2-legacy-request")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			work := f.transcript(t, "work", f.project)
+			personal := f.transcript(t, "personal", f.project) // that build's switch to personal left this copy
+			inst := f.claude("legacy-repeat", "work")
+			source := identityForInstance(inst)
+			source.StorageTool = "" // version 2 did not save it
+			target := source
+			target.Account = "personal"
+			legacyPath, err := place(inst)
+			require.NoError(t, err)
+			require.NoError(t, writeSwitchJournal(legacyPath, &switchJournal{Version: 2, OperationID: "legacy-completed", State: switchCompleted,
+				Source: source, Target: target, NoStart: true, RequestGeneration: "v2-legacy-request"}))
+			legacy := mustReadSwitchFixture(t, legacyPath)
+			// The session then came back to work with this build, and wrote more there.
+			seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
+			appendTurn(t, work, sessionTurn("written on work after coming back"))
 
-	result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "personal"}, NoStart: true})
-	require.NoError(t, err)
-	require.True(t, result.Committed)
-	require.Equal(t, string(mustReadSwitchFixture(t, work)), string(mustReadSwitchFixture(t, personal)), "the newest conversation must be installed")
-	require.Equal(t, string(legacy), string(mustReadSwitchFixture(t, legacyPath)), "that build's journal stays as it was")
+			result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "personal"}, NoStart: true})
+			require.NoError(t, err)
+			require.True(t, result.Committed)
+			require.Equal(t, string(mustReadSwitchFixture(t, work)), string(mustReadSwitchFixture(t, personal)), "the newest conversation must be installed")
+			require.Equal(t, string(legacy), string(mustReadSwitchFixture(t, legacyPath)), "that build's journal stays as it was")
+		})
+	}
 }
