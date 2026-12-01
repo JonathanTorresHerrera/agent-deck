@@ -58,8 +58,8 @@ func TestClaudeWindowsDir(t *testing.T) {
 		on := folderMount{filepath.Clean(c.dir), c.mount, windowsMounts}
 		require.Equal(t, c.want, claudeWindowsDir(c.dir, on), "%q", c.dir)
 	}
-	for _, table := range []string{"", "132", "132 80 0:70 / /mnt/d", "132 80 0:70 / /mnt/d rw - 9p", `132 80 0:70 / /mnt/d rw - drvfs D:\134`} {
-		require.Empty(t, claudeWindowsDir("/mnt/d/work", folderMount{"/mnt/d/work", "132", table}), "a cut-off table proves nothing: %q", table)
+	for _, table := range []string{"", "132", "132 80 0:70 / /mnt/d", "132 80 0:70 / /mnt/d rw - 9p", `132 80 0:70 / /mnt/d rw - drvfs D:\134`, `132 80 0:70 / - drvfs D:\134 rw`} {
+		require.Empty(t, claudeWindowsDir("/mnt/d/work", folderMount{"/mnt/d/work", "132", table}), "an incomplete table proves nothing: %q", table)
 	}
 	for escaped, point := range map[string]string{`/mnt/a\040b`: "/mnt/a b", `/mnt/a\011b`: "/mnt/a\tb", `/mnt/a\012b`: "/mnt/a\nb", `/mnt/a\134b`: `/mnt/a\b`} {
 		line := "139 80 0:76 / " + escaped + ` rw - 9p J:\134 rw,aname=drvfs;path=J:\;uid=1000`
@@ -200,15 +200,18 @@ func TestSameMountNamespace(t *testing.T) {
 	proc, here, jail := t.TempDir(), t.TempDir(), t.TempDir()
 	link := func(process, namespace, root string) {
 		require.NoError(t, os.MkdirAll(filepath.Join(proc, process, "ns"), 0o700))
-		require.NoError(t, os.Symlink(namespace, filepath.Join(proc, process, "ns", "mnt")))
+		if namespace != "" {
+			require.NoError(t, os.Symlink(namespace, filepath.Join(proc, process, "ns", "mnt")))
+		}
 		if root != "" {
 			require.NoError(t, os.Symlink(root, filepath.Join(proc, process, "root")))
 		}
 	}
 	require.False(t, sameMountNamespace(proc, 1), "neither can be read")
 	link("1", "mnt:[1]", here)
-	require.False(t, sameMountNamespace(proc, 1), "this process's own can't be read")
-	link("self", "mnt:[1]", here)
+	link("self", "", here)
+	require.False(t, sameMountNamespace(proc, 1), "this process's own can't be read, though its root can")
+	link("self", "mnt:[1]", "")
 	link("2", "mnt:[2]", here)
 	link("4", "mnt:[1]", jail)
 	link("5", "mnt:[1]", "")
