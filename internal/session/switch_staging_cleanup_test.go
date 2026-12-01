@@ -22,8 +22,8 @@ type stagingSwitch struct {
 	f      *switchLeftoverFixture
 	inst   *Instance
 	target string
-	source string // the transcript or rollout that is staged
-	more   string // a line the session can add to it
+	source string                   // the transcript or rollout that is staged
+	line   func(text string) string // a line the session can add to it
 }
 
 var stagingSwitches = map[string]func(*testing.T, string) stagingSwitch{
@@ -34,20 +34,41 @@ var stagingSwitches = map[string]func(*testing.T, string) stagingSwitch{
 		require.NoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o700))
 		require.NoError(t, os.WriteFile(sidecar, []byte("subagent\n"), 0o600))
 		return stagingSwitch{f: f, inst: f.claude(id, "work"), target: "personal", source: source,
-			more: `{"sessionId":"` + leftoverSID + `","type":"assistant","message":"more"}` + "\n"}
+			line: func(text string) string {
+				return `{"sessionId":"` + leftoverSID + `","type":"assistant","message":"` + text + `"}` + "\n"
+			}}
 	},
 	"codex": func(t *testing.T, id string) stagingSwitch {
 		f := newSwitchLeftoverFixture(t)
 		inst := f.codex(t, id)
 		source := filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2026", "12", "01", "rollout-20261201-"+inst.CodexSessionID+".jsonl")
 		return stagingSwitch{f: f, inst: inst, target: "work", source: source,
-			more: `{"type":"event_msg","payload":{"type":"agent_message"}}` + "\n"}
+			line: func(text string) string {
+				return `{"type":"event_msg","payload":{"type":"agent_message","message":"` + text + `"}}` + "\n"
+			}}
 	},
 }
 
 func (s stagingSwitch) run() error {
 	_, err := SwitchAccount(s.f.cfg, s.inst, s.target, AccountSwitchOptions{NoRestart: true})
 	return err
+}
+
+// write adds to the source, as its running session does.
+func (s stagingSwitch) write(t *testing.T, text string) {
+	t.Helper()
+	file, err := os.OpenFile(s.source, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = file.WriteString(text)
+	require.NoError(t, errors.Join(err, file.Close()))
+}
+
+// pad makes the source exactly size bytes long.
+func (s stagingSwitch) pad(t *testing.T, size int) {
+	t.Helper()
+	info, err := os.Stat(s.source)
+	require.NoError(t, err)
+	s.write(t, s.line(strings.Repeat("p", size-int(info.Size())-len(s.line("")))))
 }
 
 // failAfterStaging runs a switch whose source never goes idle. It returns that
@@ -150,6 +171,7 @@ func TestSwitchStaging_ARetryRemovesTheFailedCopy(t *testing.T) {
 	for harness, setup := range stagingSwitches {
 		t.Run(harness, func(t *testing.T) {
 			s := setup(t, harness+"-retry")
+			s.pad(t, 128<<10) // exactly two of the 64 KiB chunks that are compared
 			source := folder(t, filepath.Dir(s.source))
 			root, err := switchStageRoot(s.inst.ID)
 			require.NoError(t, err)
@@ -160,11 +182,8 @@ func TestSwitchStaging_ARetryRemovesTheFailedCopy(t *testing.T) {
 			path, first := s.failAfterStaging(t)
 
 			// The session is still running, so it keeps writing.
-			file, err := os.OpenFile(s.source, os.O_APPEND|os.O_WRONLY, 0)
-			require.NoError(t, err)
-			_, err = file.WriteString(s.more)
-			require.NoError(t, errors.Join(err, file.Close()))
-			source[filepath.Base(s.source)] += s.more
+			s.write(t, s.line("more"))
+			source[filepath.Base(s.source)] += s.line("more")
 
 			retried, second := s.failAfterStaging(t)
 			require.Equal(t, path, retried, "the same request")
@@ -245,9 +264,28 @@ func TestSwitchStaging_ACopyTheSourceNoLongerHasIsKept(t *testing.T) {
 			require.NoError(t, os.RemoveAll(filepath.Dir(source)))
 			require.NoError(t, os.Symlink(stage, filepath.Dir(source)))
 		},
+		"source folder is now a link": func(t *testing.T, source, _, _ string) {
+			dir := filepath.Dir(source)
+			require.NoError(t, os.Rename(dir, dir+"-moved"))
+			require.NoError(t, os.Symlink(dir+"-moved", dir))
+		},
+		"source is the copy under another name": func(t *testing.T, source, _, stage string) {
+			require.NoError(t, os.Remove(source))
+			require.NoError(t, os.Link(filepath.Join(stage, filepath.Base(source)), source))
+		},
+		"sidecar folder is now a link": func(t *testing.T, _, sidecar, _ string) {
+			dir := filepath.Dir(sidecar)
+			require.NoError(t, os.Rename(dir, dir+"-moved"))
+			require.NoError(t, os.Symlink(dir+"-moved", dir))
+		},
 		"sidecar file gone":    func(t *testing.T, _, sidecar, _ string) { require.NoError(t, os.Remove(sidecar)) },
 		"sidecar file changed": func(t *testing.T, _, sidecar, _ string) { write(t, sidecar, "a different subagent\n") },
 		"extra file in copy":   func(t *testing.T, _, _, stage string) { write(t, filepath.Join(stage, "only-here.jsonl"), "kept\n") },
+		"transcript in copy is now a link": func(t *testing.T, source, _, stage string) {
+			staged := filepath.Join(stage, filepath.Base(source))
+			require.NoError(t, os.Remove(staged))
+			require.NoError(t, os.Symlink(source, staged))
+		},
 		"link in copy": func(t *testing.T, source, _, stage string) {
 			require.NoError(t, os.Symlink(source, filepath.Join(stage, "link")))
 		},
@@ -264,6 +302,43 @@ func TestSwitchStaging_ACopyTheSourceNoLongerHasIsKept(t *testing.T) {
 			require.Equal(t, before, folder(t, failed.StageDir))
 		})
 	}
+}
+
+// The comparison reads 64 KiB at a time, and must reach the end of the copy.
+func TestSwitchStaging_ADifferenceAtTheVeryEndKeepsTheCopy(t *testing.T) {
+	for name, size := range map[string]int{"after two whole chunks": 128<<10 + 1000, "last byte of the second chunk": 128 << 10} {
+		t.Run(name, func(t *testing.T) {
+			s := stagingSwitches["claude"](t, "large")
+			s.pad(t, size)
+			_, failed := s.failAfterStaging(t)
+			before := folder(t, failed.StageDir)
+			data, err := os.ReadFile(s.source)
+			require.NoError(t, err)
+			require.Len(t, data, size)
+			data[size-1] = ' '
+			require.NoError(t, os.WriteFile(s.source, data, 0o600))
+
+			_ = s.run()
+			requireArchived(t, s.inst.ID, 1)
+			require.Equal(t, before, folder(t, failed.StageDir))
+		})
+	}
+}
+
+// Here the second, third and fourth chunks are the same, and the source lost the
+// last two. Bytes left over from its second chunk must not stand in for them.
+func TestSwitchStaging_ARepeatingSourceCutShortKeepsTheCopy(t *testing.T) {
+	s := stagingSwitches["claude"](t, "repeating")
+	s.pad(t, 1024)
+	line := s.line(strings.Repeat("r", 1024-len(s.line(""))))
+	s.write(t, strings.Repeat(line, 255)) // 256 KiB in all
+	_, failed := s.failAfterStaging(t)
+	before := folder(t, failed.StageDir)
+	require.NoError(t, os.Truncate(s.source, 128<<10))
+
+	_ = s.run()
+	requireArchived(t, s.inst.ID, 1)
+	require.Equal(t, before, folder(t, failed.StageDir))
 }
 
 // A journal's path alone never decides what is removed.
@@ -317,6 +392,22 @@ func TestSwitchStaging_OnlyItsOwnFolderIsRemoved(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+
+	// A link above the copy could lead the removal somewhere else. A switch
+	// never stages through one, so the retry itself fails.
+	t.Run("through a linked staging root", func(t *testing.T) {
+		s := stagingSwitches["claude"](t, "own-folder")
+		root, err := switchStageRoot(s.inst.ID)
+		require.NoError(t, err)
+		outside := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Dir(root), 0o700))
+		require.NoError(t, os.Symlink(outside, root))
+		s.seedFailed(t, filepath.Join(root, "native-1"), createdHere)
+
+		require.ErrorContains(t, s.run(), "path component is a symlink")
+		requireArchived(t, s.inst.ID, 1)
+		require.FileExists(t, filepath.Join(outside, "native-1", filepath.Base(s.source)))
+	})
 
 	// The same seeded journal with its own folder is removed, so the cases
 	// above fail only on where their folder is.
