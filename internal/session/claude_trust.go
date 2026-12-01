@@ -98,9 +98,10 @@ var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
 
 // claudeWindowsDir returns the path Windows Claude uses for dir, a folder on a
 // Windows drive that WSL mounts: "D:/work" for "/mnt/d/work". It returns "" for
-// any other folder. Only the mount table tells them apart: /mnt/d can also be a
-// Linux disk, and "D:/work" would then be another folder. A whole drive gives
-// "" too, because it is the parent of every folder on it.
+// any other folder, and whenever the mount table leaves a doubt. Only that
+// table tells them apart: /mnt/d can also be a Linux disk, or just a part of a
+// drive, and "D:/work" would then be another folder. A whole drive gives ""
+// too, because it is the parent of every folder on it.
 func claudeWindowsDir(dir, mounts string) string {
 	dir = filepath.Clean(dir)
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
@@ -115,11 +116,16 @@ func claudeWindowsDir(dir, mounts string) string {
 		// The deepest mount that holds dir counts, and of two in the same
 		// place, the later one.
 		mount := filepath.Clean(unescape.Replace(at[4]))
-		if len(mount) < len(point) || dir != mount && !strings.HasPrefix(dir, strings.TrimSuffix(mount, "/")+"/") {
+		if dir != mount && !strings.HasPrefix(dir, strings.TrimSuffix(mount, "/")+"/") {
+			continue
+		}
+		if len(mount) < len(point) {
+			drive = "" // this later mount may hide the deeper one
 			continue
 		}
 		point, drive = mount, ""
-		if source := unescape.Replace(from[1]); (from[0] == "9p" || from[0] == "drvfs") && windowsDriveRE.MatchString(source) {
+		// Another root than "/" means that only that part of the drive is here.
+		if source := unescape.Replace(from[1]); at[3] == "/" && (from[0] == "9p" || from[0] == "drvfs") && windowsDriveRE.MatchString(source) {
 			drive = strings.ToUpper(source[:2])
 		}
 	}
