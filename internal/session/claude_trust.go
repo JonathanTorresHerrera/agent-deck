@@ -129,7 +129,13 @@ var folderMountLimit = 10 * time.Second
 // that runs as administrator, the same path can be another folder. Without a
 // server, or in any doubt, the answer is no. Tests replace it.
 var tmuxSeesSameMounts = func(socketName string) bool {
-	pid, err := strconv.Atoi(tmuxServerPID(socketName))
+	server := tmuxServerPID(socketName)
+	if socketName == "" && tmuxServerPID("default") != server {
+		// Without a name, tmux follows $TMUX. That isn't the default server, so
+		// it's unclear which one the session is on, or will start on.
+		return false
+	}
+	pid, err := strconv.Atoi(server)
 	return err == nil && sameMountNamespace("/proc", pid)
 }
 
