@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,17 @@ func menuFrame(edit func([]string) []string) string {
 	return "earlier output\n" + strings.Join(lines, "\n")
 }
 
+// olderMessageFrame is the menu with two limit messages above it: an older
+// weekly one, and then the one that opened the menu.
+func olderMessageFrame(newest string) string {
+	return menuFrame(func(l []string) []string {
+		l = replaceLine("automatically at Dec 2, 12am", "automatically at 12am")(l)
+		older := l[0]
+		l[0] = strings.Replace(older, "You've hit your weekly limit · resets Dec 2, 12am", newest, 1)
+		return append([]string{older, "", "❯ continue", ""}, l...)
+	})
+}
+
 func replaceLine(old, with string) func([]string) []string {
 	return func(lines []string) []string {
 		for i, line := range lines {
@@ -58,15 +70,15 @@ func fastSwitchClock(t *testing.T) {
 
 func TestGracefulSwitchExitClosesTheWeeklyLimitMenuWithOneEsc(t *testing.T) {
 	for name, frame := range map[string]string{
-		"> marker, first option":   menuFrame(nil),
-		"❯ marker, first option":   menuFrame(replaceLine("> 1.", "❯ 1.")),
-		"third option highlighted": menuFrame(func(l []string) []string { return replaceLine("    3.", "  > 3.")(replaceLine("  > 1.", "    1.")(l)) }),
+		"> marker, first option":                           menuFrame(nil),
+		"❯ marker, first option":                           menuFrame(replaceLine("> 1.", "❯ 1.")),
+		"third option highlighted":                         menuFrame(func(l []string) []string { return replaceLine("    3.", "  > 3.")(replaceLine("  > 1.", "    1.")(l)) }),
+		"older weekly message, newer one without its date": olderMessageFrame("You've hit your weekly limit · resets 12am"),
 		"limit message wrapped": menuFrame(func(l []string) []string {
 			wrapped := []string{"  ⎿ \u00a0You've hit your weekly limit · resets", "     Dec 2, 12am (America/New_York)", "     /usage-credits to finish what", "     you’re working on."}
 			return append(wrapped, l[2:]...)
 		}),
 		"option 2 without its date": menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at 12am")),
-		"message without its date":  menuFrame(replaceLine("resets Dec 2, 12am", "resets 12am")),
 		"a different reset time":    menuFrame(replaceLine("Dec 2, 12am", "Jan 14, 3:30pm")),
 		"colour codes in the frame": menuFrame(replaceLine("What do you want to do?", "\x1b[1mWhat do you want to do?\x1b[0m")),
 	} {
@@ -121,6 +133,9 @@ func TestGracefulSwitchExitPressesNothingOnAnyOtherScreen(t *testing.T) {
 			return kept
 		}
 	}
+	prompt := func(text string) func([]string) []string {
+		return func(lines []string) []string { return append(append(lines[:2:2], text), lines[2:]...) }
+	}
 	add := func(text string) func([]string) []string {
 		return func(lines []string) []string { return append(lines, text) }
 	}
@@ -132,11 +147,24 @@ func TestGracefulSwitchExitPressesNothingOnAnyOtherScreen(t *testing.T) {
 		"an extra option": menuFrame(func(l []string) []string {
 			return replaceLine("    3. Switch", "    3. Upgrade your plan\n    4. Switch")(l)
 		}),
-		"option 1 has more text":        menuFrame(replaceLine("limit to reset", "limit to reset now")),
-		"option 2 is reworded":          menuFrame(replaceLine("continue automatically", "carry on automatically")),
-		"option 2 has another date":     menuFrame(replaceLine("automatically at Dec 2", "automatically at Dec 3")),
-		"option 2 has another time":     menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at 2am")),
-		"message has no time zone":      menuFrame(replaceLine(" (America/New_York)", "")),
+		"option 1 has more text":    menuFrame(replaceLine("limit to reset", "limit to reset now")),
+		"option 2 is reworded":      menuFrame(replaceLine("continue automatically", "carry on automatically")),
+		"option 2 has another date": menuFrame(replaceLine("automatically at Dec 2", "automatically at Dec 3")),
+		"message without its date":  menuFrame(replaceLine("resets Dec 2, 12am", "resets 12am")),
+		"another day, message undated": menuFrame(func(l []string) []string {
+			return replaceLine("resets Dec 2, 12am", "resets 12am")(replaceLine("automatically at Dec 2", "automatically at Dec 9")(l))
+		}),
+		"option 2 is only a date":                   menuFrame(replaceLine("2. Wait here, then continue automatically at Dec 2, 12am", "Dec 2, 12am")),
+		"older weekly message, newer session limit": olderMessageFrame("You've hit your session limit · resets 12am"),
+		"older weekly message, other newer message": olderMessageFrame("You're out of usage credits · resets 12am"),
+		"a newer prompt (❯)":                        menuFrame(prompt("❯ continue")),
+		"a newer prompt (>)":                        menuFrame(prompt("> continue")),
+		"limit message only quoted":                 menuFrame(replaceLine("⎿", " ")),
+		"option 2 has another time":                 menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at 2am")),
+		"message has no time zone":                  menuFrame(replaceLine(" (America/New_York)", "")),
+		"no time zone, nothing after the time": menuFrame(func(l []string) []string {
+			return replaceLine(" (America/New_York)", "")(append(l[:1:1], l[2:]...))
+		}),
 		"option 2 has no date":          menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically at")),
 		"option 3 is reworded":          menuFrame(replaceLine("3. Switch to usage credits", "3. Buy usage credits")),
 		"no border above the question":  menuFrame(replaceLine(strings.Repeat("▔", 60), "")),
@@ -223,6 +251,73 @@ func TestGracefulSwitchExitNeverAnswersAQuotedExitDialogAboveTheMenu(t *testing.
 	// The real dialog is still answered.
 	if selected, open := claudeBackgroundExitSelection(claudeBackgroundExitFrame(2)); !open || selected != 2 {
 		t.Fatalf("the real dialog was not seen: %d, %v", selected, open)
+	}
+}
+
+// The same quoted dialog can be above any other menu, such as another limit's,
+// which can offer to spend money too. Nothing may be pressed there.
+func TestGracefulSwitchExitNeverAnswersAQuotedExitDialogAboveAnyOtherMenu(t *testing.T) {
+	for name, menu := range map[string]string{
+		"session-limit menu":     menuFrame(replaceLine("weekly limit", "session limit")),
+		"a menu to add funds":    menuFrame(replaceLine("3. Switch to usage credits", "3. Add funds to continue")),
+		"a menu with other rows": menuFrame(replaceLine("    3. Switch", "    3. Upgrade your plan\n    4. Switch")),
+		"option 2 says shortly":  menuFrame(replaceLine("automatically at Dec 2, 12am", "automatically shortly")),
+		"option 2 wraps":         menuFrame(replaceLine("automatically at Dec 2", "automatically\n       at Dec 2")),
+		"another border":         menuFrame(replaceLine(strings.Repeat("▔", 60), strings.Repeat("─", 60))),
+		"no limit message":       menuFrame(func(l []string) []string { return l[2:] }),
+		"any other question":     "Approve this operation?\n> 1. Yes\n  2. No\nEnter to confirm · Esc to cancel",
+	} {
+		for quoted := 1; quoted <= 3; quoted++ {
+			t.Run(name+", option "+strconv.Itoa(quoted)+" quoted", func(t *testing.T) {
+				fastSwitchClock(t)
+				pane := &scriptedSwitchPane{frames: []string{claudeBackgroundExitFrame(quoted) + "\n" + menu}}
+				err := gracefulSwitchExit(pane, "claude", nil)
+				if len(pane.keys) != 0 || pane.exitKeys != 0 || len(pane.typed) != 0 {
+					t.Fatalf("nothing may be pressed, got keys %q: %+v", pane.keys, pane)
+				}
+				if err == nil || !strings.Contains(err.Error(), "did not become idle") {
+					t.Fatalf("the switch must stop here: %v", err)
+				}
+			})
+		}
+	}
+	// Above a real dialog, its quoted copy doesn't count either.
+	if selected, open := claudeBackgroundExitSelection(claudeBackgroundExitFrame(2) + "\n" + claudeBackgroundExitFrame(1)); !open || selected != 1 {
+		t.Fatalf("selection = %d, %v; want 1, the real dialog's", selected, open)
+	}
+}
+
+// This is how Claude 2.1.331 draws the dialog. Earlier prompts above it have the
+// same marker as the selected option.
+func TestClaudeBackgroundExitDialogIsFoundAsClaudeDrawsIt(t *testing.T) {
+	for _, marker := range []string{"> ", "❯ "} {
+		for selected := 1; selected <= 3; selected++ {
+			options := []string{"1. Exit and stop tasks", "2. Move to background and exit", "3. Stay"}
+			for i, option := range options {
+				options[i] = "    " + option
+				if i+1 == selected {
+					options[i] = "  " + marker + option
+				}
+			}
+			screen := strings.Join([]string{
+				marker + "Run sleep 45 in the background.",
+				"  Ran 1 shell command",
+				"● STARTED",
+				"✻ Cogitated for 7s · done 1:43 AM · 1 shell still running",
+				strings.Repeat("─", 60),
+				"  Background work is running",
+				"  The following will stop when you exit:",
+				"",
+				"  shell · Sleep 45 seconds in background",
+				"",
+				strings.Join(options, "\n"),
+				"",
+				"  Enter to confirm · Esc to cancel",
+			}, "\n")
+			if got, open := claudeBackgroundExitSelection(screen); !open || got != selected {
+				t.Errorf("marker %q: selection = %d, %v; want %d, true", marker, got, open, selected)
+			}
+		}
 	}
 }
 
