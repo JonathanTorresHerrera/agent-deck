@@ -120,7 +120,7 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 		if ready {
 			break
 		}
-		if tool == "claude" {
+		if tool == "claude" && !limitMenuClosed {
 			if _, exitDialogOpen = claudeBackgroundExitSelection(raw); exitDialogOpen {
 				break
 			}
@@ -128,18 +128,16 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 			// could never be moved to another account. Esc closes it without
 			// choosing anything. It is pressed once, and only if two checks in a
 			// row saw the same screen, so it can't land on one that only showed
-			// the menu for a moment. The loop still waits for an empty input box
-			// before the exit keys.
-			if !limitMenuClosed {
-				menu := claudeWeeklyLimitMenu(raw)
-				if menu != "" && menu == limitMenu {
-					limitMenuClosed = true
-					if err := pane.SendNamedKey("Escape"); err != nil {
-						return switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
-					}
+			// the menu for a moment. After that, only an empty input box ends
+			// the wait. Any dialog makes the switch fail.
+			menu := claudeWeeklyLimitMenu(raw)
+			if menu != "" && menu == limitMenu {
+				limitMenuClosed = true
+				if err := pane.SendNamedKey("Escape"); err != nil {
+					return switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
 				}
-				limitMenu = menu
 			}
+			limitMenu = menu
 		}
 		if !switchExitNow().Before(deadline) {
 			return switchStopFailure(fmt.Errorf("switch source did not become idle within %s (%s)", switchIdleWait, reason), false, false)

@@ -104,6 +104,8 @@ func TestGracefulSwitchExitNeedsTheInputBoxBackAfterEsc(t *testing.T) {
 	for name, after := range map[string]string{
 		"the menu stays open":     menuFrame(nil),
 		"another dialog replaces": "Approve this operation?\n> 1. Yes\n  2. No\nEnter to confirm",
+		"exit dialog, option 1":   claudeBackgroundExitFrame(1),
+		"exit dialog, option 2":   claudeBackgroundExitFrame(2),
 		"a draft is in the box":   claudeSwitchFrame("operator draft"),
 		"a turn starts":           claudeSwitchFrame("") + "\n✻ Working… (3s · esc to interrupt)\n",
 	} {
@@ -111,11 +113,11 @@ func TestGracefulSwitchExitNeedsTheInputBoxBackAfterEsc(t *testing.T) {
 			fastSwitchClock(t)
 			pane := &scriptedSwitchPane{frames: []string{menuFrame(nil), menuFrame(nil), after}}
 			err := gracefulSwitchExit(pane, "claude", nil)
+			if got := strings.Join(pane.keys, ","); got != "Escape" || pane.exitKeys != 0 || len(pane.typed) != 0 {
+				t.Fatalf("only one Escape may ever be pressed, got %q: %+v", got, pane)
+			}
 			if err == nil || !strings.Contains(err.Error(), "did not become idle") {
 				t.Fatalf("the switch must stop here: %v", err)
-			}
-			if got := strings.Join(pane.keys, ","); got != "Escape" || pane.exitKeys != 0 || len(pane.typed) != 0 {
-				t.Fatalf("only one Escape may ever be pressed: %+v", pane)
 			}
 		})
 	}
