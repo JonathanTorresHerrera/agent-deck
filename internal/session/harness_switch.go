@@ -178,6 +178,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	if err != nil {
 		return nil, err
 	}
+	requestPath := journalPath
 	lock, err := AcquireConfigFileLock(journalPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
@@ -267,7 +268,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		if archived != "" {
 			removeFailedSwitchStage(journal)
 		}
-		journal = nil
+		journal, journalPath = nil, requestPath // the failed one can be at the old path
 	}
 	if IsClaudeCompatible(preview.SourceTool) && IsClaudeCompatible(preview.TargetHarness) {
 		return executeNativeClaudeSwitch(cfg, inst, preview, opts, journalPath, journal)
@@ -303,32 +304,57 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		return nil, fmt.Errorf("target Claude account %q has no resolved config dir", preview.TargetAccount)
 	}
 	closable := journal == nil || switchJournalInert(journal)
+	// The copy below can be gigabytes, and a session that stays busy can't be
+	// switched. So wait for it before anything is read, saved or copied. A
+	// journal that may have stopped its source is resumed as before.
+	if closable && wasRunning {
+		setSwitchStep(opts, "waiting_for_idle")
+		if err := nativeSwitchWaitIdle(inst); err != nil {
+			return switchFailedBeforeStop(journalPath, journal, closable, err)
+		}
+	}
 	// Prove the exact source before anything is journaled or copied.
 	var sourcePath, sourceHash string
 	var sourceBytes int64
+	var sourceInfo os.FileInfo // nil if the source is gone already, so it is checked again
 	if inst.ClaudeSessionID != "" {
 		source, err := provenClaudeSource(inst)
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
 		sourcePath, sourceHash, sourceBytes = source.Path, source.SourceSHA256, source.SourceBytes
+		sourceInfo, _ = os.Stat(sourcePath)
 	}
 
-	j := journal
+	// In the TUI, the session can change while the switch waits for it or reads
+	// it, for example its title. That makes it another request, whose journal
+	// belongs elsewhere. Saved here, an unfinished one could block the session.
+	j, identity := journal, identityForInstance(inst)
 	if j == nil {
-		j = &switchJournal{Version: switchJournalVersion, OperationID: switchOperationIDForRequest(inst.ID, switchRequestGeneration(identityForInstance(inst), opts.Target, opts.NoStart)), State: switchPrepared,
-			Source: identityForInstance(inst), Target: targetIdentityFor(inst, preview), WasRunning: wasRunning, NoStart: opts.NoStart,
-			RequestGeneration: switchRequestGeneration(identityForInstance(inst), opts.Target, opts.NoStart)}
+		request := switchRequestGeneration(identity, opts.Target, opts.NoStart)
+		if place, err := switchJournalPathForRequest(inst.ID, request); err != nil {
+			return nil, err
+		} else if place != journalPath {
+			return nil, errors.New("the session changed before its switch was saved; nothing was saved or stopped, so try again")
+		}
+		j = &switchJournal{Version: switchJournalVersion, OperationID: switchOperationIDForRequest(inst.ID, request), State: switchPrepared,
+			Source: identity, Target: targetIdentityFor(inst, preview), WasRunning: wasRunning, NoStart: opts.NoStart,
+			RequestGeneration: request}
+	} else if !journalMatchesRequest(j, inst, preview, opts) {
+		return nil, fmt.Errorf("refusing recovery: %s", journalRequestMismatchReason(j, inst, preview, opts))
 	}
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		return nil, err
 	}
 	if sourcePath != "" {
-		// A running session may have written while the journal was saved.
-		// Transcripts only grow, so the size shows it without reading a large
-		// one twice. A changed source gets the whole check again, before the
-		// stop. The staged copy is still checked against this hash.
-		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes {
+		// A running session may have written to its transcript, or replaced
+		// it, while the journal was saved. Another size, file or modified time
+		// shows that without reading a large one twice. A changed source gets
+		// the whole check again, before the stop. So does one that was gone
+		// before (os.SameFile is false for nil). The staged copy is still
+		// checked against this hash.
+		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes ||
+			!os.SameFile(sourceInfo, info) || !info.ModTime().Equal(sourceInfo.ModTime()) {
 			source, err := provenClaudeSource(inst)
 			if err != nil {
 				return switchFailedBeforeStop(journalPath, j, closable, err)
@@ -352,10 +378,20 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		j.StageCreated = true
 	}
 	if sourcePath != "" {
+		// If another build saved this journal as "prepared", its source may
+		// already be stopped, so a failed copy must not close it. No journal
+		// names that copy's folder then, so nothing else would remove it.
+		copyClosable := closable || j.State != switchPrepared
+		copyFailed := func(err error) (*HarnessSwitchResult, error) {
+			if !copyClosable {
+				removeFailedSwitchStage(j)
+			}
+			return switchFailedBeforeStop(journalPath, j, copyClosable, err)
+		}
 		stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
 		if _, err := os.Stat(stagePath); os.IsNotExist(err) {
 			if err := copyFileVerified(sourcePath, stagePath); err != nil {
-				return switchFailedNative(journalPath, j, err)
+				return copyFailed(err)
 			}
 		}
 		// Stage Claude's companion sidechain directory as well. It is not
@@ -365,7 +401,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		if info, statErr := os.Stat(srcSidecar); statErr == nil && info.IsDir() {
 			if _, stageErr := os.Stat(stageSidecar); os.IsNotExist(stageErr) {
 				if err := copyDirVerified(srcSidecar, stageSidecar); err != nil {
-					return switchFailedNative(journalPath, j, err)
+					return copyFailed(err)
 				}
 			}
 		}
@@ -373,7 +409,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 			if err == nil {
 				err = fmt.Errorf("staged source hash %s does not match %s", got, sourceHash)
 			}
-			return switchFailedNative(journalPath, j, err)
+			return copyFailed(err)
 		}
 		j.State = switchStaged
 		if err := writeSwitchJournal(journalPath, j); err != nil {
@@ -515,10 +551,27 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		// History must use the existing exact-ID resolver. It may recover an
 		// authoritative process-owned main thread; failure still refuses.
 	}
+	wasRunning := nativeSwitchRunning(inst)
 	if preview.TargetAccount != inst.Account {
+		// Only a running Codex proves which conversation is its own. So that is
+		// read before the wait, in case it stops by itself. If it still runs
+		// after the wait, it is read again, because it can change until then.
 		setSwitchStep(opts, "resolve_session_id")
 		if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
 			return nil, fmt.Errorf("resolve Codex session ID: %w", err)
+		}
+		// As for Claude. Any resumed journal is handled as before.
+		if journal == nil && wasRunning {
+			setSwitchStep(opts, "waiting_for_idle")
+			if err := nativeSwitchWaitIdle(inst); err != nil {
+				return nil, err
+			}
+			if nativeSwitchRunning(inst) {
+				setSwitchStep(opts, "resolve_session_id")
+				if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
+					return nil, fmt.Errorf("resolve Codex session ID: %w", err)
+				}
+			}
 		}
 		inst.runtimeCodexHome = inst.getCodexHomeDir()
 		preview.SourceSessionID = inst.CodexSessionID
@@ -553,7 +606,6 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		return nil, fmt.Errorf("exact Codex source preflight failed: %w", err)
 	}
 	sourcePath, sourceHash := export.Manifest.Artifact.Path, export.Manifest.Artifact.SourceSHA256
-	wasRunning := nativeSwitchRunning(inst)
 	// A resumed Codex journal may have stopped its source already (a fresh
 	// session is stopped from "prepared"), so only a new one can be closed.
 	closable := journal == nil
@@ -870,6 +922,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 var (
 	nativeSwitchStart         = func(inst *Instance) error { return inst.Start() }
 	nativeSwitchRunning       = func(inst *Instance) bool { return inst.Exists() }
+	nativeSwitchWaitIdle      = gracefulSwitchWaitIdle
 	nativeSwitchStop          = gracefulSwitchStop
 	harnessSwitchJournalWrite = writeSwitchJournal
 )
@@ -1190,9 +1243,10 @@ func switchFailedNative(path string, j *switchJournal, cause error) (*HarnessSwi
 // journal was resumed, and its earlier run may have stopped the source. j is
 // nil while nothing has been journaled.
 //
-// A staged copy that fails its check still closes any journal, as it always
-// has. A resumed stale copy is never refreshed, so an open journal would block
-// the session for good.
+// A failed copy, or one that fails its check, still closes any journal, as it
+// always has. A resumed stale copy is never refreshed, so an open journal would
+// block the session for good. The one exception is a Claude journal that
+// another build saved as "prepared".
 func switchFailedBeforeStop(path string, j *switchJournal, closable bool, cause error) (*HarnessSwitchResult, error) {
 	if j == nil || !closable {
 		return nil, cause
@@ -1977,7 +2031,8 @@ func incompleteSwitchJournalPath(id, exceptPath string) (string, error) {
 // blocking. Some may have stopped their source: "staged" and later, and a fresh
 // Codex session, which is stopped from "prepared".
 //
-// A journal another build saved is never trusted. Upstream's shared-store
+// A journal known to be saved by another build is not trusted. (One that an
+// older build of this fork saved again looks like ours.) Upstream's shared-store
 // switch (v1.16.29 and later) stops a Claude session from "prepared", with the
 // same journal version, and both builds can share one data folder. Tighten this
 // before merging that switch; until then it fails
