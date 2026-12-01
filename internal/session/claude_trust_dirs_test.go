@@ -9,17 +9,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// windowsMounts is a mount table as WSL writes it: a backslash is \134, and a
-// space is \040.
-const windowsMounts = `/dev/sdd / ext4 rw,relatime 0 0
-C:\134 /mnt/c 9p rw,noatime,aname=drvfs;path=C:\;uid=1000,trans=fd 0 0
-D:\134 /mnt/d 9p rw,noatime,aname=drvfs;path=D:\;uid=1000,trans=fd 0 0
-e: /mnt/e drvfs rw,noatime 0 0
-/dev/sdf /mnt/f ext4 rw,relatime 0 0
-\134\134server\134share /mnt/s drvfs rw,noatime 0 0
-G:\134 /mnt/my\040drive 9p rw,noatime 0 0
-/dev/sdh /mnt/d/linux ext4 rw,relatime 0 0
-H: /mnt/h tmpfs rw,relatime 0 0
+// windowsMounts is a mount table as WSL writes it in mountinfo: a backslash is
+// \134, and a space is \040.
+const windowsMounts = `80 65 8:48 / / rw,relatime - ext4 /dev/sdd rw
+131 80 0:69 / /mnt/c rw,noatime - 9p C:\134 rw,aname=drvfs;path=C:\;uid=1000,trans=fd
+132 80 0:70 / /mnt/d rw,noatime shared:1 - 9p D:\134 rw,aname=drvfs;path=D:\;uid=1000,trans=fd
+133 80 0:71 / /mnt/e rw,noatime shared:2 master:1 - drvfs e: rw
+134 80 8:80 / /mnt/f rw,relatime - ext4 /dev/sdf rw
+135 80 0:72 / /mnt/s rw,noatime - drvfs \134\134server\134share rw
+136 80 0:73 / /mnt/my\040drive rw,noatime - 9p G:\134 rw
+137 132 8:112 / /mnt/d/linux rw,relatime - ext4 /dev/sdh rw
+138 80 0:74 / /mnt/h rw,relatime - tmpfs H: rw
 `
 
 // Trust is a permission for one folder. If the Windows path were another
@@ -48,10 +48,10 @@ func TestClaudeWindowsDir(t *testing.T) {
 		require.Equal(t, want, claudeWindowsDir(dir, windowsMounts), "%q", dir)
 	}
 	require.Equal(t, "D:/linuxes", claudeWindowsDir("/mnt/d/linuxes", windowsMounts), "only whole path parts count")
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", windowsMounts+"/dev/sdz / ext4 rw 0 0\n"), "the deepest mount counts, wherever it is listed")
+	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", windowsMounts+"139 65 8:128 / / rw - ext4 /dev/sdz rw\n"), "the deepest mount counts, wherever it is listed")
 	require.Empty(t, claudeWindowsDir("/mnt/d/work", ""), "without a mount table, nothing is a Windows folder")
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"/dev/sdi /mnt/d ext4 rw 0 0\n"), "a later mount replaces an earlier one")
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", "/dev/sdi /mnt/d ext4 rw 0 0\n"+windowsMounts))
+	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"139 132 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"), "a later mount replaces an earlier one")
+	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", "79 65 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"+windowsMounts))
 }
 
 // A switch saves both paths of a folder in one write. Each new grant is logged

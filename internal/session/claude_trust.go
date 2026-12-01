@@ -90,7 +90,7 @@ func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 
 // readMountTable returns the kernel's mount table, or "". Tests replace it.
 var readMountTable = func() string {
-	table, _ := os.ReadFile("/proc/mounts")
+	table, _ := os.ReadFile("/proc/self/mountinfo")
 	return string(table)
 }
 
@@ -106,18 +106,20 @@ func claudeWindowsDir(dir, mounts string) string {
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 	point, drive := "", ""
 	for _, line := range strings.Split(mounts, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		// "<id> <parent> <device> <root> <mount point> ... - <type> <source> ..."
+		left, right, _ := strings.Cut(line, " - ")
+		at, from := strings.Fields(left), strings.Fields(right)
+		if len(at) < 5 || len(from) < 2 {
 			continue
 		}
 		// The deepest mount that holds dir counts, and of two in the same
 		// place, the later one.
-		mount := filepath.Clean(unescape.Replace(fields[1]))
+		mount := filepath.Clean(unescape.Replace(at[4]))
 		if len(mount) < len(point) || dir != mount && !strings.HasPrefix(dir, strings.TrimSuffix(mount, "/")+"/") {
 			continue
 		}
 		point, drive = mount, ""
-		if source := unescape.Replace(fields[0]); (fields[2] == "9p" || fields[2] == "drvfs") && windowsDriveRE.MatchString(source) {
+		if source := unescape.Replace(from[1]); (from[0] == "9p" || from[0] == "drvfs") && windowsDriveRE.MatchString(source) {
 			drive = strings.ToUpper(source[:2])
 		}
 	}
