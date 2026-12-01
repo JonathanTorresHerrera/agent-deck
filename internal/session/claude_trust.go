@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/asheshgoplani/agent-deck/internal/atomicfile"
 )
@@ -88,10 +90,30 @@ func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 	return nil
 }
 
-// readMountTable returns the kernel's mount table, or "". Tests replace it.
-var readMountTable = func() string {
-	table, _ := os.ReadFile("/proc/self/mountinfo")
-	return string(table)
+// folderMount is what the kernel says about a folder: its real path, the ID of
+// the mount it's on, and the mount table (mountinfo). All are empty if it can't
+// tell, as on macOS.
+type folderMount struct{ path, id, mounts string }
+
+var mountIDRE = regexp.MustCompile(`(?m)^mnt_id:\s*(\d+)$`)
+
+// readFolderMount asks the kernel about dir. It opens only a folder, so a pipe
+// can't block it. Tests replace it.
+var readFolderMount = func(dir string) folderMount {
+	folder, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return folderMount{}
+	}
+	defer folder.Close() // while it's open, its mount keeps its ID
+	fd := strconv.FormatUint(uint64(folder.Fd()), 10)
+	path, _ := os.Readlink("/proc/self/fd/" + fd)
+	info, _ := os.ReadFile("/proc/self/fdinfo/" + fd)
+	mounts, _ := os.ReadFile("/proc/self/mountinfo")
+	id := mountIDRE.FindSubmatch(info)
+	if id == nil {
+		return folderMount{}
+	}
+	return folderMount{path, string(id[1]), string(mounts)}
 }
 
 var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
@@ -102,11 +124,11 @@ var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
 // table tells them apart: /mnt/d can also be a Linux disk, or just a part of a
 // drive, and "D:/work" would then be another folder. A whole drive gives ""
 // too, because it is the parent of every folder on it.
-func claudeWindowsDir(dir, mounts string) string {
+func claudeWindowsDir(dir string, on folderMount) string {
 	dir = filepath.Clean(dir)
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 	point, drive := "", ""
-	for _, line := range strings.Split(mounts, "\n") {
+	for _, line := range strings.Split(on.mounts, "\n") {
 		// "<id> <parent> <device> <root> <mount point> ... - <type> <source> ..."
 		left, right, _ := strings.Cut(line, " - ")
 		at, from := strings.Fields(left), strings.Fields(right)

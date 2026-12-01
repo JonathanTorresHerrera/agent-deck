@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,13 +46,13 @@ func TestClaudeWindowsDir(t *testing.T) {
 		"work":               "",
 		"":                   "",
 	} {
-		require.Equal(t, want, claudeWindowsDir(dir, windowsMounts), "%q", dir)
+		require.Equal(t, want, windowsDirIn(dir, windowsMounts), "%q", dir)
 	}
-	require.Equal(t, "D:/linuxes", claudeWindowsDir("/mnt/d/linuxes", windowsMounts), "only whole path parts count")
-	require.Empty(t, claudeWindowsDir("/mnt/d/linux/work", "137 132 8:112 / /mnt/d/linux rw - ext4 /dev/sdh rw\n"+`132 80 0:70 / /mnt/d rw - 9p D:\134 rw`), "the deepest mount counts, wherever it is listed")
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", ""), "without a mount table, nothing is a Windows folder")
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"139 132 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"), "a later mount replaces an earlier one")
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", "79 65 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"+windowsMounts))
+	require.Equal(t, "D:/linuxes", windowsDirIn("/mnt/d/linuxes", windowsMounts), "only whole path parts count")
+	require.Empty(t, windowsDirIn("/mnt/d/linux/work", "137 132 8:112 / /mnt/d/linux rw - ext4 /dev/sdh rw\n"+`132 80 0:70 / /mnt/d rw - 9p D:\134 rw`), "the deepest mount counts, wherever it is listed")
+	require.Empty(t, windowsDirIn("/mnt/d/work", ""), "without a mount table, nothing is a Windows folder")
+	require.Empty(t, windowsDirIn("/mnt/d/work", windowsMounts+"139 132 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"), "a later mount replaces an earlier one")
+	require.Equal(t, "D:/work", windowsDirIn("/mnt/d/work", "79 65 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"+windowsMounts))
 }
 
 // A part of a drive can be mounted by itself: here, D:/part. For a folder in
@@ -59,18 +60,48 @@ func TestClaudeWindowsDir(t *testing.T) {
 // difference, but mountinfo does.
 func TestClaudeWindowsDir_PartOfADrive(t *testing.T) {
 	mounts := windowsMounts + `139 80 0:70 /part /home/me/part rw,noatime - 9p D:\134 rw` + "\n"
-	require.Empty(t, claudeWindowsDir("/home/me/part/work", mounts))
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", mounts))
+	require.Empty(t, windowsDirIn("/home/me/part/work", mounts))
+	require.Equal(t, "D:/work", windowsDirIn("/mnt/d/work", mounts))
 }
 
 // A mount can hide an earlier one that is below it. The folder then isn't on
 // that drive any more.
 func TestClaudeWindowsDir_ALaterMountMayHideTheDrive(t *testing.T) {
 	hidden := windowsMounts + "139 80 0:75 / /mnt rw,relatime - tmpfs tmpfs rw\n"
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", hidden))
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"139 65 8:128 / / rw - ext4 /dev/sdz rw\n"))
+	require.Empty(t, windowsDirIn("/mnt/d/work", hidden))
+	require.Empty(t, windowsDirIn("/mnt/d/work", windowsMounts+"139 65 8:128 / / rw - ext4 /dev/sdz rw\n"))
 	again := hidden + `140 139 0:76 / /mnt/d rw,noatime - 9p D:\134 rw` + "\n"
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", again), "a drive that is mounted after that counts")
+	require.Equal(t, "D:/work", windowsDirIn("/mnt/d/work", again), "a drive that is mounted after that counts")
+}
+
+// windowsDirIn is claudeWindowsDir with only a mount table.
+func windowsDirIn(dir, mounts string) string {
+	return claudeWindowsDir(dir, folderMount{mounts: mounts})
+}
+
+// The kernel knows a folder's real path and its mount, whatever its name says.
+func TestReadFolderMount(t *testing.T) {
+	if _, err := os.Stat("/proc/self/mountinfo"); err != nil {
+		t.Skip("this system has no mount table")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	deep := filepath.Join(home, "other", "deep")
+	require.NoError(t, os.MkdirAll(deep, 0o700))
+	require.NoError(t, os.Symlink(deep, filepath.Join(home, "link")))
+
+	got := readFolderMount(home)
+	require.Equal(t, home, got.path)
+	require.Regexp(t, `(?m)^`+got.id+` \d+ `, got.mounts, "its mount is in the table")
+	require.Equal(t, deep, readFolderMount(home+"/link").path)
+	require.Equal(t, filepath.Dir(deep), readFolderMount(home+"/link/..").path, "not home")
+
+	pipe, file := filepath.Join(home, "pipe"), filepath.Join(home, "file")
+	require.NoError(t, syscall.Mkfifo(pipe, 0o600))
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	for _, path := range []string{pipe, file, filepath.Join(home, "missing"), ""} {
+		require.Equal(t, folderMount{}, readFolderMount(path), "%q isn't a folder", path)
+	}
 }
 
 // A switch saves both paths of a folder in one write. Each new grant is logged
