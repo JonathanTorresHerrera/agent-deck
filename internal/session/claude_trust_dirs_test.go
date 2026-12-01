@@ -95,6 +95,7 @@ func TestClaudeWindowsDir_OnlyWhereTheKernelSaysItIs(t *testing.T) {
 		"not hidden, and listed later": {"/mnt/d/work", folderMount{"/mnt/d/work", "132", overMnt + windowsMounts}, "D:/work"},
 		"another mount's ID":           {"/mnt/d/work", folderMount{"/mnt/d/work", "131", windowsMounts}, ""},
 		"part of a mount's ID":         {"/mnt/d/work", folderMount{"/mnt/d/work", "13", onlyD}, ""},
+		"a longer ID":                  {"/mnt/d/work", folderMount{"/mnt/d/work", "1320", windowsMounts}, ""},
 		"no path":                      {"/mnt/d/work", folderMount{"", "132", windowsMounts}, ""},
 		"no mount ID":                  {"/mnt/d/work", folderMount{"/mnt/d/work", "", onlyD}, ""},
 	} {
@@ -119,6 +120,7 @@ func TestClaudeWindowsDir_OnlyWSLsOwnMount(t *testing.T) {
 		"for another drive":             `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=K:\;uid=1000`,
 		"for a folder":                  `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=J:\part;uid=1000`,
 		"at the root":                   `140 80 0:76 / / rw - 9p J:\134 rw,aname=drvfs;path=J:\;uid=1000`,
+		"FUSE named drvfs":              `140 80 0:76 / /mnt/j rw - fuse.drvfs J:\134 rw`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Empty(t, claudeWindowsDir("/mnt/j/work", folderMount{"/mnt/j/work", "140", windowsMounts + line + "\n"}))
@@ -154,6 +156,8 @@ func TestReadFolderMount(t *testing.T) {
 	got := readFolderMount(home)
 	require.Equal(t, home, got.path)
 	require.Regexp(t, `(?m)^`+got.id+` \d+ `, got.mounts, "its mount is in the table")
+	proc := readFolderMount("/proc") // it always has a mount of its own
+	require.Regexp(t, `(?m)^`+proc.id+` \d+ \S+ / /proc `, proc.mounts, "the folder's own mount")
 	require.Equal(t, deep, readFolderMount(home+"/link").path)
 	require.Equal(t, filepath.Dir(deep), readFolderMount(home+"/link/..").path, "not home")
 
@@ -244,7 +248,8 @@ func TestTmuxSeesSameMounts(t *testing.T) {
 		t.Skip("this system has no mount namespaces")
 	}
 	require.False(t, tmuxSeesSameMounts("adk-mounts-none-"+strconv.Itoa(os.Getpid())), "without a server")
-	socket, _ := startMountTestServer(t, "same")
+	socket, pid := startMountTestServer(t, "same")
+	require.Equal(t, pid, tmuxServerPID(socket), "the server, not a pane, which can be in another namespace")
 	require.True(t, tmuxSeesSameMounts(socket))
 }
 
