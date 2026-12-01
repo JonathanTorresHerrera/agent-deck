@@ -67,23 +67,50 @@ var switchExitAlive = func(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func gracefulSwitchStop(inst *Instance) error {
+// switchSourcePane returns the pane of a session that a switch can stop, and
+// the agent in it ("claude" or "codex").
+func switchSourcePane(inst *Instance) (switchExitPane, string, error) {
 	if inst == nil {
-		return switchStopFailure(errors.New("switch source is nil"), false, false)
+		return nil, "", switchStopFailure(errors.New("switch source is nil"), false, false)
 	}
 	if !IsClaudeCompatible(inst.Tool) && !IsCodexCompatible(inst.Tool) {
-		return switchStopFailure(fmt.Errorf("graceful switch is unavailable for %q", inst.Tool), false, false)
+		return nil, "", switchStopFailure(fmt.Errorf("graceful switch is unavailable for %q", inst.Tool), false, false)
 	}
 	if inst.exitToShellEnabled() && !inst.IsSandboxed() {
-		return switchStopFailure(errors.New("graceful switch requires exit_to_shell=false for this session; source left running"), false, false)
+		return nil, "", switchStopFailure(errors.New("graceful switch requires exit_to_shell=false for this session; source left running"), false, false)
 	}
 	pane := inst.GetTmuxSession()
 	if pane == nil {
-		return switchStopFailure(errors.New("switch source has no tmux pane"), false, false)
+		return nil, "", switchStopFailure(errors.New("switch source has no tmux pane"), false, false)
 	}
-	tool := "codex"
 	if IsClaudeCompatible(inst.Tool) {
-		tool = "claude"
+		return pane, "claude", nil
+	}
+	return pane, "codex", nil
+}
+
+// gracefulSwitchWaitIdle waits until gracefulSwitchStop could ask the source to
+// exit. A switch calls it before it copies the conversation, so a session that
+// stays busy is never copied. It only looks at the screen. The stop closes
+// Claude's exit dialog or weekly-limit menu, after "staged" is saved.
+func gracefulSwitchWaitIdle(inst *Instance) error {
+	pane, tool, err := switchSourcePane(inst)
+	if err != nil {
+		return err
+	}
+	return waitSwitchSource(pane, tool)
+}
+
+// waitSwitchSource is gracefulSwitchWaitIdle once the pane is known.
+func waitSwitchSource(pane switchExitPane, tool string) error {
+	_, err := waitSwitchIdle(pane, tool, true)
+	return err
+}
+
+func gracefulSwitchStop(inst *Instance) error {
+	pane, tool, err := switchSourcePane(inst)
+	if err != nil {
+		return err
 	}
 	notifyHarnessSwitchLifecycle(inst, "waiting_for_idle")
 	if err := gracefulSwitchExit(pane, tool, func() {
@@ -109,40 +136,9 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 	if pid <= 0 {
 		return switchStopFailure(errors.New("cannot identify switch source process: invalid pane PID"), false, false)
 	}
-	deadline := switchExitNow().Add(switchIdleWait)
-	exitDialogOpen, limitMenuClosed, limitMenu := false, false, ""
-	for {
-		raw, captureErr := pane.CapturePaneFresh()
-		if captureErr != nil {
-			return switchStopFailure(fmt.Errorf("cannot read switch source composer: %w", captureErr), false, false)
-		}
-		ready, reason := switchComposerReady(raw, tool)
-		if ready {
-			break
-		}
-		if tool == "claude" && !limitMenuClosed {
-			if _, exitDialogOpen = claudeBackgroundExitSelection(raw); exitDialogOpen {
-				break
-			}
-			// An account at its weekly limit keeps this menu open, so its session
-			// could never be moved to another account. Esc closes it without
-			// choosing anything. It is pressed once, and only if two checks in a
-			// row saw the same screen, so it can't land on one that only showed
-			// the menu for a moment. After that, only an empty input box ends
-			// the wait. Any dialog makes the switch fail.
-			menu := claudeWeeklyLimitMenu(raw)
-			if menu != "" && menu == limitMenu {
-				limitMenuClosed = true
-				if err := pane.SendNamedKey("Escape"); err != nil {
-					return switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
-				}
-			}
-			limitMenu = menu
-		}
-		if !switchExitNow().Before(deadline) {
-			return switchStopFailure(fmt.Errorf("switch source did not become idle within %s (%s)", switchIdleWait, reason), false, false)
-		}
-		switchExitSleep(switchPoll)
+	exitDialogOpen, err := waitSwitchIdle(pane, tool, false)
+	if err != nil {
+		return err
 	}
 	if beforeExit != nil {
 		beforeExit()
@@ -175,7 +171,7 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 	}, func(raw string) bool { return switchComposerDraft(raw, tool) == "/exit" }); err != nil {
 		return switchStopFailure(fmt.Errorf("send agent exit command: %w", err), false, false)
 	}
-	deadline = switchExitNow().Add(switchExitWait)
+	deadline := switchExitNow().Add(switchExitWait)
 	for switchExitAlive(pid) {
 		if tool == "claude" && !exitDialogOpen {
 			raw, captureErr := pane.CapturePaneFresh()
@@ -195,6 +191,50 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 	}
 	pane.ForgetCachedExistence()
 	return nil
+}
+
+// waitSwitchIdle waits until the source's input box is empty, or Claude's exit
+// dialog is open. It closes Claude's weekly-limit menu. With lookOnly it
+// presses nothing, and that menu ends the wait too.
+func waitSwitchIdle(pane switchExitPane, tool string, lookOnly bool) (exitDialogOpen bool, err error) {
+	deadline := switchExitNow().Add(switchIdleWait)
+	limitMenuClosed, limitMenu := false, ""
+	for {
+		raw, captureErr := pane.CapturePaneFresh()
+		if captureErr != nil {
+			return false, switchStopFailure(fmt.Errorf("cannot read switch source composer: %w", captureErr), false, false)
+		}
+		ready, reason := switchComposerReady(raw, tool)
+		if ready {
+			return false, nil
+		}
+		if tool == "claude" && !limitMenuClosed {
+			if _, open := claudeBackgroundExitSelection(raw); open {
+				return true, nil
+			}
+			// An account at its weekly limit keeps this menu open, so its session
+			// could never be moved to another account. Esc closes it without
+			// choosing anything. It is pressed once, and only if two checks in a
+			// row saw the same screen, so it can't land on one that only showed
+			// the menu for a moment. After that, only an empty input box ends
+			// the wait. Any dialog makes the switch fail.
+			menu := claudeWeeklyLimitMenu(raw)
+			if menu != "" && menu == limitMenu {
+				if lookOnly {
+					return false, nil
+				}
+				limitMenuClosed = true
+				if err := pane.SendNamedKey("Escape"); err != nil {
+					return false, switchStopFailure(fmt.Errorf("close the weekly-limit menu: %w", err), false, false)
+				}
+			}
+			limitMenu = menu
+		}
+		if !switchExitNow().Before(deadline) {
+			return false, switchStopFailure(fmt.Errorf("switch source did not become idle within %s (%s)", switchIdleWait, reason), false, false)
+		}
+		switchExitSleep(switchPoll)
+	}
 }
 
 // Claude asks what to do with scheduled tasks before exiting. Only this

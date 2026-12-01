@@ -870,6 +870,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 var (
 	nativeSwitchStart         = func(inst *Instance) error { return inst.Start() }
 	nativeSwitchRunning       = func(inst *Instance) bool { return inst.Exists() }
+	nativeSwitchWaitIdle      = gracefulSwitchWaitIdle
 	nativeSwitchStop          = gracefulSwitchStop
 	harnessSwitchJournalWrite = writeSwitchJournal
 )

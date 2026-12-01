@@ -202,6 +202,9 @@ func paneGoneWithin(inst *Instance, window time.Duration) bool {
 	return false
 }
 
+// productionSwitchWaitIdle is the wait a switch really uses (see runTestMain).
+var productionSwitchWaitIdle func(*Instance) error
+
 func TestMain(m *testing.M) {
 	// #1873 race tests re-execute this binary as a second agent-deck process to
 	// exercise the receipt's cross-process compare-and-swap. Dispatch before
@@ -262,6 +265,12 @@ func runTestMain(m *testing.M) int {
 	// no claude/codex/pi, so resolve every harness as present by default; the
 	// refusal itself is covered by tests that restore exec.LookPath.
 	lookPathHarness = func(command string) (string, error) { return "/usr/bin/" + command, nil }
+
+	// Switch tests fake a running source without a tmux pane, so there is no
+	// screen to wait for. The tests of that wait (TestSwitchIdleFirst_) use
+	// their own, or the real one.
+	productionSwitchWaitIdle = nativeSwitchWaitIdle
+	nativeSwitchWaitIdle = func(*Instance) error { return nil }
 
 	// Force test profile to prevent production data corruption
 	// See CLAUDE.md: "2025-12-11 Incident: Tests with AGENTDECK_PROFILE=work overwrote ALL 36 production sessions"
