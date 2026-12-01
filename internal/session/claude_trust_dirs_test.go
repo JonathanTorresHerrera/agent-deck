@@ -198,6 +198,7 @@ func TestSameMountNamespace(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(proc, process, "ns"), 0o700))
 		require.NoError(t, os.Symlink(namespace, filepath.Join(proc, process, "ns", "mnt")))
 	}
+	require.False(t, sameMountNamespace(proc, 1), "neither can be read")
 	link("1", "mnt:[1]")
 	require.False(t, sameMountNamespace(proc, 1), "this process's own can't be read")
 	link("self", "mnt:[1]")
@@ -244,6 +245,7 @@ func TestTmuxSeesSameMounts_NotThroughAnotherServer(t *testing.T) {
 		"a named one that gives no number":  {map[string]string{"own": "x"}, "own", false},
 		"a named one that doesn't answer":   {map[string]string{"": here, "default": here}, "own", false},
 		"an answer that isn't a process ID": {map[string]string{"": "self", "default": "self"}, "", false},
+		"a process that doesn't exist":      {map[string]string{"own": "999999999"}, "own", false}, // Linux IDs stay far lower
 	} {
 		t.Run(name, func(t *testing.T) {
 			tmuxServerPID = func(socketName string) string { return c.pids[socketName] }
