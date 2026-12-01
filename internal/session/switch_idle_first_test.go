@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -58,17 +59,14 @@ func TestSwitchIdleFirst_ABusySourceIsNeverCopied(t *testing.T) {
 }
 
 // Reading a large conversation takes a while too, so a busy one isn't read. The
-// source is gone here, so reading it would be another error.
+// source is gone here, so reading it would be another error. (Codex reads only
+// the start of its files before the wait, to find its ID.)
 func TestSwitchIdleFirst_ABusySourceIsNotRead(t *testing.T) {
-	for tool, build := range stagingSwitches {
-		t.Run(tool, func(t *testing.T) {
-			s := build(t, "unread-"+tool)
-			s.f.running = true
-			require.NoError(t, os.Remove(s.source))
-			onSwitchWait(t, func() error { return errors.New("switch source did not become idle") })
-			require.ErrorContains(t, s.run(), "did not become idle")
-		})
-	}
+	s := stagingSwitches["claude"](t, "unread")
+	s.f.running = true
+	require.NoError(t, os.Remove(s.source))
+	onSwitchWait(t, func() error { return errors.New("switch source did not become idle") })
+	require.ErrorContains(t, s.run(), "did not become idle")
 }
 
 // Until it is idle, a source can still write, so it is read after the wait. A
@@ -116,17 +114,14 @@ func TestSwitchIdleFirst_AStoppedSourceIsNotWaitedFor(t *testing.T) {
 	}
 }
 
-// A session can stop by itself during the wait. There is nothing left to wait
-// for then, so the switch goes on, and still knows that it was running.
+// A session can stop by itself during the wait, which then ends without an
+// error. The switch goes on, and still knows that it was running.
 func TestSwitchIdleFirst_ASourceThatStopsDuringTheWaitIsStillSwitched(t *testing.T) {
 	for tool, build := range stagingSwitches {
 		t.Run(tool, func(t *testing.T) {
 			s := build(t, "stops-"+tool)
 			s.f.running = true
-			waits := onSwitchWait(t, func() error {
-				s.f.running = false
-				return errors.New("cannot read switch source composer")
-			})
+			waits := onSwitchWait(t, func() error { s.f.running = false; return nil })
 
 			require.NoError(t, s.run())
 			require.Equal(t, 1, *waits)
@@ -135,6 +130,109 @@ func TestSwitchIdleFirst_ASourceThatStopsDuringTheWaitIsStillSwitched(t *testing
 			require.True(t, loadedSwitchJournal(t, activeSwitchJournal(t, s.inst.ID)).WasRunning)
 		})
 	}
+}
+
+// Any other error from the wait stops the switch. It can also mean that tmux
+// failed, and then the session can look gone while it still runs.
+func TestSwitchIdleFirst_AFailedWaitAlwaysStopsTheSwitch(t *testing.T) {
+	for tool, build := range stagingSwitches {
+		t.Run(tool, func(t *testing.T) {
+			s := build(t, "failed-wait-"+tool)
+			s.f.running = true
+			onSwitchWait(t, func() error { s.f.running = false; return errors.New("tmux failed") })
+
+			require.ErrorContains(t, s.run(), "tmux failed")
+			requireNothingStaged(t, s.inst.ID)
+			require.Empty(t, switchJournalsOf(t, s.inst.ID))
+		})
+	}
+}
+
+const (
+	ownCodexConversation   = "01a14c0c-85c6-7310-b63a-3e450ab5c59a"
+	otherCodexConversation = "01a15413-dbc2-7cd1-ba3b-7e3d425a8b0c"
+)
+
+// runningCodex is a Codex session whose process has one conversation open.
+type runningCodex struct {
+	f    *switchLeftoverFixture
+	inst *Instance
+	open string // the rollout its process has open, or "" once it stopped
+}
+
+func newRunningCodex(t *testing.T) *runningCodex {
+	t.Helper()
+	f := newSwitchLeftoverFixture(t)
+	f.running = true
+	f.cfg = &UserConfig{Profiles: map[string]ProfileSettings{
+		"work": {Codex: ProfileCodexSettings{ConfigDir: filepath.Join(f.home, "codex-work")}},
+	}}
+	t.Setenv("CODEX_HOME", filepath.Join(f.home, "codex-source"))
+	started := time.Now().Add(-time.Hour)
+	c := &runningCodex{f: f, inst: &Instance{ID: "running-codex", Title: "running", ProjectPath: t.TempDir(), Tool: "codex", Command: "codex",
+		CodexSessionID: ownCodexConversation, LastStartedAt: started}}
+	c.open = c.rollout(t, ownCodexConversation, started.Add(time.Minute))
+	paths, pids := codexPaneOpenPaths, codexPaneProcessPIDs
+	t.Cleanup(func() { codexPaneOpenPaths, codexPaneProcessPIDs = paths, pids })
+	codexPaneOpenPaths = func(*Instance) ([]string, error) {
+		if c.open == "" {
+			return nil, errors.New("no process")
+		}
+		return []string{c.open}, nil
+	}
+	codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+		if c.open == "" {
+			return nil, nil
+		}
+		return []int{42}, nil
+	}
+	return c
+}
+
+func (c *runningCodex) rollout(t *testing.T, id string, started time.Time) string {
+	t.Helper()
+	return switchRotationRollout(t, os.Getenv("CODEX_HOME"), id, c.inst.ProjectPath, started)
+}
+
+func (c *runningCodex) requireSwitched(t *testing.T, conversation string) {
+	t.Helper()
+	_, err := SwitchAccount(c.f.cfg, c.inst, "work", AccountSwitchOptions{NoRestart: true})
+	require.NoError(t, err)
+	require.Equal(t, conversation, c.inst.CodexSessionID)
+	require.Contains(t, loadedSwitchJournal(t, activeSwitchJournal(t, c.inst.ID)).Destination, conversation)
+}
+
+// Only a running Codex proves which conversation is its own. If it stops during
+// the wait, the switch must keep that one. Here, another session in the same
+// folder has just started one too, and nothing on disk says whose it is.
+func TestSwitchIdleFirst_CodexKeepsItsOwnConversationIfItStopsDuringTheWait(t *testing.T) {
+	c := newRunningCodex(t)
+	onSwitchWait(t, func() error {
+		c.rollout(t, otherCodexConversation, time.Now())
+		c.open, c.f.running = "", false
+		return nil
+	})
+	c.requireSwitched(t, ownCodexConversation)
+}
+
+// What the deck has saved can be out of date. A running Codex knows better, so
+// it must be asked before the wait.
+func TestSwitchIdleFirst_CodexIsAskedForItsConversationBeforeTheWait(t *testing.T) {
+	c := newRunningCodex(t)
+	c.rollout(t, otherCodexConversation, c.inst.LastStartedAt.Add(-time.Hour))
+	c.inst.CodexSessionID = otherCodexConversation
+	onSwitchWait(t, func() error { c.open, c.f.running = "", false; return nil })
+	c.requireSwitched(t, ownCodexConversation)
+}
+
+// Until it is idle, a running Codex can move to another conversation.
+func TestSwitchIdleFirst_ARunningCodexIsSwitchedWithItsLatestConversation(t *testing.T) {
+	c := newRunningCodex(t)
+	onSwitchWait(t, func() error {
+		c.open = c.rollout(t, otherCodexConversation, time.Now())
+		return nil
+	})
+	c.requireSwitched(t, otherCodexConversation)
 }
 
 // In the TUI, a session can change during the wait, for example its title. That
@@ -253,15 +351,38 @@ func TestSwitchIdleFirst_TheWaitPressesNothing(t *testing.T) {
 			require.Empty(t, pane.keys)
 			require.Empty(t, pane.typed)
 			require.Zero(t, pane.exitKeys)
-			require.Equal(t, tc.busy != "", pane.forgot, "only a failed wait asks again whether the source exists")
+			require.Equal(t, tc.busy != "", pane.probes == 1, "only a failed wait asks whether the source still exists")
+			require.False(t, pane.forgot)
 		})
 	}
+}
 
-	t.Run("unreadable screen", func(t *testing.T) {
-		pane := &scriptedSwitchPane{captureErr: errors.New("pane unavailable")}
-		require.ErrorContains(t, realWait(t, pane, "claude"), "pane unavailable")
-		require.True(t, pane.forgot)
-	})
+// If the wait fails, the source may have stopped by itself. Only tmux saying so
+// counts. tmux itself can fail too, for example when memory is low, while the
+// source still runs.
+func TestSwitchIdleFirst_OnlyTmuxSaysThatTheSourceStopped(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gone     bool
+		probeErr error
+		stopped  bool
+	}{
+		"it stopped":   {true, nil, true},
+		"it is there":  {false, nil, false},
+		"tmux failed":  {true, errors.New("cannot allocate memory"), false},
+		"tmux unclear": {false, errors.New("timed out"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pane := &scriptedSwitchPane{captureErr: errors.New("pane unavailable"), gone: tc.gone, probeErr: tc.probeErr}
+			err := realWait(t, pane, "claude")
+			if tc.stopped {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "pane unavailable")
+			}
+			require.Equal(t, tc.stopped, pane.forgot, "a cached answer must not say that a stopped source still exists")
+			require.Empty(t, pane.keys)
+		})
+	}
 }
 
 // realWait runs the wait a switch really uses on this pane.

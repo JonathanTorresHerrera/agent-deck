@@ -20,6 +20,14 @@ type scriptedSwitchPane struct {
 	keys       []string
 	forgot     bool
 	captureErr error
+	gone       bool // what ProbeExists answers, with probeErr
+	probeErr   error
+	probes     int
+}
+
+func (p *scriptedSwitchPane) ProbeExists() (bool, error) {
+	p.probes++
+	return !p.gone, p.probeErr
 }
 
 func (p *scriptedSwitchPane) CapturePaneFresh() (string, error) {

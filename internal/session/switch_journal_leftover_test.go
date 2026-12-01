@@ -322,6 +322,27 @@ func TestSwitchLeftover_AnotherTranscriptDuringTheJournalSaveIsRefusedBeforeTheS
 	}
 }
 
+// Older builds kept one journal per session. Once such a failed journal is
+// archived, the new one belongs at its own request's place.
+func TestSwitchLeftover_AFailedOldStyleJournalIsArchivedAndTheSwitchWorks(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	f.transcript(t, "work", f.project)
+	inst := f.claude("old-style", "work")
+	old, err := switchJournalPath(inst.ID)
+	require.NoError(t, err)
+	require.NoError(t, writeSwitchJournal(old, &switchJournal{Version: 2, State: switchFailed, Failure: "seeded failure", NoStart: true,
+		Source: identityForInstance(inst), Target: targetIdentityFor(inst, &SwitchPreview{TargetHarness: "claude", TargetAccount: "personal"}), RequestGeneration: "old"}))
+
+	_, err = SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+	require.NoError(t, err)
+	require.Equal(t, "personal", inst.Account)
+	require.NoFileExists(t, old, "it is archived")
+	path := activeSwitchJournal(t, inst.ID)
+	place, err := switchJournalPathForRequest(inst.ID, loadedSwitchJournal(t, path).RequestGeneration)
+	require.NoError(t, err)
+	require.Equal(t, place, path)
+}
+
 // The size doesn't show every change: a transcript can be replaced by one that
 // is exactly as long. The same session's must still switch. Another session's
 // must be refused before anything is copied, even if its file has the same time.
