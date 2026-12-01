@@ -940,11 +940,15 @@ func startNativeSwitchInstance(inst *Instance) error {
 
 // provenClaudeSource reads a native Claude switch's exact source and checks its
 // identity, and that it is keyed to the dir the restarted session resumes in (it
-// would restart with an empty conversation otherwise).
+// would restart with an empty conversation otherwise). A running session must
+// also not move its conversation when it exits.
 func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
 	export, err := ExportClaudeContext(inst, 0)
 	if err == nil {
 		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
+	}
+	if err == nil && nativeSwitchRunning(inst) {
+		err = refuseInOwnWorktree(inst)
 	}
 	if err != nil {
 		return ContextArtifact{}, fmt.Errorf("exact source preflight failed: %w", err)

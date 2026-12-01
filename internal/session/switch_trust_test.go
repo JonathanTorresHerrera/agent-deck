@@ -30,6 +30,7 @@ type trustWorld struct {
 	on            folderMount   // what the kernel says about f.project
 	slow          time.Duration // how long it takes to say that
 	tmuxElsewhere bool          // tmux is in another mount namespace
+	severalRepos  bool          // the session runs in f.project, but shows another folder
 	notWSL        bool
 }
 
@@ -59,6 +60,10 @@ func trustedBySwitch(t *testing.T, f *switchLeftoverFixture, world trustWorld) [
 	f.transcript(t, "work", f.project)
 	inst := f.claude("own-folder", "work")
 	inst.TmuxSocketName = "own-socket"
+	if world.severalRepos {
+		inst.MultiRepoEnabled, inst.MultiRepoTempDir = true, f.project
+		inst.ProjectPath = filepath.Join(f.home, "repo")
+	}
 
 	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
 	require.NoError(t, err)
@@ -95,6 +100,14 @@ func TestSwitchTrust_SavesOnlyTheSessionsOwnFolder(t *testing.T) {
 	data, err := os.ReadFile(config)
 	require.NoError(t, err)
 	require.Contains(t, string(data), "allowedTools", "the rest of the entry stays")
+}
+
+// A session with several repos runs in a folder of its own. The folder it shows
+// is only one of those repos, so it must not become trusted.
+func TestSwitchTrust_OnlyTheFolderTheSessionRunsIn(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	world := trustWorld{on: folderMount{f.project, "131", zDrive("/", f.home)}, severalRepos: true}
+	require.ElementsMatch(t, []string{f.project, "Z:/project"}, trustedBySwitch(t, f, world))
 }
 
 func TestSwitchTrust_AFolderOnLinuxGetsNoWindowsPath(t *testing.T) {
