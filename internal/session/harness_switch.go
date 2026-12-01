@@ -141,6 +141,11 @@ type switchJournal struct {
 	// archive happened", which is also correct for their operations.
 	DestinationArchived string `json:"destination_archived,omitempty"`
 	DestinationCreated  bool   `json:"destination_created,omitempty"`
+	// SavedByOtherBuild marks a journal this fork's builds did not save: it had
+	// no codex_detected_at, which they always write (a zero time is not
+	// omitted) and upstream's never do. It stays when the journal is resumed
+	// and saved again. See switchJournalInert.
+	SavedByOtherBuild bool `json:"saved_by_other_build,omitempty"`
 }
 
 // ExecuteHarnessSwitch is the only mutating account/harness switch entry
@@ -1802,12 +1807,13 @@ func incompleteSwitchJournalPath(id, exceptPath string) (string, error) {
 // blocking. Some may have stopped their source: "staged" and later, and a fresh
 // Codex session, which is stopped from "prepared".
 //
-// Tighten this before adding a path that stops a Claude session from
-// "prepared". Upstream's shared-store switch (v1.16.29 and later) does that,
-// with the same journal version; it fails
+// A journal another build saved is never trusted. Upstream's shared-store
+// switch (v1.16.29 and later) stops a Claude session from "prepared", with the
+// same journal version, and both builds can share one data folder. Tighten this
+// before merging that switch; until then it fails
 // TestSwitchLeftover_ClaudeSavesStagedBeforeItStopsTheSource.
 func switchJournalInert(j *switchJournal) bool {
-	return j != nil && j.Version == switchJournalVersion && j.State == switchPrepared &&
+	return j != nil && !j.SavedByOtherBuild && j.Version == switchJournalVersion && j.State == switchPrepared &&
 		j.Source.ClaudeID != "" && IsClaudeCompatible(j.Source.Tool) && IsClaudeCompatible(j.Target.Tool) &&
 		j.Destination == "" && !j.DestinationReady && !j.TargetObserved
 }
@@ -1927,6 +1933,9 @@ func loadSwitchJournal(path string) (*switchJournal, error) {
 	var j switchJournal
 	if err := json.Unmarshal(data, &j); err != nil {
 		return nil, fmt.Errorf("read switch journal: %w", err)
+	}
+	if !bytes.Contains(data, []byte(`"codex_detected_at"`)) {
+		j.SavedByOtherBuild = true
 	}
 	return &j, nil
 }

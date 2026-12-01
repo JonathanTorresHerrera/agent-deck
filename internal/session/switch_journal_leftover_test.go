@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -161,6 +162,24 @@ func seedSwitchJournal(t *testing.T, inst *Instance, target string, edit func(*s
 	return path
 }
 
+// savedByAnotherBuild rewrites a journal the way upstream's builds save it:
+// without codex_detected_at.
+func savedByAnotherBuild(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(data, &raw))
+	for _, side := range []string{"source", "target"} {
+		identity := raw[side].(map[string]any)
+		require.Contains(t, identity, "codex_detected_at", "this fork's builds always write it")
+		delete(identity, "codex_detected_at")
+	}
+	data, err = json.MarshalIndent(raw, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+}
+
 func inState(state string) func(*switchJournal) {
 	return func(j *switchJournal) { j.State = state }
 }
@@ -196,6 +215,20 @@ func TestSwitchLeftover_RefusedPreflightSavesNoJournal(t *testing.T) {
 			require.Empty(t, switchJournalsOf(t, inst.ID), "a refused preflight must not save a journal")
 		})
 	}
+}
+
+// A running session without a Claude ID is refused before any journal is saved,
+// so it never reaches the guard that refuses to stop from "prepared".
+func TestSwitchLeftover_RunningSessionWithoutAnIDSavesNoJournal(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	f.running = true
+	inst := f.claude("no-id", "work")
+	inst.ClaudeSessionID = ""
+
+	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{})
+	require.ErrorContains(t, err, "without an exact Claude session ID")
+	require.Zero(t, f.stops)
+	require.Empty(t, switchJournalsOf(t, inst.ID))
 }
 
 // The reported sequence: the preflight was refused because the record named
@@ -418,6 +451,48 @@ func TestSwitchLeftover_NewSwitchStillRefusesEveryOtherJournal(t *testing.T) {
 	}
 }
 
+// Upstream's shared-store switch (v1.16.29 and later) stops a Claude session
+// from "prepared", with the same journal version, and both builds can share one
+// data folder. So a journal another build saved always blocks, a failed retry
+// leaves it alone, and resuming it does not make it look like one of ours.
+func TestSwitchLeftover_AnotherBuildsJournalIsNeverClosed(t *testing.T) {
+	t.Run("another request", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		f.transcript(t, "work", f.project)
+		inst := f.claude("foreign", "work")
+		path := seedSwitchJournal(t, inst, "spare", nil)
+		savedByAnotherBuild(t, path)
+		requireSwitchBlockedBy(t, f, inst, path)
+	})
+	t.Run("failed retry", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst := f.claude("foreign-retry", "work") // no transcript, so the preflight fails
+		path := seedSwitchJournal(t, inst, "personal", nil)
+		savedByAnotherBuild(t, path)
+
+		_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+		require.ErrorContains(t, err, "exact source preflight failed")
+		require.Equal(t, switchPrepared, loadedSwitchJournal(t, path).State)
+	})
+	t.Run("resumed, saved again and left at prepared", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		f.transcript(t, "work", f.project)
+		inst := f.claude("foreign-resumed", "work")
+		path := seedSwitchJournal(t, inst, "personal", nil)
+		savedByAnotherBuild(t, path)
+		t.Run("crash", func(t *testing.T) {
+			onJournalSave(t, switchStaged, func() error { panic("the process died") })
+			require.Panics(t, func() { _, _ = SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true}) })
+		})
+		saved, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Contains(t, string(saved), "codex_detected_at", "this build saved it again")
+
+		inst.Title = "renamed"
+		requireSwitchBlockedBy(t, f, inst, path)
+	})
+}
+
 // requireSwitchBlockedBy switches inst to "personal" and requires a refusal
 // that leaves the journal at path unchanged.
 func requireSwitchBlockedBy(t *testing.T, f *switchLeftoverFixture, inst *Instance, path string) {
@@ -482,6 +557,11 @@ func TestSwitchLeftover_ARetryDoesNotGoAroundACrashAfterTheStop(t *testing.T) {
 	_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{})
 	require.ErrorContains(t, err, "unresolved prior operation")
 	require.Equal(t, "work", inst.Account)
+
+	// It is not a dead end: retrying the switch that died resumes it.
+	_, err = SwitchAccount(f.cfg, inst, "spare", AccountSwitchOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "spare", inst.Account)
 }
 
 // A process that dies leaves its journal behind. It blocks a different request
