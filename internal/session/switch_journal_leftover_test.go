@@ -275,6 +275,34 @@ func TestSwitchLeftover_AWriteDuringTheJournalSaveDoesNotFailTheSwitch(t *testin
 	require.Equal(t, "personal", inst.Account)
 }
 
+// File times can be too coarse to show two quick writes, so the size alone must
+// be enough.
+func TestSwitchLeftover_AWriteThatKeepsTheFileTimeIsCheckedAgain(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	source := f.transcript(t, "work", f.project)
+	inst := f.claude("same-time", "work")
+	before, err := os.Stat(source)
+	require.NoError(t, err)
+	wrote := false
+	onJournalSave(t, switchPrepared, func() error {
+		if wrote {
+			return nil
+		}
+		wrote = true
+		file, err := os.OpenFile(source, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString(`{"sessionId":"` + leftoverSID + `","type":"assistant","message":"still typing"}` + "\n")
+		return errors.Join(err, file.Close(), os.Chtimes(source, before.ModTime(), before.ModTime()))
+	})
+
+	_, err = SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+	require.True(t, wrote)
+	require.NoError(t, err)
+	require.Equal(t, "personal", inst.Account)
+}
+
 // A changed source gets the whole check again, not just a new hash: another
 // session's transcript is refused before the source is stopped.
 func TestSwitchLeftover_AnotherTranscriptDuringTheJournalSaveIsRefusedBeforeTheStop(t *testing.T) {
@@ -291,6 +319,137 @@ func TestSwitchLeftover_AnotherTranscriptDuringTheJournalSaveIsRefusedBeforeTheS
 	require.Zero(t, f.stops, "the source must keep running")
 	for _, journal := range switchJournalsOf(t, inst.ID) {
 		require.Equal(t, switchFailed, journal.State)
+	}
+}
+
+// The size doesn't show every change: a transcript can be replaced by one that
+// is exactly as long. The same session's must still switch. Another session's
+// must be refused before anything is copied, even if its file has the same time.
+func TestSwitchLeftover_ASameSizeChangeDuringTheJournalSaveIsCheckedAgain(t *testing.T) {
+	const other = "99999999-2222-3333-4444-555555555555"
+	require.Len(t, other, len(leftoverSID))
+	rewrite := func(source, data string, _ os.FileInfo) error { return os.WriteFile(source, []byte(data), 0o600) }
+	replace := func(source, data string, before os.FileInfo) error {
+		next := source + ".next"
+		return errors.Join(os.WriteFile(next, []byte(data), 0o600), os.Chtimes(next, before.ModTime(), before.ModTime()), os.Rename(next, source))
+	}
+	for name, tc := range map[string]struct {
+		old, new string
+		change   func(source, data string, before os.FileInfo) error
+		want     string
+	}{
+		"same session, rewritten":                   {"context", "CONTEXT", rewrite, ""},
+		"same session, new file with the same time": {"context", "CONTEXT", replace, ""},
+		"another session, rewritten":                {leftoverSID, other, rewrite, "exact source preflight failed"},
+		"another session, new file, same time":      {leftoverSID, other, replace, "exact source preflight failed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			source := f.transcript(t, "work", f.project)
+			f.running = true
+			inst := f.claude("same-size", "work")
+			before, err := os.Stat(source)
+			require.NoError(t, err)
+			changed := false
+			onJournalSave(t, switchPrepared, func() error {
+				if changed {
+					return nil
+				}
+				changed = true
+				data, err := os.ReadFile(source)
+				if err != nil {
+					return err
+				}
+				return tc.change(source, strings.ReplaceAll(string(data), tc.old, tc.new), before)
+			})
+
+			_, err = SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{})
+			require.True(t, changed)
+			after, statErr := os.Stat(source)
+			require.NoError(t, statErr)
+			require.Equal(t, before.Size(), after.Size(), "the size must not show this change")
+			if tc.want == "" {
+				require.NoError(t, err)
+				require.Equal(t, "personal", inst.Account)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, f.stops, "the source must keep running")
+			requireNothingStaged(t, inst.ID)
+		})
+	}
+}
+
+// failedCopies makes a switch's copy of source fail. state is what its journal
+// says when the switch first saves it. Each returns part of the error.
+var failedCopies = map[string]func(t *testing.T, source, state string) string{
+	"transcript": func(t *testing.T, source, state string) string {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		onJournalSave(t, state, func() error { return os.Chmod(source, 0) })
+		t.Cleanup(func() { _ = os.Chmod(source, 0o600) })
+		return "permission denied"
+	},
+	"sidecar": func(t *testing.T, source, _ string) string {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file permissions")
+		}
+		agent := filepath.Join(filepath.Dir(source), leftoverSID, "subagents", "agent-1.jsonl")
+		require.NoError(t, os.MkdirAll(filepath.Dir(agent), 0o700))
+		require.NoError(t, os.WriteFile(agent, []byte("subagent"), 0o600))
+		require.NoError(t, os.Chmod(agent, 0))
+		return "permission denied"
+	},
+	"check": func(t *testing.T, source, state string) string {
+		before, err := os.Stat(source)
+		require.NoError(t, err)
+		onJournalSave(t, state, func() error { // the size, the file and its time don't show this change
+			data, err := os.ReadFile(source)
+			if err != nil {
+				return err
+			}
+			return errors.Join(os.WriteFile(source, []byte(strings.Replace(string(data), "context", "CONTEXT", 1)), 0o600),
+				os.Chtimes(source, before.ModTime(), before.ModTime()))
+		})
+		return "does not match"
+	},
+}
+
+// A copy that fails closes our own journals, and any that are past "prepared".
+// At "prepared", another build's source may already be stopped, so a journal it
+// saved must keep blocking.
+func TestSwitchLeftover_AFailedCopyLeavesAnotherBuildsPreparedJournalAlone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state       string
+		otherBuilds bool
+		want        string
+	}{
+		"ours":                   {switchPrepared, false, switchFailed},
+		"ours, staged":           {switchStaged, false, switchFailed},
+		"another build's":        {switchPrepared, true, switchPrepared},
+		"another build's staged": {switchStaged, true, switchFailed},
+	} {
+		for failure, inject := range failedCopies {
+			t.Run(name+"/"+failure, func(t *testing.T) {
+				f := newSwitchLeftoverFixture(t)
+				source := f.transcript(t, "work", f.project)
+				inst := f.claude("failed-copy", "work")
+				path := seedSwitchJournal(t, inst, "personal", inState(tc.state))
+				if tc.otherBuilds {
+					savedByAnotherBuild(t, path)
+				}
+				want := inject(t, source, tc.state)
+
+				_, err := SwitchAccount(f.cfg, inst, "personal", AccountSwitchOptions{NoRestart: true})
+				require.ErrorContains(t, err, want)
+				journal := loadedSwitchJournal(t, path)
+				require.Equal(t, tc.want, journal.State)
+				if tc.otherBuilds {
+					require.True(t, journal.SavedByOtherBuild)
+				}
+			})
+		}
 	}
 }
 

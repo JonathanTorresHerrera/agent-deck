@@ -323,6 +323,21 @@ func TestClaudeBackgroundExitDialogIsFoundAsClaudeDrawsIt(t *testing.T) {
 	}
 }
 
+// A session at its limit can have background work too. The exit keys then open
+// that dialog, and the switch must still answer it, or the session can't move.
+func TestGracefulSwitchExitAfterEscStillAnswersTheExitDialogItOpens(t *testing.T) {
+	fastSwitchClock(t)
+	box := claudeSwitchFrame("")
+	pane := &scriptedSwitchPane{frames: []string{menuFrame(nil), menuFrame(nil), box, box,
+		claudeBackgroundExitFrame(1), claudeBackgroundExitFrame(1), claudeBackgroundExitFrame(2)}}
+	if err := gracefulSwitchExit(pane, "claude", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(pane.keys, ","); got != "Escape,Down,Enter" || pane.exitKeys != 1 || !pane.forgot {
+		t.Fatalf("keys = %q, exit keys = %d", got, pane.exitKeys)
+	}
+}
+
 func TestGracefulSwitchExitStopsIfEscCannotBeSent(t *testing.T) {
 	fastSwitchClock(t)
 	pane := &failingKeyPane{scriptedSwitchPane{frames: []string{menuFrame(nil)}}}
