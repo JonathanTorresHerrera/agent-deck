@@ -94,18 +94,20 @@ func switchSourcePane(inst *Instance) (switchExitPane, string, error) {
 // stays busy is never copied. It only looks at the screen. The stop closes
 // Claude's exit dialog or weekly-limit menu, after "staged" is saved.
 func gracefulSwitchWaitIdle(inst *Instance) error {
-	pane, tool, err := switchSourcePane(inst)
+	pane, tool, err := switchSource(inst)
 	if err != nil {
 		return err
 	}
-	return waitSwitchSource(pane, tool)
-}
-
-// waitSwitchSource is gracefulSwitchWaitIdle once the pane is known.
-func waitSwitchSource(pane switchExitPane, tool string) error {
-	_, err := waitSwitchIdle(pane, tool, true)
+	if _, err = waitSwitchIdle(pane, tool, true); err != nil {
+		// The source may have stopped by itself. The caller checks that next,
+		// so a cached answer must not say that it still exists.
+		pane.ForgetCachedExistence()
+	}
 	return err
 }
+
+// switchSource lets tests give gracefulSwitchWaitIdle their own pane.
+var switchSource = switchSourcePane
 
 func gracefulSwitchStop(inst *Instance) error {
 	pane, tool, err := switchSourcePane(inst)

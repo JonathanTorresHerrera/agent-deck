@@ -348,6 +348,9 @@ func TestSwitchLeftover_ASameSizeChangeDuringTheJournalSaveIsCheckedAgain(t *tes
 			source := f.transcript(t, "work", f.project)
 			f.running = true
 			inst := f.claude("same-size", "work")
+			// So old that a write now can't get the same file time.
+			hourAgo := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(source, hourAgo, hourAgo))
 			before, err := os.Stat(source)
 			require.NoError(t, err)
 			changed := false

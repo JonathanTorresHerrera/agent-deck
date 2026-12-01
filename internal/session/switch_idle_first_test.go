@@ -241,26 +241,40 @@ func TestSwitchIdleFirst_TheWaitPressesNothing(t *testing.T) {
 		"Codex with Claude's menu":      {"codex", []string{menuFrame(nil)}, "did not become idle"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			fastSwitchClock(t)
 			pane := &scriptedSwitchPane{frames: tc.frames}
-			err := waitSwitchSource(pane, tc.tool)
+			err := realWait(t, pane, tc.tool)
 			if tc.busy == "" {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, "did not become idle")
 				require.ErrorContains(t, err, tc.busy)
+				require.Equal(t, 121, pane.reads, "30 seconds, looking every 250 ms")
 			}
 			require.Empty(t, pane.keys)
 			require.Empty(t, pane.typed)
 			require.Zero(t, pane.exitKeys)
+			require.Equal(t, tc.busy != "", pane.forgot, "only a failed wait asks again whether the source exists")
 		})
 	}
 
-	pane := &scriptedSwitchPane{captureErr: errors.New("pane unavailable")}
-	require.ErrorContains(t, waitSwitchSource(pane, "claude"), "pane unavailable")
+	t.Run("unreadable screen", func(t *testing.T) {
+		pane := &scriptedSwitchPane{captureErr: errors.New("pane unavailable")}
+		require.ErrorContains(t, realWait(t, pane, "claude"), "pane unavailable")
+		require.True(t, pane.forgot)
+	})
 }
 
-// Whatever makes the stop refuse a session is known before the copy too. This
+// realWait runs the wait a switch really uses on this pane.
+func realWait(t *testing.T, pane *scriptedSwitchPane, tool string) error {
+	t.Helper()
+	fastSwitchClock(t)
+	source := switchSource
+	t.Cleanup(func() { switchSource = source })
+	switchSource = func(*Instance) (switchExitPane, string, error) { return pane, tool, nil }
+	return productionSwitchWaitIdle(nil)
+}
+
+// A session the stop would always refuse is refused before the copy too. This
 // also checks that a switch uses the real wait, which tests replace.
 func TestSwitchIdleFirst_TheWaitRefusesWhatTheStopRefuses(t *testing.T) {
 	enabled, disabled := true, false
