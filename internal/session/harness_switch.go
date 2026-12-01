@@ -1034,11 +1034,13 @@ func cleanupCompletedSwitchArtifacts(j *switchJournal) {
 // only a folder that was made for this journal (StageCreated), directly in this
 // session's staging root, and only while the source still has every byte of it.
 // A source can go missing after its switch failed, and then the copy may be all
-// that is left. In any doubt the copy stays. A copy that can't be removed is
+// that is left. No part of either path may be a link, which could lead to
+// another folder. In any doubt the copy stays. A copy that can't be removed is
 // harmless, so it never fails the retry.
 func removeFailedSwitchStage(j *switchJournal) {
 	root, err := switchStageRoot(j.Source.InstanceID)
-	if err != nil || !j.StageCreated || j.SourcePath == "" || j.StageDir != filepath.Join(root, filepath.Base(j.StageDir)) {
+	if err != nil || !j.StageCreated || j.SourcePath == "" || j.StageDir != filepath.Join(root, filepath.Base(j.StageDir)) ||
+		ensureNoSymlinkPath(j.StageDir) != nil {
 		return
 	}
 	// The staging folder mirrors the source's: a transcript or rollout, and
@@ -1060,32 +1062,49 @@ func removeFailedSwitchStage(j *switchJournal) {
 }
 
 // requireSameOrLonger checks that path holds all of copied: the same bytes, or
-// those bytes and then more, as a transcript that grew does.
+// those bytes and then more, as a transcript that grew does. It compares them
+// in chunks, so a large transcript is never read into memory.
 func requireSameOrLonger(path, copied string) error {
-	info, err := os.Stat(path)
+	if err := ensureNoSymlinkPath(path); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if copiedInfo, err := os.Stat(copied); err != nil {
-		return err
-	} else if os.SameFile(info, copiedInfo) {
-		return fmt.Errorf("%s is the copy itself", path)
-	}
-	if grown, err := strictBytePrefix(copied, path); err != nil || grown {
-		return err
-	}
-	want, err := sha256File(copied)
+	copiedInfo, err := os.Lstat(copied)
 	if err != nil {
 		return err
 	}
-	got, err := sha256File(path)
+	if !info.Mode().IsRegular() || !copiedInfo.Mode().IsRegular() || os.SameFile(info, copiedInfo) {
+		return fmt.Errorf("%s and %s are not two regular files", path, copied)
+	}
+	source, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	if got != want {
-		return fmt.Errorf("%s no longer holds everything in %s", path, copied)
+	defer source.Close()
+	staged, err := os.Open(copied)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer staged.Close()
+	want, got := make([]byte, 64<<10), make([]byte, 64<<10)
+	for {
+		n, readErr := io.ReadFull(staged, want)
+		if _, err := io.ReadFull(source, got[:n]); err != nil {
+			return fmt.Errorf("%s no longer holds everything in %s: %w", path, copied, err)
+		}
+		if !bytes.Equal(got[:n], want[:n]) {
+			return fmt.Errorf("%s no longer holds everything in %s", path, copied)
+		}
+		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
 }
 
 func switchFailedNative(path string, j *switchJournal, cause error) (*HarnessSwitchResult, error) {
