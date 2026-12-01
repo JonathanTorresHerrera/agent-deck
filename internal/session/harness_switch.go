@@ -303,6 +303,15 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		return nil, fmt.Errorf("target Claude account %q has no resolved config dir", preview.TargetAccount)
 	}
 	closable := journal == nil || switchJournalInert(journal)
+	// The copy below can be gigabytes, and a session that stays busy can't be
+	// switched. So wait for it before anything is read, saved or copied. A
+	// journal that may have stopped its source is resumed as before.
+	if closable && wasRunning {
+		setSwitchStep(opts, "waiting_for_idle")
+		if err := nativeSwitchWaitIdle(inst); err != nil {
+			return switchFailedBeforeStop(journalPath, journal, closable, err)
+		}
+	}
 	// Prove the exact source before anything is journaled or copied.
 	var sourcePath, sourceHash string
 	var sourceBytes int64
@@ -516,6 +525,14 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		// authoritative process-owned main thread; failure still refuses.
 	}
 	if preview.TargetAccount != inst.Account {
+		// As for Claude. Until it is idle, a session can also change its ID, so
+		// wait before reading that too. Any resumed journal is handled as before.
+		if journal == nil && nativeSwitchRunning(inst) {
+			setSwitchStep(opts, "waiting_for_idle")
+			if err := nativeSwitchWaitIdle(inst); err != nil {
+				return nil, err
+			}
+		}
 		setSwitchStep(opts, "resolve_session_id")
 		if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
 			return nil, fmt.Errorf("resolve Codex session ID: %w", err)
