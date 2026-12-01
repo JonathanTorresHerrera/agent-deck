@@ -118,11 +118,12 @@ func gracefulSwitchWaitIdle(inst *Instance) error {
 	return err
 }
 
-// switchSource lets tests give gracefulSwitchWaitIdle their own pane.
+// switchSource lets tests give gracefulSwitchWaitIdle and gracefulSwitchStop
+// their own pane.
 var switchSource = switchSourcePane
 
 func gracefulSwitchStop(inst *Instance) error {
-	pane, tool, err := switchSourcePane(inst)
+	pane, tool, err := switchSource(inst)
 	if err != nil {
 		return err
 	}
