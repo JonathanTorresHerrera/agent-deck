@@ -48,10 +48,29 @@ func TestClaudeWindowsDir(t *testing.T) {
 		require.Equal(t, want, claudeWindowsDir(dir, windowsMounts), "%q", dir)
 	}
 	require.Equal(t, "D:/linuxes", claudeWindowsDir("/mnt/d/linuxes", windowsMounts), "only whole path parts count")
-	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", windowsMounts+"139 65 8:128 / / rw - ext4 /dev/sdz rw\n"), "the deepest mount counts, wherever it is listed")
+	require.Empty(t, claudeWindowsDir("/mnt/d/linux/work", "137 132 8:112 / /mnt/d/linux rw - ext4 /dev/sdh rw\n"+`132 80 0:70 / /mnt/d rw - 9p D:\134 rw`), "the deepest mount counts, wherever it is listed")
 	require.Empty(t, claudeWindowsDir("/mnt/d/work", ""), "without a mount table, nothing is a Windows folder")
 	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"139 132 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"), "a later mount replaces an earlier one")
 	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", "79 65 8:128 / /mnt/d rw - ext4 /dev/sdi rw\n"+windowsMounts))
+}
+
+// A part of a drive can be mounted by itself: here, D:/part. For a folder in
+// it, "D:/work" would be another folder. /proc/mounts doesn't show the
+// difference, but mountinfo does.
+func TestClaudeWindowsDir_PartOfADrive(t *testing.T) {
+	mounts := windowsMounts + `139 80 0:70 /part /home/me/part rw,noatime - 9p D:\134 rw` + "\n"
+	require.Empty(t, claudeWindowsDir("/home/me/part/work", mounts))
+	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", mounts))
+}
+
+// A mount can hide an earlier one that is below it. The folder then isn't on
+// that drive any more.
+func TestClaudeWindowsDir_ALaterMountMayHideTheDrive(t *testing.T) {
+	hidden := windowsMounts + "139 80 0:75 / /mnt rw,relatime - tmpfs tmpfs rw\n"
+	require.Empty(t, claudeWindowsDir("/mnt/d/work", hidden))
+	require.Empty(t, claudeWindowsDir("/mnt/d/work", windowsMounts+"139 65 8:128 / / rw - ext4 /dev/sdz rw\n"))
+	again := hidden + `140 139 0:76 / /mnt/d rw,noatime - 9p D:\134 rw` + "\n"
+	require.Equal(t, "D:/work", claudeWindowsDir("/mnt/d/work", again), "a drive that is mounted after that counts")
 }
 
 // A switch saves both paths of a folder in one write. Each new grant is logged

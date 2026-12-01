@@ -78,3 +78,11 @@ func TestSwitchTrust_AWholeDriveIsNeverSavedAsAWindowsPath(t *testing.T) {
 	trusted := trustedBySwitch(t, f, "/", f.project)
 	require.Equal(t, []string{f.project}, trusted)
 }
+
+// If only a part of a drive is mounted, the same path on the whole drive is
+// another folder, so it must not be trusted.
+func TestSwitchTrust_PartOfADriveGetsNoWindowsPath(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	trusted := trustedBySwitch(t, f, "/part", f.home)
+	require.Equal(t, []string{f.project}, trusted)
+}
