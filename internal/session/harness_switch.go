@@ -1040,9 +1040,10 @@ var afterStageCompare = func() {}
 // A source can go missing after its switch failed, and then the copy may be all
 // that is left. No part of either path may be a link, which could lead to
 // another folder. Comparing a large transcript takes seconds, so right before
-// the removal each source must still be the same file, and no shorter. In any
-// doubt the copy stays. A copy that can't be removed is harmless, so it never
-// fails the retry.
+// the removal the folder must still be the one that was compared, and no source
+// may have changed at all: one that was rewritten can look as if it only grew.
+// In any doubt the copy stays. A copy that can't be removed is harmless, so it
+// never fails the retry.
 func removeFailedSwitchStage(j *switchJournal) {
 	root, err := switchStageRoot(j.Source.InstanceID)
 	if err != nil || !j.StageCreated || j.SourcePath == "" || j.StageDir != filepath.Join(root, filepath.Base(j.StageDir)) ||
@@ -1053,6 +1054,10 @@ func removeFailedSwitchStage(j *switchJournal) {
 	// Claude's sidecar folder beside it.
 	sourceDir := filepath.Dir(j.SourcePath)
 	compared := map[string]os.FileInfo{}
+	stage, err := os.Lstat(j.StageDir)
+	if err != nil {
+		return
+	}
 	err = filepath.WalkDir(j.StageDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -1071,8 +1076,12 @@ func removeFailedSwitchStage(j *switchJournal) {
 	if err != nil {
 		return
 	}
+	if now, err := os.Lstat(j.StageDir); err != nil || !os.SameFile(stage, now) {
+		return
+	}
 	for source, before := range compared {
-		if now, err := os.Lstat(source); err != nil || !os.SameFile(before, now) || now.Size() < before.Size() {
+		now, err := os.Lstat(source)
+		if err != nil || !os.SameFile(before, now) || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
 			return
 		}
 	}
