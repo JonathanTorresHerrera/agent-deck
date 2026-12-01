@@ -93,3 +93,11 @@ func TestSwitchTrust_PartOfADriveGetsNoWindowsPath(t *testing.T) {
 	trusted := trustedBySwitch(t, f, folderMount{f.project, "131", zDrive("/part", f.home)})
 	require.Equal(t, []string{f.project}, trusted)
 }
+
+// A link can lead anywhere, so the folder's name says nothing about where it
+// is on the drive.
+func TestSwitchTrust_AFolderBehindALinkGetsNoWindowsPath(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	trusted := trustedBySwitch(t, f, folderMount{filepath.Join(f.home, "other"), "131", zDrive("/", f.home)})
+	require.Equal(t, []string{f.project}, trusted)
+}
