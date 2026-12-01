@@ -5,6 +5,7 @@ package zzrun
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,8 +78,15 @@ var breaks = []deliberateBreak{
 var failed = regexp.MustCompile(`--- FAIL: (\S+)`)
 
 // Run runs every groups-th break, starting with group, after the unchanged code
-// has passed.
+// has passed. CI only prints the output of failures. So if every break was
+// caught, it fails once to print its report, and the rerun passes at once.
 func Run(t *testing.T, group, groups int) {
+	reported := filepath.Join(os.TempDir(), fmt.Sprintf("zzbreaks-reported-%d", group))
+	if _, err := os.Stat(reported); err == nil {
+		t.Log("every break was caught, and the report is printed above")
+		return
+	}
+	var report []string
 	mod, err := exec.Command("go", "env", "GOMOD").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -124,10 +132,23 @@ func Run(t *testing.T, group, groups int) {
 			case len(names) == 0:
 				t.Errorf("FAILED WITHOUT A TEST (%s): %s\n%s", took, b.name, tail(out))
 			default:
-				t.Logf("CAUGHT (%s): %s <- %s", took, b.name, names[len(names)-1][1])
+				line := fmt.Sprintf("CAUGHT (%s, %d failed lines): %s <- %s", took, len(names), b.name, names[len(names)-1][1])
+				if strings.Contains(out, "panic: ") {
+					line += " (with a panic)"
+				}
+				report = append(report, line)
+				t.Log(line)
 			}
 		})
 	}
+	if t.Failed() {
+		return // the failures above are the report
+	}
+	if err := os.WriteFile(reported, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Errorf("REPORT, not a failure: the unchanged code passes, and all %d breaks of group %d are caught\n%s",
+		len(report), group, strings.Join(report, "\n"))
 }
 
 func goTest(root string, flags ...string) (string, error) {
