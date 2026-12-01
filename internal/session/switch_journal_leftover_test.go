@@ -565,6 +565,18 @@ func TestSwitchLeftover_ClaudeSavesStagedBeforeItStopsTheSource(t *testing.T) {
 	}
 }
 
+// The order above is also enforced where the source is stopped, so a new path
+// that skips staging is refused and its source keeps running.
+func TestSwitchLeftover_NeverStopsASourceWhoseJournalIsStillPrepared(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	inst := f.claude("guard", "work")
+	require.ErrorContains(t, stopNativeClaudeSource(&switchJournal{State: switchPrepared}, inst), "still \"prepared\"")
+	require.Zero(t, f.stops)
+
+	require.NoError(t, stopNativeClaudeSource(&switchJournal{State: switchStaged}, inst))
+	require.Equal(t, 1, f.stops)
+}
+
 func TestSwitchLeftover_FailedSaveOfAFailureIsReported(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "not-a-folder")
 	require.NoError(t, os.WriteFile(file, nil, 0o600))
