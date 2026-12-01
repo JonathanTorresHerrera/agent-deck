@@ -116,6 +116,76 @@ func TestSwitchIdleFirst_AStoppedSourceIsNotWaitedFor(t *testing.T) {
 	}
 }
 
+// A session can stop by itself during the wait. There is nothing left to wait
+// for then, so the switch goes on, and still knows that it was running.
+func TestSwitchIdleFirst_ASourceThatStopsDuringTheWaitIsStillSwitched(t *testing.T) {
+	for tool, build := range stagingSwitches {
+		t.Run(tool, func(t *testing.T) {
+			s := build(t, "stops-"+tool)
+			s.f.running = true
+			waits := onSwitchWait(t, func() error {
+				s.f.running = false
+				return errors.New("cannot read switch source composer")
+			})
+
+			require.NoError(t, s.run())
+			require.Equal(t, 1, *waits)
+			require.Zero(t, s.f.stops, "it had already stopped")
+			require.Equal(t, s.target, s.inst.Account)
+			require.True(t, loadedSwitchJournal(t, activeSwitchJournal(t, s.inst.ID)).WasRunning)
+		})
+	}
+}
+
+// In the TUI, a session can change during the wait, for example its title. That
+// makes it another request, whose journal belongs elsewhere. Claude's place is
+// chosen before the wait. Saved there, an unfinished journal could block the
+// session, so nothing is saved. Codex chooses its place after the wait.
+func TestSwitchIdleFirst_ASessionThatChangesDuringTheWaitIsNeverSavedInTheWrongPlace(t *testing.T) {
+	t.Run("claude", func(t *testing.T) {
+		s := stagingSwitches["claude"](t, "renamed-claude")
+		s.f.running = true
+		waits := onSwitchWait(t, func() error { s.inst.Title = "renamed"; return nil })
+
+		require.ErrorContains(t, s.run(), "the session changed")
+		require.Equal(t, 1, *waits)
+		require.Empty(t, switchJournalsOf(t, s.inst.ID))
+		requireNothingStaged(t, s.inst.ID)
+		require.Zero(t, s.f.stops, "the source must keep running")
+
+		require.NoError(t, s.run(), "a retry is a new request, with the new title")
+		require.Equal(t, s.target, s.inst.Account)
+	})
+	t.Run("claude, inert journal", func(t *testing.T) {
+		s := stagingSwitches["claude"](t, "renamed-inert")
+		s.f.running = true
+		path := seedSwitchJournal(t, s.inst, s.target, nil)
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+		onSwitchWait(t, func() error { s.inst.Title = "renamed"; return nil })
+
+		require.ErrorContains(t, s.run(), "refusing recovery")
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, string(before), string(after), "it is left alone")
+		requireNothingStaged(t, s.inst.ID)
+		require.Zero(t, s.f.stops, "the source must keep running")
+	})
+	t.Run("codex", func(t *testing.T) {
+		s := stagingSwitches["codex"](t, "renamed-codex")
+		s.f.running = true
+		onSwitchWait(t, func() error { s.inst.Title = "renamed"; return nil })
+
+		require.NoError(t, s.run())
+		path := activeSwitchJournal(t, s.inst.ID)
+		journal := loadedSwitchJournal(t, path)
+		place, err := switchJournalPathForRequest(s.inst.ID, journal.RequestGeneration)
+		require.NoError(t, err)
+		require.Equal(t, place, path)
+		require.Equal(t, "renamed", journal.Source.Title)
+	})
+}
+
 // An earlier run may have stopped the source of a journal this switch resumes.
 // Such a journal is handled as before, without the new wait.
 func TestSwitchIdleFirst_AResumedJournalThatMayHaveStoppedIsNotWaitedFor(t *testing.T) {

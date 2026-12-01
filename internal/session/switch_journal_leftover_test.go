@@ -448,6 +448,13 @@ func TestSwitchLeftover_AFailedCopyLeavesAnotherBuildsPreparedJournalAlone(t *te
 				if tc.otherBuilds {
 					require.True(t, journal.SavedByOtherBuild)
 				}
+				if tc.want == switchPrepared {
+					root, err := switchStageRoot(inst.ID)
+					require.NoError(t, err)
+					left, err := os.ReadDir(root)
+					require.NoError(t, err)
+					require.Empty(t, left, "no journal names this copy, so nothing else would remove it")
+				}
 			})
 		}
 	}
