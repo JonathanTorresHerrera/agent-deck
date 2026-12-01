@@ -449,3 +449,40 @@ func TestSwitchStaging_ACopyThatCannotBeRemovedDoesNotStopTheRetry(t *testing.T)
 	require.Equal(t, s.target, s.inst.Account)
 	requireArchived(t, s.inst.ID, 1)
 }
+
+// With no source path, the copy would be compared with whatever folder the
+// process happens to be in.
+func TestSwitchStaging_ABlankSourcePathKeepsTheCopy(t *testing.T) {
+	s := stagingSwitches["claude"](t, "blank-source")
+	root, err := switchStageRoot(s.inst.ID)
+	require.NoError(t, err)
+	stage := filepath.Join(root, "native-1")
+	s.seedFailed(t, stage, func(raw map[string]any) {
+		createdHere(raw)
+		raw["source_path"] = ""
+	})
+	t.Chdir(filepath.Dir(s.source)) // the source folder, so every file would match
+
+	require.NoError(t, s.run())
+	requireArchived(t, s.inst.ID, 1)
+	require.FileExists(t, filepath.Join(stage, filepath.Base(s.source)))
+}
+
+// A folder that can't be read can't be compared, so nothing in the copy is
+// removed.
+func TestSwitchStaging_AnUnreadableFolderInTheCopyKeepsIt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+	s := stagingSwitches["claude"](t, "unreadable")
+	_, failed := s.failAfterStaging(t)
+	before := folder(t, failed.StageDir)
+	locked := filepath.Join(failed.StageDir, leftoverSID, "subagents")
+	require.NoError(t, os.Chmod(locked, 0))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	_ = s.run()
+	requireArchived(t, s.inst.ID, 1)
+	require.NoError(t, os.Chmod(locked, 0o700))
+	require.Equal(t, before, folder(t, failed.StageDir))
+}

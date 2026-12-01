@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,12 @@ func TestSwitchStaging_AnyChangeDuringTheComparisonKeepsTheCopy(t *testing.T) {
 			s.write(t, s.line("a running session writes"))
 			require.NoError(t, os.Chtimes(s.source, info.ModTime(), info.ModTime()))
 		},
+		"transcript: its folder is now a link": func(t *testing.T, s stagingSwitch, _ string) {
+			linkFolder(t, filepath.Dir(s.source))
+		},
+		"sidecar: its folder is now a link": func(t *testing.T, _ stagingSwitch, sidecar string) {
+			linkFolder(t, filepath.Dir(sidecar))
+		},
 		"sidecar deleted": func(t *testing.T, _ stagingSwitch, sidecar string) { require.NoError(t, os.Remove(sidecar)) },
 		"sidecar overwritten, same size": func(t *testing.T, _ stagingSwitch, sidecar string) {
 			rewrite(t, sidecar, strings.Repeat("x", len(read(t, sidecar))))
@@ -84,6 +91,14 @@ func TestSwitchStaging_AnyChangeDuringTheComparisonKeepsTheCopy(t *testing.T) {
 	}
 }
 
+// linkFolder moves a folder and leaves a link to it in its place, so that
+// nothing but the path changes.
+func linkFolder(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.Rename(dir, dir+"-moved"))
+	require.NoError(t, os.Symlink(dir+"-moved", dir))
+}
+
 // The folder that was compared is the only one that may be removed. Another
 // folder that has taken its path, directly or through a link, must stay.
 func TestSwitchStaging_AFolderSwappedDuringTheComparisonIsNotRemoved(t *testing.T) {
@@ -114,6 +129,112 @@ func TestSwitchStaging_AFolderSwappedDuringTheComparisonIsNotRemoved(t *testing.
 			_ = s.run()
 			requireArchived(t, s.inst.ID, 1)
 			require.FileExists(t, filepath.Join(failed.StageDir, "not-this-copy.jsonl"))
+		})
+	}
+}
+
+// The retry waits for this check, and whoever started the switch may kill it if
+// it takes too long. So it has 10 seconds in all, and then the copy stays. Each
+// case takes too long in one part of the check only.
+func TestSwitchStaging_ACheckThatTakesTooLongKeepsTheCopy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		size, files, folders int           // of the transcript, and extras in its sidecar and in the copy
+		during, after        time.Duration // how far each look at the clock moves it, while comparing and after
+		removed              bool
+	}{
+		"fast enough":                       {size: 1 << 20, files: 20, folders: 20, during: 10 * time.Millisecond, after: 10 * time.Millisecond, removed: true},
+		"comparing one large file":          {size: 1 << 20, during: time.Second}, // 16 chunks
+		"going through many empty folders":  {folders: 20, during: time.Second},
+		"checking many source files again":  {files: 20, after: time.Second},
+		"checking many source folders last": {folders: 20, after: time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := stagingSwitches["claude"](t, "slow")
+			if tc.size > 0 {
+				s.pad(t, tc.size)
+			}
+			sidecars := filepath.Join(filepath.Dir(s.source), leftoverSID, "subagents")
+			for i := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(sidecars, "extra-"+strconv.Itoa(i)+".jsonl"), []byte("extra\n"), 0o600))
+			}
+			_, failed := s.failAfterStaging(t)
+			for i := range tc.folders {
+				require.NoError(t, os.Mkdir(filepath.Join(failed.StageDir, "empty-"+strconv.Itoa(i)), 0o700))
+			}
+			before := folder(t, failed.StageDir)
+
+			now, step := time.Now(), tc.during
+			oldNow, oldCompared := stageCompareNow, afterStageCompare
+			t.Cleanup(func() { stageCompareNow, afterStageCompare = oldNow, oldCompared })
+			stageCompareNow = func() time.Time {
+				now = now.Add(step)
+				return now
+			}
+			afterStageCompare = func() { step = tc.after }
+
+			_ = s.run()
+			requireArchived(t, s.inst.ID, 1)
+			if tc.removed {
+				require.NoDirExists(t, failed.StageDir)
+			} else {
+				require.Equal(t, before, folder(t, failed.StageDir))
+			}
+		})
+	}
+}
+
+// Only the files that were compared are removed. One that is added to the copy
+// or replaced in it after the comparison was never checked, so it stays.
+func TestSwitchStaging_OnlyWhatWasComparedIsRemoved(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, stage, staged string) (kept string){
+		"a file added to the copy": func(t *testing.T, stage, _ string) string {
+			kept := filepath.Join(stage, "added.jsonl")
+			require.NoError(t, os.WriteFile(kept, []byte("kept\n"), 0o600))
+			return kept
+		},
+		"a file added to its sidecar folder": func(t *testing.T, stage, _ string) string {
+			kept := filepath.Join(stage, leftoverSID, "subagents", "added.jsonl")
+			require.NoError(t, os.WriteFile(kept, []byte("kept\n"), 0o600))
+			return kept
+		},
+		"a folder added to the copy": func(t *testing.T, stage, _ string) string {
+			kept := filepath.Join(stage, "added", "kept.jsonl")
+			require.NoError(t, os.MkdirAll(filepath.Dir(kept), 0o700))
+			require.NoError(t, os.WriteFile(kept, []byte("kept\n"), 0o600))
+			return kept
+		},
+		"a file replaced in the copy": func(t *testing.T, _, staged string) string {
+			data, err := os.ReadFile(staged)
+			require.NoError(t, err)
+			info, err := os.Stat(staged)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(staged+".new", data, 0o600))
+			require.NoError(t, os.Chtimes(staged+".new", info.ModTime(), info.ModTime()))
+			require.NoError(t, os.Rename(staged+".new", staged))
+			return staged
+		},
+		"a file rewritten in the copy": func(t *testing.T, _, staged string) string {
+			data, err := os.ReadFile(staged)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(staged, []byte(strings.Repeat("x", len(data))), 0o600))
+			return staged
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := stagingSwitches["claude"](t, "only-compared")
+			_, failed := s.failAfterStaging(t)
+			staged := filepath.Join(failed.StageDir, filepath.Base(s.source))
+			written := time.Now().Add(-time.Hour) // so that any write shows
+			require.NoError(t, os.Chtimes(staged, written, written))
+
+			var kept string
+			old := afterStageCompare
+			t.Cleanup(func() { afterStageCompare = old })
+			afterStageCompare = func() { kept = change(t, failed.StageDir, staged) }
+
+			require.NoError(t, s.run())
+			requireArchived(t, s.inst.ID, 1)
+			require.FileExists(t, kept)
 		})
 	}
 }
