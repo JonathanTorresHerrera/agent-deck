@@ -58,7 +58,13 @@ func TestClaudeWindowsDir(t *testing.T) {
 		on := folderMount{filepath.Clean(c.dir), c.mount, windowsMounts}
 		require.Equal(t, c.want, claudeWindowsDir(c.dir, on), "%q", c.dir)
 	}
-	require.Empty(t, claudeWindowsDir("/mnt/d/work", folderMount{"/mnt/d/work", "132", ""}), "without a mount table, nothing is a Windows folder")
+	for _, table := range []string{"", "132", "132 80 0:70 / /mnt/d", "132 80 0:70 / /mnt/d rw - 9p", `132 80 0:70 / /mnt/d rw - drvfs D:\134`} {
+		require.Empty(t, claudeWindowsDir("/mnt/d/work", folderMount{"/mnt/d/work", "132", table}), "a cut-off table proves nothing: %q", table)
+	}
+	for escaped, point := range map[string]string{`/mnt/a\040b`: "/mnt/a b", `/mnt/a\011b`: "/mnt/a\tb", `/mnt/a\012b`: "/mnt/a\nb", `/mnt/a\134b`: `/mnt/a\b`} {
+		line := "139 80 0:76 / " + escaped + ` rw - 9p J:\134 rw,aname=drvfs;path=J:\;uid=1000`
+		require.Equal(t, "J:/work", claudeWindowsDir(point+"/work", folderMount{point + "/work", "139", line}), "%q", point)
+	}
 }
 
 // A part of a drive can be mounted by itself: here, D:/part. For a folder in
@@ -99,13 +105,20 @@ func TestClaudeWindowsDir_OnlyWhereTheKernelSaysItIs(t *testing.T) {
 }
 
 // Only WSL's own mount of that same drive counts, not one that just looks like
-// it. No folder has the path that a drive mounted at "/" would give.
+// it. No folder has the path that a drive mounted at "/" would give. The table
+// separates its fields with plain spaces, and doesn't escape any other kind.
 func TestClaudeWindowsDir_OnlyWSLsOwnMount(t *testing.T) {
 	for name, line := range map[string]string{
-		"not WSL's":         `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,trans=virtio`,
-		"for another drive": `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=K:\;uid=1000`,
-		"for a folder":      `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=J:\part;uid=1000`,
-		"at the root":       `140 80 0:76 / / rw - 9p J:\134 rw,aname=drvfs;path=J:\;uid=1000`,
+		"in another option":             `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,uname=aname=drvfs;path=J:\;uid=1000`,
+		"a folder":                      `140 80 0:76 / /mnt/j rw - drvfs J:\134part rw`,
+		"more before the drive":         `140 80 0:76 / /mnt/j rw - drvfs xJ:\134 rw`,
+		"a wide space in the source":    "140 80 0:76 / /mnt/j rw - drvfs J:\\134\u3000part rw",
+		"a no-break space in its root":  "140 80 0:76 /\u00a0/mnt /mnt/j rw - drvfs J:\\134 rw",
+		"a carriage return in its root": "140 80 0:76 /\r/mnt /mnt/j rw - drvfs J:\\134 rw",
+		"not WSL's":                     `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,trans=virtio`,
+		"for another drive":             `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=K:\;uid=1000`,
+		"for a folder":                  `140 80 0:76 / /mnt/j rw - 9p J:\134 rw,aname=drvfs;path=J:\part;uid=1000`,
+		"at the root":                   `140 80 0:76 / / rw - 9p J:\134 rw,aname=drvfs;path=J:\;uid=1000`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Empty(t, claudeWindowsDir("/mnt/j/work", folderMount{"/mnt/j/work", "140", windowsMounts + line + "\n"}))
@@ -115,8 +128,10 @@ func TestClaudeWindowsDir_OnlyWSLsOwnMount(t *testing.T) {
 
 // Linux allows names that Windows reads as another folder, or as no folder:
 // `a\b` is b in a, "work." and "work " are "work", and "a:b" isn't a folder.
+// JSON can't hold invalid UTF-8 either. It saves the character U+FFFD instead,
+// which can be another folder's name.
 func TestClaudeWindowsDir_NamesWindowsReadsDifferently(t *testing.T) {
-	for _, name := range []string{`a\b`, "a:b", "a*", "a?", `a"`, "a<b", "a>b", "a|b", "a\tb", "a\nb", "work.", "work ", "work./sub", "work /sub"} {
+	for _, name := range []string{`a\b`, "a:b", "a*", "a?", `a"`, "a<b", "a>b", "a|b", "a\tb", "a\nb", "work.", "work ", "work./sub", "work /sub", "a\xff", "a\xff/sub", "a\uFFFD"} {
 		t.Run(name, func(t *testing.T) {
 			dir := "/mnt/d/" + name
 			require.Empty(t, claudeWindowsDir(dir, folderMount{dir, "132", windowsMounts}))

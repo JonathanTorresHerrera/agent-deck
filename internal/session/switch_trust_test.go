@@ -121,3 +121,27 @@ func TestSwitchTrust_AFolderBehindALinkGetsNoWindowsPath(t *testing.T) {
 	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{filepath.Join(f.home, "other"), "131", zDrive("/", f.home)}})
 	require.Equal(t, []string{f.project}, trusted)
 }
+
+// In another mount namespace, the same path can be another folder. The session
+// runs where tmux is, not where the switch runs.
+func TestSwitchTrust_TmuxInAnotherNamespaceGetsNoWindowsPath(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	on := folderMount{f.project, "131", zDrive("/", f.home)}
+	require.Equal(t, []string{f.project}, trustedBySwitch(t, f, trustWorld{on: on, tmuxElsewhere: true}))
+}
+
+// A drive that doesn't answer must not block the switch, which has already
+// stopped its session by then.
+func TestSwitchTrust_ASlowDriveGetsNoWindowsPath(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	on := folderMount{f.project, "131", zDrive("/", f.home)}
+	require.Equal(t, []string{f.project}, trustedBySwitch(t, f, trustWorld{on: on, slow: 3 * time.Second}))
+}
+
+// Only WSL has Windows drives. Elsewhere, opening the folder could block too,
+// or wake a drive, for nothing.
+func TestSwitchTrust_OutsideWSLTheFolderIsNotOpened(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	on := folderMount{f.project, "131", zDrive("/", f.home)}
+	require.Equal(t, []string{f.project}, trustedBySwitch(t, f, trustWorld{on: on, notWSL: true}))
+}
