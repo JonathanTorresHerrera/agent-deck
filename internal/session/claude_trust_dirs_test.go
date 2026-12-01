@@ -181,6 +181,9 @@ func startMountTestServer(t *testing.T, name string, wrap ...string) (socket, pi
 		cmd.Path, cmd.Args = path, append(wrap, cmd.Args...)
 	}
 	out, err := cmd.CombinedOutput()
+	if err != nil && len(wrap) > 0 {
+		t.Skipf("tmux can't start in that namespace here: %v: %s", err, out)
+	}
 	require.NoError(t, err, "%s", out)
 	require.Eventually(t, func() bool {
 		raw, err := tmux.OutputBounded(socket, "display-message", "-p", "#{pid}")
