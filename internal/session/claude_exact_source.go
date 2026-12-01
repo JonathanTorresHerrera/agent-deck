@@ -192,7 +192,7 @@ func claudeSourceResumesHere(inst *Instance, source string) error {
 	if cwd := strings.TrimSpace(inst.ClaudeTranscriptCwd); cwd != "" && claudeProjectKeysFor(cwd)[key] {
 		keyedTo = fmt.Sprintf(" (Claude keyed it to %s)", cwd)
 	}
-	return fmt.Errorf("the exact transcript is keyed to projects/%s%s, but the session resumes in %s, where a restarted session would not find it and would start an empty conversation; nothing was journaled or copied. Let the session run a turn so its record follows it, or set the path explicitly (agent-deck session set %s path <dir>), then retry",
+	return fmt.Errorf("the exact transcript is keyed to projects/%s%s, but the session resumes in %s, where a restarted session would not find it and would start an empty conversation; nothing was installed. Let the session run a turn so its record follows it, or set the path explicitly (agent-deck session set %s path <dir>), then retry",
 		key, keyedTo, inst.EffectiveWorkingDir(), inst.ID)
 }
 

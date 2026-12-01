@@ -141,6 +141,11 @@ type switchJournal struct {
 	// archive happened", which is also correct for their operations.
 	DestinationArchived string `json:"destination_archived,omitempty"`
 	DestinationCreated  bool   `json:"destination_created,omitempty"`
+	// SavedByOtherBuild marks a journal this fork's builds did not save: it had
+	// no codex_detected_at, which they always write (a zero time is not
+	// omitted) and upstream's never do. It stays when the journal is resumed
+	// and saved again. See switchJournalInert.
+	SavedByOtherBuild bool `json:"saved_by_other_build,omitempty"`
 }
 
 // ExecuteHarnessSwitch is the only mutating account/harness switch entry
@@ -207,12 +212,18 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			return resultFromCompletedJournal(preview, completed), nil
 		}
 	}
-	if journal == nil {
-		if incompletePath, findErr := incompleteSwitchJournalPath(inst.ID, journalPath); findErr != nil {
+	// This request's own failed or inert journal must not hide another
+	// request's unfinished one: that switch may have stopped the source. A
+	// journal that may itself have stopped the source is always resumed. Two of
+	// them would otherwise block each other's retries, with no way out.
+	if journal == nil || journal.State == switchFailed || switchJournalInert(journal) {
+		if incompletePath, findErr := blockingSwitchJournalPath(inst.ID, journalPath); findErr != nil {
 			return nil, findErr
 		} else if incompletePath != "" {
 			return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", incompletePath)
 		}
+	}
+	if journal == nil {
 		// Version 1 used one journal per session. Preserve it for recovery, but
 		// never overwrite a completed or failed historical operation when this
 		// request is distinct (for example, account A -> B -> A).
@@ -284,15 +295,16 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if targetDir == "" {
 		return nil, fmt.Errorf("target Claude account %q has no resolved config dir", preview.TargetAccount)
 	}
-	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 review: refuse before anything is
-	// journaled or copied when the exact source is keyed to a dir the restarted
-	// session will not resume in (it would restart with an empty conversation).
+	closable := journal == nil || switchJournalInert(journal)
+	// Prove the exact source before anything is journaled or copied.
+	var sourcePath, sourceHash string
+	var sourceBytes int64
 	if inst.ClaudeSessionID != "" {
-		if source, locateErr := locateExactClaudeSource(inst); locateErr == nil {
-			if err := claudeSourceResumesHere(inst, source); err != nil {
-				return nil, fmt.Errorf("exact source preflight failed: %w", err)
-			}
+		source, err := provenClaudeSource(inst)
+		if err != nil {
+			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
+		sourcePath, sourceHash, sourceBytes = source.Path, source.SourceSHA256, source.SourceBytes
 	}
 
 	j := journal
@@ -304,29 +316,31 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		return nil, err
 	}
-
-	var sourcePath, sourceHash string
-	if inst.ClaudeSessionID != "" {
-		export, exportErr := ExportClaudeContext(inst, 0)
-		if exportErr != nil {
-			return nil, fmt.Errorf("exact source preflight failed: %w", exportErr)
-		}
-		sourcePath, sourceHash = export.Manifest.Artifact.Path, export.Manifest.Artifact.SourceSHA256
-	}
 	if sourcePath != "" {
+		// A running session may have written while the journal was saved.
+		// Transcripts only grow, so the size shows it without reading a large
+		// one twice. A changed source gets the whole check again, before the
+		// stop. The staged copy is still checked against this hash.
+		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes {
+			source, err := provenClaudeSource(inst)
+			if err != nil {
+				return switchFailedBeforeStop(journalPath, j, closable, err)
+			}
+			sourcePath, sourceHash = source.Path, source.SourceSHA256
+		}
 		j.SourcePath, j.SourceSHA256 = sourcePath, sourceHash
 	}
 	if j.StageDir == "" {
 		stageRoot, err := switchStageRoot(inst.ID)
 		if err != nil {
-			return nil, err
+			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
 		if err := os.MkdirAll(stageRoot, 0o700); err != nil {
-			return nil, err
+			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
 		j.StageDir, err = os.MkdirTemp(stageRoot, "native-")
 		if err != nil {
-			return nil, fmt.Errorf("create switch staging directory: %w", err)
+			return switchFailedBeforeStop(journalPath, j, closable, fmt.Errorf("create switch staging directory: %w", err))
 		}
 	}
 	if sourcePath != "" {
@@ -355,13 +369,13 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		}
 		j.State = switchStaged
 		if err := writeSwitchJournal(journalPath, j); err != nil {
-			return nil, err
+			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
 	}
 
 	if wasRunning && nativeSwitchRunning(inst) {
 		setSwitchStep(opts, "waiting_for_idle")
-		if err := nativeSwitchStop(inst); err != nil {
+		if err := stopNativeClaudeSource(j, inst); err != nil {
 			return switchFailedOnStop(journalPath, j, inst, wasRunning, fmt.Errorf("stop source before install: %w", err))
 		}
 	}
@@ -532,6 +546,9 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	sourcePath, sourceHash := export.Manifest.Artifact.Path, export.Manifest.Artifact.SourceSHA256
 	wasRunning := nativeSwitchRunning(inst)
+	// A resumed Codex journal may have stopped its source already (a fresh
+	// session is stopped from "prepared"), so only a new one can be closed.
+	closable := journal == nil
 	j := journal
 	if j == nil {
 		j = &switchJournal{Version: switchJournalVersion, OperationID: switchOperationIDForRequest(inst.ID, switchRequestGeneration(identityForInstance(inst), opts.Target, opts.NoStart)), State: switchPrepared, Source: identityForInstance(inst), Target: targetIdentityFor(inst, preview), WasRunning: wasRunning, NoStart: opts.NoStart,
@@ -555,14 +572,14 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	if j.StageDir == "" {
 		root, rootErr := switchStageRoot(inst.ID)
 		if rootErr != nil {
-			return nil, rootErr
+			return switchFailedBeforeStop(journalPath, j, closable, rootErr)
 		}
 		if err := os.MkdirAll(root, 0o700); err != nil {
-			return nil, err
+			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
 		j.StageDir, err = os.MkdirTemp(root, "codex-")
 		if err != nil {
-			return nil, err
+			return switchFailedBeforeStop(journalPath, j, closable, err)
 		}
 	}
 	stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
@@ -579,7 +596,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	j.State = switchStaged
 	if err := writeSwitchJournal(journalPath, j); err != nil {
-		return nil, err
+		return switchFailedBeforeStop(journalPath, j, closable, err)
 	}
 	if wasRunning && nativeSwitchRunning(inst) {
 		setSwitchStep(opts, "waiting_for_idle")
@@ -852,6 +869,30 @@ func startNativeSwitchInstance(inst *Instance) error {
 	return nativeSwitchStart(inst)
 }
 
+// provenClaudeSource reads a native Claude switch's exact source and checks its
+// identity, and that it is keyed to the dir the restarted session resumes in (it
+// would restart with an empty conversation otherwise).
+func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
+	export, err := ExportClaudeContext(inst, 0)
+	if err == nil {
+		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
+	}
+	if err != nil {
+		return ContextArtifact{}, fmt.Errorf("exact source preflight failed: %w", err)
+	}
+	return export.Manifest.Artifact, nil
+}
+
+// stopNativeClaudeSource stops a native Claude switch's source, but never while
+// its journal still says "prepared": switchJournalInert takes that as proof
+// that nothing was stopped.
+func stopNativeClaudeSource(j *switchJournal, inst *Instance) error {
+	if j.State == switchPrepared {
+		return fmt.Errorf("refusing to stop the source while its switch journal is still %q", switchPrepared)
+	}
+	return nativeSwitchStop(inst)
+}
+
 // commitNativeSwitchAccount is the last durable boundary before a native
 // target can start. If writing it fails after the source was stopped, restore
 // the complete original identity and restart the source before returning.
@@ -978,10 +1019,28 @@ func cleanupCompletedSwitchArtifacts(j *switchJournal) {
 	}
 }
 
-func switchFailedNative(path string, j *switchJournal, err error) (*HarnessSwitchResult, error) {
-	j.State, j.Failure, j.UpdatedAt = switchFailed, err.Error(), time.Now()
-	_ = writeSwitchJournal(path, j)
-	return nil, err
+func switchFailedNative(path string, j *switchJournal, cause error) (*HarnessSwitchResult, error) {
+	j.State, j.Failure, j.UpdatedAt = switchFailed, cause.Error(), time.Now()
+	if err := writeSwitchJournal(path, j); err != nil {
+		cause = fmt.Errorf("%w; failed to persist switch failure: %v", cause, err)
+	}
+	return nil, cause
+}
+
+// switchFailedBeforeStop ends a switch that failed before it stopped its
+// source. It closes the journal, because an unfinished one blocks every later
+// switch of the session. It leaves a journal alone when closable is false: that
+// journal was resumed, and its earlier run may have stopped the source. j is
+// nil while nothing has been journaled.
+//
+// A staged copy that fails its check still closes any journal, as it always
+// has. A resumed stale copy is never refreshed, so an open journal would block
+// the session for good.
+func switchFailedBeforeStop(path string, j *switchJournal, closable bool, cause error) (*HarnessSwitchResult, error) {
+	if j == nil || !closable {
+		return nil, cause
+	}
+	return switchFailedNative(path, j, cause)
 }
 
 func switchFailedOnStop(path string, j *switchJournal, inst *Instance, wasRunning bool, cause error) (*HarnessSwitchResult, error) {
@@ -1753,6 +1812,56 @@ func incompleteSwitchJournalPath(id, exceptPath string) (string, error) {
 	return "", nil
 }
 
+// switchJournalInert reports whether an unfinished journal proves that its
+// switch neither stopped its source nor installed anything. Only a native
+// Claude switch of a session with a Claude ID is trusted to: it saves "staged"
+// before it stops the source (stopNativeClaudeSource), and installs after that,
+// so at "prepared" it has done neither. Every other unfinished journal keeps
+// blocking. Some may have stopped their source: "staged" and later, and a fresh
+// Codex session, which is stopped from "prepared".
+//
+// A journal another build saved is never trusted. Upstream's shared-store
+// switch (v1.16.29 and later) stops a Claude session from "prepared", with the
+// same journal version, and both builds can share one data folder. Tighten this
+// before merging that switch; until then it fails
+// TestSwitchLeftover_ClaudeSavesStagedBeforeItStopsTheSource.
+func switchJournalInert(j *switchJournal) bool {
+	return j != nil && !j.SavedByOtherBuild && j.Version == switchJournalVersion && j.State == switchPrepared &&
+		j.Source.ClaudeID != "" && IsClaudeCompatible(j.Source.Tool) && IsClaudeCompatible(j.Target.Tool) &&
+		j.Destination == "" && !j.DestinationReady && !j.TargetObserved
+}
+
+// blockingSwitchJournalPath returns this session's first unfinished journal
+// that must block a new switch, or "". It closes and archives inert ones on the
+// way: until 2026-12-01 a refused preflight left its journal at "prepared",
+// which blocked every later switch of that session. The caller holds the
+// session's source lock (ExecuteHarnessSwitch), so no journal found here
+// belongs to a switch that is still running.
+func blockingSwitchJournalPath(id, exceptPath string) (string, error) {
+	for {
+		path, err := incompleteSwitchJournalPath(id, exceptPath)
+		if err != nil || path == "" {
+			return "", err
+		}
+		journal, err := loadSwitchJournal(path)
+		if err != nil {
+			return "", err
+		}
+		if !switchJournalInert(journal) {
+			return path, nil
+		}
+		journal.State = switchFailed
+		journal.Failure = fmt.Sprintf("superseded by a new switch request; last saved %s as %q, so this switch had not stopped its source or installed anything",
+			journal.UpdatedAt.UTC().Format(time.RFC3339), switchPrepared)
+		if err := writeSwitchJournal(path, journal); err != nil {
+			return "", fmt.Errorf("close superseded switch journal: %w", err)
+		}
+		if _, err := archiveFailedSwitchJournal(path, journal); err != nil {
+			return "", err
+		}
+	}
+}
+
 // archiveFailedSwitchJournal renames a terminal failed journal out of the
 // active request path so the same request generation can start a genuinely
 // fresh attempt. The failure is preserved on disk as history (never deleted)
@@ -1837,6 +1946,15 @@ func loadSwitchJournal(path string) (*switchJournal, error) {
 	var j switchJournal
 	if err := json.Unmarshal(data, &j); err != nil {
 		return nil, fmt.Errorf("read switch journal: %w", err)
+	}
+	var saved struct {
+		Source map[string]json.RawMessage `json:"source"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, fmt.Errorf("read switch journal: %w", err)
+	}
+	if _, ours := saved.Source["codex_detected_at"]; !ours {
+		j.SavedByOtherBuild = true
 	}
 	return &j, nil
 }
