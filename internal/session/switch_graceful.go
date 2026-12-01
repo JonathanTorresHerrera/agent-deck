@@ -128,12 +128,19 @@ func gracefulSwitchStop(inst *Instance) error {
 		return err
 	}
 	notifyHarnessSwitchLifecycle(inst, "waiting_for_idle")
-	if err := gracefulSwitchExit(pane, tool, func() {
+	if err := gracefulSwitchExit(pane, tool, func() error {
+		// A session can enter a worktree at any time, so this is checked last.
+		if tool == "claude" {
+			if err := refuseInOwnWorktree(inst); err != nil {
+				return err
+			}
+		}
 		notifyHarnessSwitchLifecycle(inst, "stopping")
 		// Freeze fast-death observers and discover MCP descendants while the
 		// agent process still exists. KillAndWait reaps them after shutdown.
 		inst.bumpSpawnGenAndBarrier()
 		inst.discoverMCPChildrenFromPaneTree()
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -143,7 +150,7 @@ func gracefulSwitchStop(inst *Instance) error {
 	return nil
 }
 
-func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) error {
+func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func() error) error {
 	pid, err := pane.PanePID()
 	if err != nil {
 		return switchStopFailure(fmt.Errorf("cannot identify switch source process: %w", err), false, false)
@@ -156,7 +163,9 @@ func gracefulSwitchExit(pane switchExitPane, tool string, beforeExit func()) err
 		return err
 	}
 	if beforeExit != nil {
-		beforeExit()
+		if err := beforeExit(); err != nil {
+			return switchStopFailure(err, false, false)
+		}
 	}
 	if tool == "claude" {
 		if exitDialogOpen {
