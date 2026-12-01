@@ -486,7 +486,14 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
 		}
 	}
-	if trustErr := PreAcceptClaudeTrust(filepath.Join(targetDir, ".claude.json"), inst.EffectiveWorkingDir()); trustErr != nil {
+	// Windows Claude looks for a folder on a Windows drive under its Windows
+	// path. Both paths are the session's own folder. Trust is a permission, so
+	// never add another one, such as a parent or a worktree's main repo.
+	trusted := []string{inst.EffectiveWorkingDir()}
+	if dir := claudeWindowsDir(trusted[0], readMountTable()); dir != "" {
+		trusted = append(trusted, dir)
+	}
+	if trustErr := preAcceptClaudeTrust(filepath.Join(targetDir, ".claude.json"), trusted...); trustErr != nil {
 		j.Failure = "folder trust pre-seed: " + trustErr.Error()
 	}
 	oldAccount := inst.Account
