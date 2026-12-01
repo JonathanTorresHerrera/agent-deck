@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -25,11 +26,18 @@ import (
 // If claudeJSONPath does not exist, it is created with the new entry. If it
 // exists but is malformed, an error is returned without touching the file.
 func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
+	return preAcceptClaudeTrust(claudeJSONPath, parentDir)
+}
+
+// preAcceptClaudeTrust is PreAcceptClaudeTrust for several folders, in one write.
+func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 	if claudeJSONPath == "" {
 		return fmt.Errorf("claudeJSONPath is empty")
 	}
-	if parentDir == "" {
-		return fmt.Errorf("parentDir is empty")
+	for _, dir := range dirs {
+		if dir == "" {
+			return fmt.Errorf("parentDir is empty")
+		}
 	}
 
 	cfg := map[string]any{}
@@ -47,18 +55,20 @@ func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	if projects == nil {
 		projects = map[string]any{}
 	}
-	entry, _ := projects[parentDir].(map[string]any)
-	if entry == nil {
-		entry = map[string]any{}
-	}
-	// Log the first grant for this folder (upstream #2876): a trust grant is
+	// Log the first grant for each folder (upstream #2876): a trust grant is
 	// an audit event, not a silent side effect of a launch.
-	granted := false
-	if accepted, _ := entry["hasTrustDialogAccepted"].(bool); !accepted {
-		granted = true
+	var granted []string
+	for _, dir := range dirs {
+		entry, _ := projects[dir].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if accepted, _ := entry["hasTrustDialogAccepted"].(bool); !accepted {
+			granted = append(granted, dir)
+		}
+		entry["hasTrustDialogAccepted"] = true
+		projects[dir] = entry
 	}
-	entry["hasTrustDialogAccepted"] = true
-	projects[parentDir] = entry
 	cfg["projects"] = projects
 
 	if err := os.MkdirAll(filepath.Dir(claudeJSONPath), 0o755); err != nil {
@@ -72,10 +82,49 @@ func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	if err := atomicfile.WriteFile(claudeJSONPath, out, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", claudeJSONPath, err)
 	}
-	if granted {
-		logFolderTrustGranted("claude", parentDir, "config", claudeJSONPath)
+	for _, dir := range granted {
+		logFolderTrustGranted("claude", dir, "config", claudeJSONPath)
 	}
 	return nil
+}
+
+// readMountTable returns the kernel's mount table, or "". Tests replace it.
+var readMountTable = func() string {
+	table, _ := os.ReadFile("/proc/mounts")
+	return string(table)
+}
+
+var windowsDriveRE = regexp.MustCompile(`^[A-Za-z]:\\?$`)
+
+// claudeWindowsDir returns the path Windows Claude uses for dir, a folder on a
+// Windows drive that WSL mounts: "D:/work" for "/mnt/d/work". It returns "" for
+// any other folder. Only the mount table tells them apart: /mnt/d can also be a
+// Linux disk, and "D:/work" would then be another folder. A whole drive gives
+// "" too, because it is the parent of every folder on it.
+func claudeWindowsDir(dir, mounts string) string {
+	dir = filepath.Clean(dir)
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	point, drive := "", ""
+	for _, line := range strings.Split(mounts, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		// The deepest mount that holds dir counts, and of two in the same
+		// place, the later one.
+		mount := filepath.Clean(unescape.Replace(fields[1]))
+		if len(mount) < len(point) || dir != mount && !strings.HasPrefix(dir, strings.TrimSuffix(mount, "/")+"/") {
+			continue
+		}
+		point, drive = mount, ""
+		if source := unescape.Replace(fields[0]); (fields[2] == "9p" || fields[2] == "drvfs") && windowsDriveRE.MatchString(source) {
+			drive = strings.ToUpper(source[:2])
+		}
+	}
+	if drive == "" || dir == point {
+		return ""
+	}
+	return drive + strings.TrimPrefix(dir, point)
 }
 
 // ClaudeTrustConfigPaths lists the .claude.json files whose trust entry a
