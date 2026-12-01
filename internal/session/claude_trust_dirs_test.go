@@ -3,11 +3,18 @@ package session
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // windowsMounts is a mount table as WSL writes it in mountinfo. In a name or a
@@ -119,8 +126,9 @@ func TestClaudeWindowsDir_NamesWindowsReadsDifferently(t *testing.T) {
 
 // The kernel knows a folder's real path and its mount, whatever its name says.
 func TestReadFolderMount(t *testing.T) {
-	if _, err := os.Stat("/proc/self/mountinfo"); err != nil {
-		t.Skip("this system has no mount table")
+	table, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || !regexp.MustCompile(`(?m)^\d+ \d+ \S+ \S+ / `).Match(table) {
+		t.Skip("this system shows no mount at /")
 	}
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
@@ -135,11 +143,68 @@ func TestReadFolderMount(t *testing.T) {
 	require.Equal(t, filepath.Dir(deep), readFolderMount(home+"/link/..").path, "not home")
 
 	pipe, file := filepath.Join(home, "pipe"), filepath.Join(home, "file")
-	require.NoError(t, syscall.Mkfifo(pipe, 0o600))
 	require.NoError(t, os.WriteFile(file, nil, 0o600))
-	for _, path := range []string{pipe, file, filepath.Join(home, "missing"), ""} {
+	paths := []string{file, filepath.Join(home, "missing"), ""}
+	if syscall.Mkfifo(pipe, 0o600) == nil { // not every disk can hold a pipe
+		paths = append(paths, pipe)
+	}
+	for _, path := range paths {
 		require.Equal(t, folderMount{}, readFolderMount(path), "%q isn't a folder", path)
 	}
+}
+
+// startMountTestServer starts a private tmux server, through wrap if given, and
+// returns its socket and PID. The server is stopped when the test ends.
+func startMountTestServer(t *testing.T, name string, wrap ...string) (socket, pid string) {
+	t.Helper()
+	socket = "adk-mounts-" + name + "-" + strconv.Itoa(os.Getpid())
+	t.Cleanup(func() { _ = tmux.Exec(socket, "kill-server").Run() })
+	cmd := tmux.Exec(socket, "-f", "/dev/null", "new-session", "-d", "sleep 300")
+	if len(wrap) > 0 {
+		path, err := exec.LookPath(wrap[0])
+		require.NoError(t, err)
+		cmd.Path, cmd.Args = path, append(wrap, cmd.Args...)
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Eventually(t, func() bool {
+		raw, err := tmux.OutputBounded(socket, "display-message", "-p", "#{pid}")
+		pid = strings.TrimSpace(string(raw))
+		return err == nil && pid != ""
+	}, 5*time.Second, 20*time.Millisecond, "the private tmux server did not start")
+	return socket, pid
+}
+
+// If tmux is in another mount namespace, a session's folder can be another one
+// there than it is for this process.
+func TestTmuxSeesSameMounts(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	if _, err := os.Stat("/proc/self/ns/mnt"); err != nil {
+		t.Skip("this system has no mount namespaces")
+	}
+	require.False(t, tmuxSeesSameMounts("adk-mounts-none-"+strconv.Itoa(os.Getpid())), "without a server")
+	socket, _ := startMountTestServer(t, "same")
+	require.True(t, tmuxSeesSameMounts(socket))
+}
+
+func TestTmuxSeesSameMounts_NotInAnotherNamespace(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is not installed")
+	}
+	// The same user, so the server uses the same socket folder.
+	wrap := []string{"unshare", "--user", "--map-current-user", "--mount"}
+	if out, err := exec.Command(wrap[0], append(wrap[1:], "true")...).CombinedOutput(); err != nil {
+		t.Skipf("this system doesn't allow that namespace: %v: %s", err, out)
+	}
+	socket, pid := startMountTestServer(t, "other", wrap...)
+	if theirs, err := os.Readlink("/proc/" + pid + "/ns/mnt"); err == nil {
+		ours, err := os.Readlink("/proc/self/ns/mnt")
+		require.NoError(t, err)
+		require.NotEqual(t, ours, theirs, "the server didn't get its own namespace")
+	}
+	require.False(t, tmuxSeesSameMounts(socket))
 }
 
 // A switch saves both paths of a folder in one write. Each new grant is logged

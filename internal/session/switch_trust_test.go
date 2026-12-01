@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,19 +21,36 @@ import (
 // zDrive is a mount table in which the folder root of the Windows drive Z: is
 // mounted at point. That mount's ID is 131, and the Linux disk's is 80.
 func zDrive(root, point string) string {
+	point = strings.ReplaceAll(point, " ", `\040`) // a temp folder's path can have spaces
 	return "80 65 8:48 / / rw - ext4 /dev/sdd rw\n131 80 0:69 " + root + " " + point + ` rw - 9p Z:\134 rw,aname=drvfs;path=Z:\;uid=1000` + "\n"
 }
 
+// trustWorld is what the switch in trustedBySwitch finds.
+type trustWorld struct {
+	on            folderMount   // what the kernel says about f.project
+	slow          time.Duration // how long it takes to say that
+	tmuxElsewhere bool          // tmux is in another mount namespace
+	notWSL        bool
+}
+
 // trustedBySwitch switches a session in f.project to the "personal" account and
-// returns every folder that account's .claude.json now trusts. on is what the
-// kernel says about f.project.
-func trustedBySwitch(t *testing.T, f *switchLeftoverFixture, on folderMount) []string {
+// returns every folder that account's .claude.json now trusts.
+func trustedBySwitch(t *testing.T, f *switchLeftoverFixture, world trustWorld) []string {
 	t.Helper()
-	read := readFolderMount
-	t.Cleanup(func() { readFolderMount = read })
-	readFolderMount = func(dir string) folderMount {
-		require.Equal(t, f.project, dir, "only the session's own folder is looked up")
-		return on
+	read, sees, wsl, limit := readFolderMount, tmuxSeesSameMounts, hostSpellingsEnabled, folderMountLimit
+	t.Cleanup(func() {
+		readFolderMount, tmuxSeesSameMounts, hostSpellingsEnabled, folderMountLimit = read, sees, wsl, limit
+	})
+	hostSpellingsEnabled = func() bool { return !world.notWSL }
+	tmuxSeesSameMounts = func(string) bool { return !world.tmuxElsewhere }
+	if world.slow > 0 {
+		folderMountLimit = world.slow / 100
+	}
+	readFolderMount = func(dir string) folderMount { // may run in its own goroutine
+		assert.Equal(t, f.project, dir, "only the session's own folder is looked up")
+		assert.False(t, world.notWSL, "only WSL has Windows drives")
+		time.Sleep(world.slow)
+		return world.on
 	}
 	f.transcript(t, "work", f.project)
 	inst := f.claude("own-folder", "work")
@@ -65,7 +85,7 @@ func TestSwitchTrust_SavesOnlyTheSessionsOwnFolder(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(config), 0o700))
 	require.NoError(t, os.WriteFile(config, []byte(`{"projects":{"Z:/":{},"Z:/repo":{"hasTrustDialogAccepted":false},"Z:/project/sub":{},"Z:/project":{"allowedTools":["x"]}}}`), 0o600))
 
-	trusted := trustedBySwitch(t, f, folderMount{f.project, "131", zDrive("/", f.home)})
+	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{f.project, "131", zDrive("/", f.home)}})
 	require.ElementsMatch(t, []string{f.project, "Z:/project"}, trusted)
 	data, err := os.ReadFile(config)
 	require.NoError(t, err)
@@ -74,7 +94,7 @@ func TestSwitchTrust_SavesOnlyTheSessionsOwnFolder(t *testing.T) {
 
 func TestSwitchTrust_AFolderOnLinuxGetsNoWindowsPath(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	trusted := trustedBySwitch(t, f, folderMount{f.project, "80", zDrive("/", "/mnt/z")})
+	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{f.project, "80", zDrive("/", "/mnt/z")}})
 	require.Equal(t, []string{f.project}, trusted)
 }
 
@@ -82,7 +102,7 @@ func TestSwitchTrust_AFolderOnLinuxGetsNoWindowsPath(t *testing.T) {
 // but never the Windows one: it would be the parent of every folder there.
 func TestSwitchTrust_AWholeDriveIsNeverSavedAsAWindowsPath(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	trusted := trustedBySwitch(t, f, folderMount{f.project, "131", zDrive("/", f.project)})
+	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{f.project, "131", zDrive("/", f.project)}})
 	require.Equal(t, []string{f.project}, trusted)
 }
 
@@ -90,7 +110,7 @@ func TestSwitchTrust_AWholeDriveIsNeverSavedAsAWindowsPath(t *testing.T) {
 // another folder, so it must not be trusted.
 func TestSwitchTrust_PartOfADriveGetsNoWindowsPath(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	trusted := trustedBySwitch(t, f, folderMount{f.project, "131", zDrive("/part", f.home)})
+	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{f.project, "131", zDrive("/part", f.home)}})
 	require.Equal(t, []string{f.project}, trusted)
 }
 
@@ -98,6 +118,6 @@ func TestSwitchTrust_PartOfADriveGetsNoWindowsPath(t *testing.T) {
 // is on the drive.
 func TestSwitchTrust_AFolderBehindALinkGetsNoWindowsPath(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	trusted := trustedBySwitch(t, f, folderMount{filepath.Join(f.home, "other"), "131", zDrive("/", f.home)})
+	trusted := trustedBySwitch(t, f, trustWorld{on: folderMount{filepath.Join(f.home, "other"), "131", zDrive("/", f.home)}})
 	require.Equal(t, []string{f.project}, trusted)
 }
