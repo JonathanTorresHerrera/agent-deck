@@ -22489,7 +22489,7 @@ func (h *Home) renderSessionItem(
 		}
 	}
 
-	// Patch 45 (provider badge): one coloured letter after the status glyph.
+	// Patch 45 (provider badge): one coloured symbol after the status glyph.
 	if h.showProviderBadge && (listWidth <= 0 || listWidth >= 40) {
 		status += " " + renderProviderBadge(instTool, selected)
 	}

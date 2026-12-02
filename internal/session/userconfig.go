@@ -3898,7 +3898,7 @@ type DisplaySettings struct {
 	ShowEmptyGroups bool `toml:"show_empty_groups,omitempty"`
 
 	// Patch 45 (provider badge): a one-letter, provider-coloured badge right
-	// after each row's status glyph (C Claude, G ChatGPT, X Grok, ...). The
+	// after each row's status glyph (✻ Claude, ⌬ ChatGPT, ⨯ Grok, ...). The
 	// provider counts on the filter bar double as its legend. Default: false.
 	ShowProviderBadge bool `toml:"show_provider_badge,omitempty"`
 
