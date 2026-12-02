@@ -136,3 +136,22 @@ func TestGuardComposerDraft_RefusesAtOnceAtClaudeTrustPrompt(t *testing.T) {
 		})
 	}
 }
+
+// A draft that stays for the guard's whole wait gets one more look once the
+// screen has settled. The prompt can be up by then. That look must refuse it
+// as the prompt: a ">" prompt shows no composer, so it read as a clear way
+// in, and a "❯" one as a draft.
+func TestGuardComposerDraft_SettleLookRefusesAtClaudeTrustPrompt(t *testing.T) {
+	for _, marker := range []string{">", "❯"} {
+		t.Run(marker, func(t *testing.T) {
+			pane := &fakeGuardTarget{captures: []string{renderComposer("half-typed message"), claudeTrustPane(marker)}}
+			res := GuardComposerDraft(pane, ComposerGuardOptions{Strip: tmux.StripANSI})
+			if !res.Refused || !res.TrustPrompt {
+				t.Errorf("guard = %+v, want a refusal at the trust prompt", res)
+			}
+			if pane.captureCalls != 2 {
+				t.Errorf("looked %d times, want the draft and then the settle look", pane.captureCalls)
+			}
+		})
+	}
+}

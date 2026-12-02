@@ -63,8 +63,8 @@ func verifyPromptConsumedAfterLaunch(
 	message string,
 	maxWait, pollInterval time.Duration,
 	warn io.Writer,
-) {
-	verifyPromptConsumedAfterLaunchAttributed(target, message, false, maxWait, pollInterval, warn)
+) error {
+	return verifyPromptConsumedAfterLaunchAttributed(target, message, false, maxWait, pollInterval, warn)
 }
 
 // verifyPromptConsumedAfterLaunchAttributed is verifyPromptConsumedAfterLaunch
@@ -86,19 +86,19 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	ownPasteMarker bool,
 	maxWait, pollInterval time.Duration,
 	warn io.Writer,
-) {
+) error {
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
 	case promptConsumed:
-		return
+		return nil
 	case promptTruncated:
 		warnTruncated(warn)
-		return
+		return nil
 	case promptUnknown:
 		warnUnknown(warn)
-		return
+		return nil
 	case promptAtTrustPrompt:
 		warnTrustPrompt(warn)
-		return
+		return nil
 	}
 	// The retry types the message and presses Enter, so it submits whatever
 	// the composer holds at that moment. If that is content agent-deck cannot
@@ -110,13 +110,13 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	if capture.OK && tmux.ClaudeTrustPromptOpen(capture.Raw) {
 		// The check below would blame the composer.
 		warnTrustPrompt(warn)
-		return
+		return nil
 	}
 	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
 		if warn != nil {
 			fmt.Fprintln(warn, "warning: launch prompt not consumed and the composer holds unattributable content; skipping the retry so nothing unauthored is submitted")
 		}
-		return
+		return nil
 	}
 	if ownPasteMarker && capture.OK && send.ComposerHoldsPasteMarker(capture.Raw, tmux.StripANSI) {
 		// The composer holds our own collapsed paste marker: the body already
@@ -129,20 +129,21 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	}
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
 	case promptConsumed:
-		return
+		return nil
 	case promptTruncated:
 		warnTruncated(warn)
-		return
+		return nil
 	case promptUnknown:
 		warnUnknown(warn)
-		return
+		return nil
 	case promptAtTrustPrompt:
 		warnTrustPrompt(warn)
-		return
+		return nil
 	}
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt may not have been consumed by claude after retry; session may still be on the welcome screen")
 	}
+	return nil
 }
 
 // warnTruncated reports issue #2079's truncated-paste outcome: the composer

@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -257,8 +258,9 @@ func menuBelowAwaitedAgentText() string {
 		"╰──────────────────────────────────────╯\n"
 }
 
-// A pinned send's status judges each screen with no history kept, so nothing
-// it checks may rely on state that only an earlier look would have set up.
+// A pinned send's status judges its first screen with no history yet, so
+// nothing it checks may rely on state that only an earlier look would have
+// set up.
 func TestPinForSend_StatusOfAMenuBelowAnAwaitedAgent(t *testing.T) {
 	inst, _ := startKeyLogPane(t, "claude", menuBelowAwaitedAgentText())
 	pane := mustPin(t, inst.tmuxSession)
@@ -269,6 +271,108 @@ func TestPinForSend_StatusOfAMenuBelowAnAwaitedAgent(t *testing.T) {
 	}()
 	if status, err := pane.GetStatus(); err != nil {
 		t.Fatalf("GetStatus = %q, %v", status, err)
+	}
+}
+
+// screenOnRequest shows "screen", then each screen a test writes to "next" in
+// place of the one before. It makes the empty key log that
+// startKeyLogPaneRunning waits for.
+const screenOnRequest = `cd "$1" && clear && cat screen && : > keys
+while :; do
+  if [ -f next ]; then mv next screen && clear && cat screen; fi
+  sleep 0.05
+done`
+
+// redraw shows screen in a pane that runs screenOnRequest, under a first line
+// that numbers it, with title as the pane's title if it is set. It returns once
+// tmux shows both.
+func redraw(t *testing.T, inst *Instance, n int, title, screen string) {
+	t.Helper()
+	marker := fmt.Sprintf("screen #%d:", n)
+	body := marker + "\n" + screen
+	if title != "" {
+		body = "\x1b]2;" + title + "\x07" + body
+	}
+	next := filepath.Join(inst.ProjectPath, "next")
+	if err := os.WriteFile(next+".tmp", []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next+".tmp", next); err != nil {
+		t.Fatal(err)
+	}
+	pane := inst.tmuxSession.Name + ":^"
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		shown, _ := exec.Command("tmux", "capture-pane", "-p", "-t", pane).Output()
+		got, _ := exec.Command("tmux", "display-message", "-p", "-t", pane, "#{pane_title}").Output()
+		if strings.Contains(string(shown), marker) && (title == "" || strings.TrimSpace(string(got)) == title) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the pane never showed %s with title %q (title %q):\n%s", marker, title, got, shown)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A send waits for Claude's turn to end by reading its pane's status until it
+// is no longer "active". Between two tool calls Claude's spinner can be gone
+// for a poll, and with the pane's title not showing the turn, the screen is
+// all there is. The Session's status keeps such a gap active with what it
+// remembers from earlier calls: the spinner's grace, then a hold on the
+// prompt. A pinned status must too, so the wait goes on through the gap, and
+// still ends once the screen has settled.
+func TestPinForSend_StatusKeepsAGapBetweenToolsActive(t *testing.T) {
+	inst, _ := startKeyLogPaneRunning(t, "claude", "", screenOnRequest)
+	pane := mustPin(t, inst.tmuxSession)
+	poll := func(n int, screen string) string {
+		t.Helper()
+		redraw(t, inst, n, "", screen)
+		status, err := pane.GetStatus()
+		if err != nil {
+			t.Fatalf("GetStatus: %v", err)
+		}
+		return status
+	}
+	for n, step := range []struct{ what, screen string }{
+		{"working", claudeWorkingText()},
+		{"a gap between two tools", claudeInputBoxText()},
+		{"working again", claudeWorkingText()},
+	} {
+		if status := poll(n+1, step.screen); status != "active" {
+			t.Fatalf("%s: status = %q, want active: the wait would end here", step.what, status)
+		}
+	}
+	// The turn is over and the screen stays as it is: the wait has to end.
+	deadline := time.Now().Add(20 * time.Second)
+	for n := 4; ; n++ {
+		status := poll(n, claudeInputBoxText())
+		if status == "waiting" || status == "idle" {
+			return
+		}
+		if status != "active" {
+			t.Fatalf("status of a settled input box = %q, want waiting or idle", status)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("status still active 20s after the turn ended: the wait would never end")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// The pane's title shows Claude working even when its screen doesn't, and a
+// pinned status reads it first, as the Session's does. A screen without a
+// spinner right after it is a gap in that turn, not its end.
+func TestPinForSend_StatusKeepsAGapAfterTheTitleShowedWork(t *testing.T) {
+	inst, _ := startKeyLogPaneRunning(t, "claude", "", screenOnRequest)
+	pane := mustPin(t, inst.tmuxSession)
+	redraw(t, inst, 1, "⠋ Working", claudeInputBoxText())
+	if status, err := pane.GetStatus(); err != nil || status != "active" {
+		t.Fatalf("status = %q (err %v), want active from the spinner in the title", status, err)
+	}
+	redraw(t, inst, 2, "✳ Claude Code", claudeInputBoxText())
+	if status, err := pane.GetStatus(); err != nil || status != "active" {
+		t.Errorf("status = %q (err %v), want active: the wait would end in the turn the title showed", status, err)
 	}
 }
 

@@ -59,6 +59,23 @@ func (s *Session) classifyFrame(content string) FrameVerdict {
 	return FrameUnknown
 }
 
+// judgeFrame is the status of one frame, with no history: "idle" when the
+// frame carries no cue.
+func (s *Session) judgeFrame(content string) string {
+	switch s.classifyFrame(content) {
+	case FrameActive:
+		return "active"
+	case FrameError:
+		return "error"
+	case FrameWaiting:
+		return "waiting"
+	}
+	return "idle"
+}
+
+// markWorking records nothing.
+func (s *Session) markWorking() {}
+
 // prepareFrame is the per-tool normalisation GetStatus applies to a captured
 // (ANSI-stripped) frame before any window-bounded detector looks at it.
 //

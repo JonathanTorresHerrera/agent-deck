@@ -80,6 +80,46 @@ func launchMessageStopped(storage *session.Storage, id, launchKey string) {
 	afterLaunchMessageStopped()
 }
 
+// sendLaunchMessage sends a --no-wait launch's message to the session's pane
+// and checks that Claude took it. A message that Claude's folder-trust prompt
+// or an unconfirmed Claude pane stopped returns an error that says so
+// (core.MessageStopped).
+func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
+	// #1777 provenance probe: a freshly launched session has an empty
+	// composer, so a "[Pasted text …]" marker appearing during verification
+	// is this prompt's own collapse and the Enter nudge stays attributable.
+	// If the probe cannot confirm that, the gate withholds the nudge.
+	// Captured once, before the send, and shared with the v1.7.64 recovery
+	// pass below — a multi-line prompt collapses behind that marker as its
+	// normal delivered form (#1855), so the recovery retry needs the same
+	// provenance or its attribution gate withholds it forever.
+	//
+	// A Claude pane that can't be confirmed stops the message before anything
+	// is read or typed.
+	target, err := pinForSend(pane)
+	if err != nil {
+		return err
+	}
+	pasteFreeBeforeSend := composerPasteFree(target)
+	_, err = sendWithRetryTarget(target, message, skipClaudeDeliveryVerify(tool), sendRetryOptions{
+		maxRetries:                  8,
+		checkDelay:                  150 * time.Millisecond,
+		tool:                        tool,
+		composerPasteFreeBeforeSend: pasteFreeBeforeSend,
+	})
+	if err == nil {
+		_ = verifyPromptConsumedAfterLaunchAttributed(
+			target, message, pasteFreeBeforeSend,
+			10*time.Second, 250*time.Millisecond,
+			os.Stderr,
+		)
+	}
+	if session.IsClaudeCompatible(tool) {
+		err = trustPromptStopNow(target, err)
+	}
+	return err
+}
+
 // handleLaunch combines add + start + optional send into a single command.
 // It creates a new session, starts it, and optionally sends an initial message.
 func handleLaunch(profile string, args []string) {
@@ -999,39 +1039,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if initialMessage != "" && *noWait && !promptRidesArgv {
 		tmuxSess := newInstance.GetTmuxSession()
 		if tmuxSess != nil {
-			// #1777 provenance probe: a freshly launched session has an
-			// empty composer, so a "[Pasted text …]" marker appearing
-			// during verification is this prompt's own collapse and the
-			// Enter nudge stays attributable. If the probe cannot confirm
-			// that, the gate withholds the nudge. Captured once, before the
-			// send, and shared with the v1.7.64 recovery pass below — a
-			// multi-line prompt collapses behind that marker as its normal
-			// delivered form (#1855), so the recovery retry needs the same
-			// provenance or its attribution gate withholds it forever.
-			//
-			// A Claude pane that can't be confirmed stops the message before
-			// anything is read or typed. The session stays, like one the
-			// trust prompt stopped, unless its pane is gone (below).
-			target, err := pinForSend(tmuxSess)
-			if err == nil {
-				pasteFreeBeforeSend := composerPasteFree(target)
-				_, err = sendWithRetryTarget(target, initialMessage, skipClaudeDeliveryVerify(newInstance.Tool), sendRetryOptions{
-					maxRetries:                  8,
-					checkDelay:                  150 * time.Millisecond,
-					tool:                        newInstance.Tool,
-					composerPasteFreeBeforeSend: pasteFreeBeforeSend,
-				})
-				if err == nil {
-					verifyPromptConsumedAfterLaunchAttributed(
-						target, initialMessage, pasteFreeBeforeSend,
-						10*time.Second, 250*time.Millisecond,
-						os.Stderr,
-					)
-				}
-				if session.IsClaudeCompatible(newInstance.Tool) {
-					err = trustPromptStopNow(target, err)
-				}
-			}
+			// A stopped message leaves the session as it is, unless its pane
+			// is gone (below).
+			err := sendLaunchMessage(tmuxSess, newInstance.Tool, initialMessage)
 			// Check whether the pane died before delivery was attempted. When
 			// it did, a send failure is a symptom of the dead pane, not a
 			// transport fault, and a pane refusal is a failed start, not a

@@ -98,9 +98,11 @@ exec cat > '` + auxKeys + `'
 
 	agentGot, _ := os.ReadFile(agentKeys)
 	auxGot, _ := os.ReadFile(auxKeys)
+	// Whether the send then reports success depends on what the stand-in
+	// draws, so only where the keys went is checked.
 	t.Logf("session send exit error: %v", sendErr)
-	if !strings.Contains(string(agentGot), message) {
-		t.Errorf("the agent pane did not receive the message.\nagent keys: %q\naux keys: %q\nsend error: %v\nsend output:\n%s",
+	if !strings.Contains(string(agentGot), message+"\r") {
+		t.Errorf("the agent pane did not receive the message and the Enter that submits it.\nagent keys: %q\naux keys: %q\nsend error: %v\nsend output:\n%s",
 			agentGot, auxGot, sendErr, out)
 	}
 	if strings.Contains(string(auxGot), message) || len(auxGot) != 0 {

@@ -77,8 +77,8 @@ func TestExecuteSend_RetriesStayOnTheirPane(t *testing.T) {
 }
 
 // The launch check must say that the prompt stopped it, whenever the prompt
-// comes up. It must not wait for an input box that only a person's answer can
-// bring up.
+// comes up, in its result as well as in the warning. It must not wait for an
+// input box that only a person's answer can bring up.
 func TestLaunchRetry_SaysTheTrustPromptStoppedIt(t *testing.T) {
 	prompt := trustPromptScreen(" > No, exit\n   Yes, I trust this folder\n")
 	typed := claudeComposer("run the tests")
@@ -96,7 +96,10 @@ func TestLaunchRetry_SaysTheTrustPromptStoppedIt(t *testing.T) {
 			mock := &mockSendRetryTarget{statuses: []string{"waiting"}, panes: tc.panes}
 			var warn bytes.Buffer
 			start := time.Now()
-			verifyPromptConsumedAfterLaunch(mock, "run the tests", tc.wait, 10*time.Millisecond, &warn)
+			err := verifyPromptConsumedAfterLaunch(mock, "run the tests", tc.wait, 10*time.Millisecond, &warn)
+			if !errors.Is(err, tmux.ErrClaudeTrustPromptAfterText) {
+				t.Errorf("err = %v, want the error for a prompt that came up after the text", err)
+			}
 			if got := keystrokes(mock); got != tc.keystroke {
 				t.Errorf("sent keys %d time(s), want %d", got, tc.keystroke)
 			}
@@ -107,6 +110,49 @@ func TestLaunchRetry_SaysTheTrustPromptStoppedIt(t *testing.T) {
 				t.Errorf("took %v, so it waited for an input box", elapsed)
 			}
 		})
+	}
+}
+
+// Only the trust prompt makes the launch check fail. A message Claude took
+// is no error, and an outcome it can't confirm stays a warning, as before.
+func TestLaunchRetry_OnlyTheTrustPromptStopsIt(t *testing.T) {
+	for name, pane := range map[string]string{
+		"taken":           paneConsumed,
+		"never confirmed": paneUnsent("run the tests"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockSendRetryTarget{statuses: []string{"waiting"}, panes: []string{pane}}
+			if err := verifyPromptConsumedAfterLaunch(mock, "run the tests", 10*time.Millisecond, time.Millisecond, &bytes.Buffer{}); err != nil {
+				t.Errorf("err = %v, want none", err)
+			}
+		})
+	}
+}
+
+// A --no-wait launch checks that Claude took its message. If that check finds
+// the trust prompt, the message was stopped, even when the prompt is gone by
+// the time the launch looks for it again.
+func TestLaunchMessage_KeepsATrustPromptTheCheckSaw(t *testing.T) {
+	composer := claudeComposer("")
+	// A launch with no prompt counts the looks: the check's is the next to
+	// last, and the last is the launch's own look for the prompt.
+	clean := &mockSendRetryTarget{statuses: []string{"active"}, panes: []string{composer}}
+	if err := sendLaunchMessage(clean, "claude", "run the tests"); err != nil {
+		t.Fatalf("a message Claude took was reported as stopped: %v", err)
+	}
+	looks := int(clean.paneIdx.Load())
+	if looks < 3 {
+		t.Fatalf("the launch looked at its pane %d time(s); want the send's, the check's and its own", looks)
+	}
+	panes := make([]string, looks)
+	for i := range panes {
+		panes[i] = composer
+	}
+	panes[looks-2] = trustPromptScreen(" > No, exit\n   Yes, I trust this folder\n")
+	mock := &mockSendRetryTarget{statuses: []string{"active"}, panes: panes}
+	err := sendLaunchMessage(mock, "claude", "run the tests")
+	if !errors.Is(err, tmux.ErrClaudeTrustPromptAfterText) {
+		t.Fatalf("err = %v, want the trust prompt that the check saw", err)
 	}
 }
 
