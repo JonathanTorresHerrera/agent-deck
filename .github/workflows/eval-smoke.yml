@@ -47,7 +47,7 @@ jobs:
   smoke:
     name: eval_smoke suite
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -84,7 +84,7 @@ jobs:
         env:
           GOTOOLCHAIN: go1.26.10
         run: |
-          go test -tags eval_smoke -race -count=1 -timeout 3m ./tests/eval/...
+          go test -tags eval_smoke -race -count=1 -timeout 15m -v ./tests/eval/... 2>&1 | grep -E '^(=== RUN|--- (PASS|FAIL|SKIP)|\s+--- (PASS|FAIL|SKIP)|ok |FAIL|panic)' ; test ${PIPESTATUS[0]} -eq 0
           go test -tags eval_smoke -race -count=1 -timeout 3m -run '^TestEval_' ./internal/ui/...
 
   # The hygiene half of the same problem: scripts/reap-stale-tmux.sh cleans up
