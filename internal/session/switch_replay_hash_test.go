@@ -365,6 +365,41 @@ func TestSwitchStandInSourceHash_ALaterSwitchDecidesWithoutTheSource(t *testing.
 	requireKeptAsHistory(t, journalPath, journal)
 }
 
+// An archived journal keeps the time it was last saved. After a clock stepped
+// back, the journal that a completed one superseded can read as saved after
+// it. That shows no switch after it, so the completed journal still stands in.
+// An active journal saved after it still shows one.
+func TestSwitchStandInSourceHash_AnArchivedJournalIsNoLaterSwitch(t *testing.T) {
+	for name, activeLater := range map[string]bool{"only the archive": false, "and an active switch saved later": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "archived-later", "")
+			saved := loadedSwitchJournal(t, journalPath).UpdatedAt
+			superseded := strings.TrimSuffix(journalPath, ".json") + ".superseded-20261201-120000.json"
+			require.NoError(t, os.WriteFile(superseded, mustReadSwitchFixture(t, journalPath), 0o600))
+			editSavedSwitchJournal(t, superseded, func(j *switchJournal) { j.UpdatedAt = saved.Add(time.Hour) })
+			if !activeLater {
+				requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+				return
+			}
+			seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
+			journal, stops := mustReadSwitchFixture(t, journalPath), f.stops
+			require.NoError(t, os.Remove(work))
+			require.NoError(t, os.Mkdir(work, 0o700)) // so the new switch fails before it stops anything
+
+			_, err := switchToPersonal(f, inst)
+			require.ErrorContains(t, err, "no exact context artifact")
+			require.Equal(t, stops, f.stops)
+			require.NoFileExists(t, journalPath, "the active switch saved later makes the journal history")
+			archived, err := filepath.Glob(strings.TrimSuffix(journalPath, ".json") + ".superseded-*.json")
+			require.NoError(t, err)
+			require.Len(t, archived, 2)
+			kept := []string{string(mustReadSwitchFixture(t, archived[0])), string(mustReadSwitchFixture(t, archived[1]))}
+			require.Contains(t, kept, string(journal), "the completed journal is kept as history, as it was")
+		})
+	}
+}
+
 // A changed source decides as a later switch does. While another switch is
 // unfinished, the request is refused as any new switch would be, and the
 // completed journal stays where it is, because that switch may still fail.
@@ -505,6 +540,69 @@ func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, string(mustReadSwitchFixture(t, moved)), string(mustReadSwitchFixture(t, result.DestinationPath)),
 			"the name the journal recorded is found where it is now")
+		requireKeptAsHistory(t, journalPath, journal)
+	})
+	t.Run("deleted with its whole home", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, _, copied := codexSwitchThenLoseTheRecord(t, f, "codex-home-gone", "")
+		require.NoError(t, os.RemoveAll(os.Getenv("CODEX_HOME")))
+
+		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
+	})
+	t.Run("deleted, beside a file among its folders", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-stray-file", "")
+		require.NoError(t, os.Remove(rollout))
+		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(rollout)), "notes.txt"), nil, 0o600))
+
+		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
+	})
+	// A day folder that can't be read may hold the rollout, so whether it
+	// moved is unknown: the switch is refused, as for a Claude account that
+	// can't be searched.
+	t.Run("deleted, beside a day folder that can't be read", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads any folder")
+		}
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-unreadable-day", "")
+		journal, before, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, copied), f.stops
+		require.NoError(t, os.Remove(rollout))
+		locked := filepath.Join(filepath.Dir(filepath.Dir(rollout)), "02")
+		require.NoError(t, os.Mkdir(locked, 0o700))
+		require.NoError(t, os.Chmod(locked, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+		_, err := switchCodexToWork(f, inst)
+		require.ErrorContains(t, err, "permission denied")
+		require.ErrorContains(t, err, "that journal is kept")
+		require.Equal(t, stops, f.stops, "nothing is stopped")
+		require.Equal(t, string(before), string(mustReadSwitchFixture(t, copied)), "nothing is copied")
+		requireJournalInPlace(t, journalPath, journal)
+	})
+	// The home's own path is no pattern: in a glob, "[1]" matches "1", not
+	// "[1]". The switch's journal recorded that path.
+	t.Run("elsewhere in a home with a bracket in its path", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, _ := codexSwitchThenLoseTheRecord(t, f, "codex-bracket", "")
+		home := os.Getenv("CODEX_HOME")
+		bracketed := filepath.Join(filepath.Dir(home), "accounts[1]")
+		require.NoError(t, os.Rename(home, bracketed))
+		t.Setenv("CODEX_HOME", bracketed)
+		rel, err := filepath.Rel(home, rollout)
+		require.NoError(t, err)
+		editSavedSwitchJournal(t, journalPath, func(j *switchJournal) {
+			j.SourcePath, j.Source.CodexHome = filepath.Join(bracketed, rel), bracketed
+		})
+		journal := mustReadSwitchFixture(t, journalPath)
+		moved := filepath.Join(bracketed, "sessions", "2026", "11", "30", filepath.Base(rollout))
+		require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o700))
+		require.NoError(t, os.Rename(filepath.Join(bracketed, rel), moved))
+
+		// What the new switch does next isn't this test's concern: its own
+		// search reads the home's path as a pattern too (exactCodexRolloutMatches).
+		// The journal is history before that.
+		_, _ = switchCodexToWork(f, inst)
 		requireKeptAsHistory(t, journalPath, journal)
 	})
 }
