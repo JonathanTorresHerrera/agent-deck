@@ -113,3 +113,37 @@ func TestPreAcceptClaudeTrustSkip_MissingFileIsCreated(t *testing.T) {
 		map[string]any{"hasTrustDialogAccepted": true},
 		readTrustSkipConfig(t, path)["projects"].(map[string]any)["/work"])
 }
+
+// An entry that is not an object, or a flag that is not the boolean true, is
+// not trusted yet, so the skip must not apply to it.
+func TestPreAcceptClaudeTrustSkip_NonObjectEntryIsWritten(t *testing.T) {
+	path, _ := writeTrustSkipConfig(t, `{"projects":{"/work":true}}`)
+
+	require.NoError(t, preAcceptClaudeTrust(path, "/work"))
+
+	require.Equal(t,
+		map[string]any{"hasTrustDialogAccepted": true},
+		readTrustSkipConfig(t, path)["projects"].(map[string]any)["/work"])
+}
+
+func TestPreAcceptClaudeTrustSkip_NonBoolFlagIsWritten(t *testing.T) {
+	for _, flag := range []string{`"true"`, `1`, `null`} {
+		path, _ := writeTrustSkipConfig(t, `{"projects":{"/work":{"hasTrustDialogAccepted":`+flag+`,"keep":"me"}}}`)
+
+		require.NoError(t, preAcceptClaudeTrust(path, "/work"), flag)
+
+		require.Equal(t,
+			map[string]any{"hasTrustDialogAccepted": true, "keep": "me"},
+			readTrustSkipConfig(t, path)["projects"].(map[string]any)["/work"], flag)
+	}
+}
+
+func TestPreAcceptClaudeTrustSkip_DuplicateUntrustedFolderIsWritten(t *testing.T) {
+	path, _ := writeTrustSkipConfig(t, `{"projects":{}}`)
+
+	require.NoError(t, preAcceptClaudeTrust(path, "/work", "/work"))
+
+	require.Equal(t,
+		map[string]any{"hasTrustDialogAccepted": true},
+		readTrustSkipConfig(t, path)["projects"].(map[string]any)["/work"])
+}
