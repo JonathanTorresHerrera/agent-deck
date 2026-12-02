@@ -74,11 +74,14 @@ func TestSwitchReplay_ARepeatedSwitchMovesTheNewestConversation(t *testing.T) {
 // only while nothing has happened to the session since. A switch saved after
 // it means the session moved, so the request is a new switch and must run as
 // one. A later failed switch, or one that had not done anything yet, moved
-// nothing.
+// nothing. A later switch that is still unfinished decides nothing yet: the
+// request is refused as any new switch would be, and the completed journal
+// stays where it is, because that switch may still fail.
 func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(t *testing.T) {
 	for name, tc := range map[string]struct {
-		later  func(*testing.T, *switchLeftoverFixture, *Instance)
-		stands bool
+		later   func(*testing.T, *switchLeftoverFixture, *Instance)
+		stands  bool
+		blocked bool
 	}{
 		"nothing later": {stands: true},
 		"a failed switch later": {stands: true, later: func(t *testing.T, _ *switchLeftoverFixture, inst *Instance) {
@@ -89,6 +92,9 @@ func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(
 		}},
 		"a switch back later": {later: func(t *testing.T, f *switchLeftoverFixture, inst *Instance) {
 			seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
+		}},
+		"a switch back later that is still unfinished": {blocked: true, later: func(t *testing.T, f *switchLeftoverFixture, inst *Instance) {
+			seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchStaged))
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -106,6 +112,15 @@ func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(
 				require.NoError(t, err)
 				require.True(t, result.Committed)
 				require.Equal(t, string(before), string(mustReadSwitchFixture(t, path)), "the journal is used as it is")
+				return
+			}
+			if tc.blocked {
+				require.ErrorContains(t, err, "unresolved prior operation")
+				require.FileExists(t, path, "the unfinished switch may still fail, so the completed journal must stay where it is")
+				require.Equal(t, string(before), string(mustReadSwitchFixture(t, path)))
+				archived, globErr := filepath.Glob(strings.TrimSuffix(path, ".json") + ".superseded-*.json")
+				require.NoError(t, globErr)
+				require.Empty(t, archived)
 				return
 			}
 			require.ErrorContains(t, err, "no exact context artifact", "a new switch must prove its source first")
