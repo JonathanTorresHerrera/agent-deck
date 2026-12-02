@@ -212,9 +212,10 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// request, because a restart through a switch keeps its start time. Save
 	// times alone can miss that switch back, so a source that changed or moved
 	// since counts too (switchSourceChangedSince). One that was deleted doesn't:
-	// the session can't be running on it. A source that can't be read, or that
-	// is gone from an account that can't be searched, shows neither, and a new
-	// switch would save its journal over this one, so the request is refused.
+	// the session almost certainly no longer runs on it. A source that can't be
+	// read, or that is gone from an account that can't be searched, shows
+	// neither, and a new switch would save its journal over this one, so the
+	// request is refused.
 	if journal != nil && journal.State == switchCompleted {
 		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
 		if findErr != nil {
@@ -2147,7 +2148,7 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 //
 // A journal that recorded no source, such as a fresh session's, can't tell, so
 // only the save times decide for it, as before. A source that is gone is looked
-// for where a new switch would find it (switchSourceMoved). Any other read
+// for in the account it was copied from (switchSourceMoved). Any other read
 // error is returned, since whether the session came back can't be told: the
 // journal must then neither stand in nor be retired.
 func switchSourceChangedSince(j *switchJournal, inst *Instance) (bool, error) {
@@ -2165,22 +2166,29 @@ func switchSourceChangedSince(j *switchJournal, inst *Instance) (bool, error) {
 }
 
 // switchSourceMoved reports whether the source a completed journal copied,
-// gone from where the journal recorded it, is where a new switch of inst would
-// find it: under its exact name, in the same account. From the switch on, the
-// session runs on the copy, so only a session that came back can have moved its
-// source, as Claude moves a transcript when a session enters or leaves a
-// worktree. The journal is then history, and the new switch takes the source
-// from where it is, or says why it can't. A source found nowhere was deleted,
-// and the session can't be running on it. Its journal still stands in: a new
-// switch would find no source, so the journal is the only repair left. An error
-// means the account can't be searched, so whether the source moved is unknown.
+// gone from where the journal recorded it, is now elsewhere in the account it
+// was copied from. From the switch on, the session runs on the copy, so only a
+// session that came back can have moved its source, as Claude moves a
+// transcript when a session enters or leaves a worktree. The journal is then
+// history, and the new switch takes the source from where it is, or says why it
+// can't. A source found nowhere was deleted, and the session almost certainly
+// no longer runs on it. Its journal still stands in: a new switch would find no
+// source, so the journal is the only repair left. An error means the account
+// can't be searched, so whether the source moved is unknown.
 func switchSourceMoved(j *switchJournal, inst *Instance) (bool, error) {
 	name := filepath.Base(j.SourcePath)
 	if IsCodexCompatible(j.Source.Tool) {
-		// A rollout is <home>/sessions/<yyyy>/<mm>/<dd>/<name>, and a Codex
-		// switch looks in every day folder of its home (exactCodexRolloutMatches).
+		// A rollout is <home>/sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<id>.jsonl,
+		// and a Codex switch looks for it by its ID in every day folder of its
+		// home (exactCodexRolloutMatches). So another or renamed rollout with
+		// the session's ID counts as moved. A journal that recorded no ID is
+		// looked for by the name it recorded.
 		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(j.SourcePath))))
-		found, err := filepath.Glob(filepath.Join(sessions, "*", "*", "*", name))
+		pattern := "rollout-*-" + j.Source.CodexID + ".jsonl"
+		if j.Source.CodexID == "" {
+			pattern = name
+		}
+		found, err := filepath.Glob(filepath.Join(sessions, "*", "*", "*", pattern))
 		return len(found) > 0, err
 	}
 	// A transcript is <config dir>/projects/<project>/<name>. Like the last step

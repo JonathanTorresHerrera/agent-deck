@@ -218,16 +218,16 @@ func TestSwitchStandInSourceHash_TheHashIsOfTheSourceAsTheStopLeftIt(t *testing.
 	}
 }
 
-// A source that is gone is looked for where a new switch would find it: in the
-// other project folders of its account. Since the switch, the session runs on
-// the copy, so only a session that came back can move its source, as Claude
-// does when a session enters or leaves a worktree. Found elsewhere, the journal
-// is history, and the new switch takes the source from there or says why it
-// can't. Found nowhere, the source was deleted, and the session can't be
-// running on it. Its journal still stands in: a new switch would find no
-// source, so it is the only repair left. When the other folders can't be
-// searched, the switch is refused and the journal stays where it is, as for a
-// source that can't be read.
+// A source that is gone is looked for in the other project folders of the
+// account it was copied from. From the switch on, the session runs on the
+// copy, so only a session that came back can move its source, as Claude does
+// when a session enters or leaves a worktree. Found elsewhere, the journal is
+// history, and the new switch takes the source from there or says why it
+// can't. Found nowhere, the source was deleted, and the session almost
+// certainly no longer runs on it. Its journal still stands in: a new switch
+// would find no source, so it is the only repair left. When the other folders
+// can't be searched, the switch is refused and the journal stays where it is,
+// as for a source that can't be read.
 func TestSwitchStandInSourceHash_AGoneSourceStandsInUnlessItMoved(t *testing.T) {
 	for name, tc := range map[string]struct {
 		lose func(t *testing.T, f *switchLeftoverFixture, work string)
