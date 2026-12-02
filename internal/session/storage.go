@@ -192,6 +192,7 @@ type InstanceData struct {
 	// the Instance fields (tool_data extras zone; WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01).
 	LaunchIdempotencyKey     string `json:"launch_idempotency_key,omitempty"`
 	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
+	LaunchMessageStatus      string `json:"launch_message_status,omitempty"`
 	ClaudeTranscriptPath     string `json:"claude_transcript_path,omitempty"`
 	ClaudeTranscriptCwd      string `json:"claude_transcript_cwd,omitempty"`
 	// Favorite mirrors Instance.Favorite (tool_data extras zone).

@@ -1,6 +1,9 @@
 package tmux
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 // TrustDialog is a first-run folder-trust prompt drawn by Claude Code or Codex.
 // Captured renderings (WO-DECK-WORKTREE-TRUST-01, 2026-09-29):
@@ -96,3 +99,29 @@ func firstRune(s string) (rune, bool) {
 	}
 	return 0, false
 }
+
+// ErrClaudeTrustPrompt refuses a send while Claude's folder-trust prompt is on
+// screen. Enter or a typed key can answer it, which a send must never do.
+var ErrClaudeTrustPrompt = errors.New("the session is waiting at Claude's folder-trust prompt: a person has to answer it, and nothing was sent")
+
+// ErrClaudeTrustPromptAfterText is for a prompt that came up after a send
+// started typing. It is kept apart from ErrClaudeTrustPrompt because the text
+// may have been typed, so the send must not be reported as safe to repeat.
+var ErrClaudeTrustPromptAfterText = errors.New("the session reached Claude's folder-trust prompt while the message was being sent: its text may have been typed, but it was not delivered, and a person has to answer the prompt")
+
+// StoppedAtClaudeTrustPrompt reports whether err is about a send that Claude's
+// folder-trust prompt stopped, before or after its text.
+func StoppedAtClaudeTrustPrompt(err error) bool {
+	return errors.Is(err, ErrClaudeTrustPrompt) || errors.Is(err, ErrClaudeTrustPromptAfterText)
+}
+
+// ClaudeTrustPromptOpen reports whether screen shows Claude's folder-trust
+// prompt waiting for an answer. Stub until the send guard lands: it never
+// does, so nothing is refused.
+func ClaudeTrustPromptOpen(screen string) bool {
+	return false
+}
+
+// SetClaudeTrustGuard turns the send guard on for a Claude-compatible tool.
+// Stub until the send guard lands: sends are not guarded.
+func (s *Session) SetClaudeTrustGuard(on bool) {}

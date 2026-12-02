@@ -51,6 +51,10 @@ type restartOutcome struct {
 	Restarted bool
 	Recorded  bool
 	Reason    string
+
+	// ContinueErr is why the "continue" typed after the restart was not
+	// delivered. The restart itself still worked.
+	ContinueErr error
 }
 
 // restartOutcomeFor reads back what Instance.Restart was able to make durable.
@@ -84,6 +88,11 @@ func (o restartOutcome) warn(w io.Writer) {
 	fmt.Fprintf(w, "Warning: the session restarted, but its new tmux name could not be recorded: %s\n", o.Reason)
 	fmt.Fprintln(w, "         The session is running; agent-deck may show it as errored until the name is saved.")
 }
+
+// warnContinue says that "continue" was not delivered, and nothing otherwise.
+// Stub: the warning comes with the fix. Until then it writes nothing, as
+// before.
+func (o restartOutcome) warnContinue(w io.Writer) {}
 
 // describe appends the outcome to a human-readable success message.
 func (o restartOutcome) describe(message string) string {

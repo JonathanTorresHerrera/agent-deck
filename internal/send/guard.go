@@ -91,6 +91,9 @@ type ComposerGuardResult struct {
 	// Refused means the composer remains occupied or could not be captured.
 	// Callers must return without typing or pressing Enter.
 	Refused bool
+	// TrustPrompt means the refusal is Claude's folder-trust prompt, not a
+	// draft. Stub until the send guard lands: it is never set.
+	TrustPrompt bool
 	// Legacy delivery metadata remains zero: operator input is preserved in
 	// place, never saved, cleared, or restored by automated delivery.
 	SavedDraft   string

@@ -38,6 +38,47 @@ const (
 	StartStatusQueued  = "queued"
 )
 
+// MessageNotSent is the error data of a start whose message was stopped with
+// nothing wrong with the session (see MessageStopped). The session is running
+// and saved.
+type MessageNotSent struct {
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	Tmux            string `json:"tmux,omitempty"`
+	ClaudeSessionID string `json:"claude_session_id,omitempty"`
+	Started         bool   `json:"started"`
+	MessageSent     bool   `json:"message_sent"`
+	Delivery        string `json:"delivery"`
+	ReasonCode      string `json:"reason_code,omitempty"`
+}
+
+// MessageNotSentText is what every surface says about a session that started
+// without its message.
+func MessageNotSentText(id, title string, cause error) string {
+	return fmt.Sprintf("session '%s' (%s): started, message not sent: %v", title, id, cause)
+}
+
+// MessageStopped reports whether err stopped a message with nothing wrong with
+// its session. Stub until the send guard lands: no error does, so a start
+// whose message failed is a failed start.
+func MessageStopped(err error) bool {
+	return false
+}
+
+// MessageStopDelivery is the delivery and reason code that `session send`
+// reports for an error that stopped a message. Stub until the send guard
+// lands: a failed send with no reason.
+func MessageStopDelivery(err error) (delivery, reasonCode string) {
+	return "send_failed", ""
+}
+
+// failMessage returns the error for a session that started and was saved, but
+// whose message was stopped by cause. Stub until the send guard lands: the
+// error of a failed start.
+func failMessage(ctx context.Context, profile string, out SessionStartOut, cause error) error {
+	return &Error{Code: CodeInvalid, Message: fmt.Sprintf("failed to start session: %v", cause), Cause: cause}
+}
+
 func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionStartOut, error) {
 	d, err := loadSessionData(in.Profile)
 	if err != nil {

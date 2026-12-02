@@ -16,6 +16,7 @@ const (
 	CodeAlreadyRunning = "ALREADY_RUNNING"
 	CodeNotRunning     = "NOT_RUNNING"
 	CodeSpawnFailed    = "SPAWN_FAILED"
+	CodeMessageNotSent = "MESSAGE_NOT_SENT"
 	CodeMissingArg     = "MISSING_ARGUMENT"
 	CodeInvalidInput   = "INVALID_INPUT"
 	CodeUnknownCommand = "UNKNOWN_COMMAND"

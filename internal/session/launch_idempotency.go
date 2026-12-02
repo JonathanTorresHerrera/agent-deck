@@ -96,6 +96,16 @@ func WriteLaunchIdempotencyKeyToToolData(td json.RawMessage, key, request string
 	return out
 }
 
+// LaunchMessageNotSent is what a keyed launch records when its initial message
+// was stopped, so that a retry with the same key fails as that launch did.
+const LaunchMessageNotSent = "not_sent"
+
+// SaveLaunchMessageStatus records what became of a keyed launch's initial
+// message. Stub until the send guard lands: it records nothing.
+func (s *Storage) SaveLaunchMessageStatus(id, status string) error {
+	return nil
+}
+
 // ReadLaunchIdempotencyRequestFromToolData extracts the request fingerprint.
 func ReadLaunchIdempotencyRequestFromToolData(td json.RawMessage) string {
 	return readToolDataString(td, toolDataLaunchIdempotencyRequest)
