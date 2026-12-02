@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 )
 
 // refuseInOwnWorktree refuses to stop a Claude session that is in a worktree it
@@ -31,6 +32,27 @@ func refuseInOwnWorktree(inst *Instance) error {
 		return errors.New("Claude is in a worktree that it entered itself, so it was left running: when it exits, it moves the conversation back to the folder it started in, and the switched session would not find it. Let the session leave the worktree (ExitWorktree), then retry")
 	}
 	return nil
+}
+
+// worktreeScan is what one read of a transcript found.
+type worktreeScan struct {
+	info     os.FileInfo
+	offset   int64
+	atOffset bool
+	in       bool
+	read     int64
+}
+
+// worktreeScans holds the preflight scan of each instance, by instance ID.
+var worktreeScans sync.Map
+
+func scanClaudeWorktree(transcript string, prior *worktreeScan) (worktreeScan, error) {
+	in, err := claudeInWorktree(transcript)
+	scan := worktreeScan{in: in}
+	if info, statErr := os.Stat(transcript); statErr == nil {
+		scan.read = info.Size()
+	}
+	return scan, err
 }
 
 // claudeInWorktree reports whether a Claude session is in a worktree that it
