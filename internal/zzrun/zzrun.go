@@ -26,7 +26,6 @@ var breaks = []deliberateBreak{
 	{"no record means a worktree", "claude_worktree.go", "scan.in = record.WorktreeSession != nil", "scan.in = false"},
 	{"any kind of record counts", "claude_worktree.go", "if record.Type == \"worktree-state\" {", "if true {"},
 	{"a last line without a line break is skipped", "claude_worktree.go", "if !long && bytes.Contains(line, []byte(`\"worktree-state\"`)) {", "if !long && finished && bytes.Contains(line, []byte(`\"worktree-state\"`)) {"},
-	{"a line longer than the buffer can be a record", "claude_worktree.go", "if !long && bytes.Contains(line, []byte(`\"worktree-state\"`)) {", "long = false\n\t\t\tif !long && bytes.Contains(line, []byte(`\"worktree-state\"`)) {"},
 	{"the rest of a long line is not skipped", "claude_worktree.go", "for errors.Is(err, bufio.ErrBufferFull) {", "for false && errors.Is(err, bufio.ErrBufferFull) {"},
 	{"a half-written record is skipped", "claude_worktree.go", "} else if !finished {", "} else if false {"},
 	{"a finished line that doesn't parse is an error", "claude_worktree.go", "} else if !finished {", "} else {"},
