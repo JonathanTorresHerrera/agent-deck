@@ -216,6 +216,14 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			return nil, findErr
 		}
 		if later != "" {
+			// A switch that is still unfinished may yet fail, and a failed one
+			// moved nothing. Refuse as any new switch would, and keep this
+			// journal where it is until that one is resolved.
+			if incompletePath, blockErr := blockingSwitchJournalPath(inst.ID, journalPath); blockErr != nil {
+				return nil, blockErr
+			} else if incompletePath != "" {
+				return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", incompletePath)
+			}
 			if _, archiveErr := archiveSwitchJournal(journalPath, journal, "superseded"); archiveErr != nil {
 				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
 			}
