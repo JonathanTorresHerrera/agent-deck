@@ -125,6 +125,12 @@ func providerSegments(counts []providerCount, level int, selected string) []stri
 			continue
 		}
 		badge := lipgloss.NewStyle().Foreground(providerBadgeColor(key)).Bold(true).Render(letter)
+		if pc.live == 0 {
+			// Patch 56 (header legend): a provider with rows but nothing live is
+			// named without a count, dimmed, so the legend stays complete.
+			segs = append(segs, badge+" "+lipgloss.NewStyle().Foreground(ColorTextDim).Render(name))
+			continue
+		}
 		p := badge + " " + nameStyle.Render(name) + " " + numStyle.Render(fmt.Sprintf("%d", pc.live))
 		if level == 0 && pc.running > 0 {
 			p += " " + runStyle.Render(fmt.Sprintf("(%d▶)", pc.running))

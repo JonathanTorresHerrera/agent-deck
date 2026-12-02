@@ -687,7 +687,8 @@ type Home struct {
 	// listDensity "" == comfortable (the historical rendering).
 	listDensity          string
 	showToolLabel        bool            // dim " claude" tool name on each row (default off)
-	showProviderBadge    bool            // Patch 45: provider letter after the status glyph
+	showProviderBadge    bool            // Patch 45: provider symbol after the status glyph
+	headerLegend         bool            // Patch 56: filter bar names every provider, no repeated status pills
 	wrapRows             bool            // Patch 48: title on line 1, details on line 2
 	providerFilter       string          // Patch 45: show only this provider's sessions ("" = all); set by clicking a provider count
 	showInheritedAccount bool            // " [account:inherited]" badge (default off; named slots always show)
@@ -18920,7 +18921,19 @@ func (h *Home) renderFilterBar() string {
 	// rendered column range so a left click can be mapped back to its chip.
 	var pills []string
 	chipX := 1 // filterRow starts with one leading space
+	// Patch 56 (header legend): with the legend on, a status that header line 1
+	// already draws as a clickable chip is not repeated down here.
+	dropPill := h.legendPillFilter(map[session.Status]int{
+		session.StatusRunning: running,
+		session.StatusWaiting: waiting,
+		session.StatusIdle:    idle,
+		session.StatusStopped: stopped,
+		session.StatusError:   errored,
+	})
 	addPill := func(status session.Status, all bool, rendered, pad string) {
+		if !all && dropPill(status) {
+			return
+		}
 		w := lipgloss.Width(rendered)
 		x1 := chipX + w
 		if h.width > 0 && x1 > h.width {
