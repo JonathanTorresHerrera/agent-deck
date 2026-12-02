@@ -3,6 +3,7 @@
 package session_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/tests/eval/harness"
 )
@@ -90,12 +92,25 @@ exec cat >> "$keys"
 }
 
 // run returns what agent-deck printed and its exit code.
+// runDeadline bounds one agent-deck command. A message stopped at the trust
+// prompt must fail fast: waiting there means waiting for an input box that
+// only a person's answer can bring up, and the readiness wait allows ten
+// minutes.
+const runDeadline = 45 * time.Second
+
 func (sb *trustPromptSandbox) run(args ...string) (string, int) {
 	sb.t.Helper()
-	cmd := exec.Command(sb.BinPath, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), runDeadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, sb.BinPath, args...)
 	cmd.Env = append(sb.Env(), sb.env...)
 	cmd.Dir = sb.Home
+	// A tmux server that the command started may still hold its output open.
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		sb.t.Fatalf("agent-deck %v did not finish within %s:\n%s", args, runDeadline, out)
+	}
 	var exit *exec.ExitError
 	switch {
 	case err == nil:

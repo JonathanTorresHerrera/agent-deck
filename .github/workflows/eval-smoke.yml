@@ -47,7 +47,7 @@ jobs:
   smoke:
     name: eval_smoke suite
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -80,11 +80,15 @@ jobs:
       # whole untagged internal/ui suite under -race, which the Go test
       # shards already cover and which now outlasts the 3m package timeout
       # and the 6m job limit.
+      #
+      # ./tests/eval/... gets 5m: each of its packages builds the agent-deck
+      # binary first, which alone takes about two minutes when the change
+      # touches the core packages, so 3m left the session evals too little.
       - name: Run eval_smoke suite
         env:
           GOTOOLCHAIN: go1.26.10
         run: |
-          go test -tags eval_smoke -race -count=1 -timeout 3m ./tests/eval/...
+          go test -tags eval_smoke -race -count=1 -timeout 5m ./tests/eval/...
           go test -tags eval_smoke -race -count=1 -timeout 3m -run '^TestEval_' ./internal/ui/...
 
   # The hygiene half of the same problem: scripts/reap-stale-tmux.sh cleans up
