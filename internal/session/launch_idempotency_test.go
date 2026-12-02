@@ -78,6 +78,11 @@ func TestPersistence_LaunchMessageNotSentSurvivesSavesFromOlderSnapshots(t *test
 	if got := older[0].LaunchMessageStatus; got != "" {
 		t.Fatalf("status before one is recorded = %q, want none", got)
 	}
+	// A load gives each row the snapshot that a later full save merges
+	// against, so the full save below goes through that merge.
+	if snapshot := older[0].storageSnapshot; snapshot == nil || snapshot.dbPath != storage.dbPath {
+		t.Fatal("the load carries no snapshot of this database, so the full save below would not merge against one")
+	}
 
 	requireNotSent := func(when string) {
 		t.Helper()

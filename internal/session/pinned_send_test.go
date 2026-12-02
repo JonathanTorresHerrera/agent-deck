@@ -244,6 +244,34 @@ func TestPinForSend_StatusReadsItsPanesTitle(t *testing.T) {
 	}
 }
 
+// menuBelowAwaitedAgentText is a turn waiting for background agents while one
+// of them asks a question: an open menu at the bottom of the screen.
+func menuBelowAwaitedAgentText() string {
+	return "✻ Waiting for 2 background agents to finish\n\n" +
+		"╭──────────────────────────────────────╮\n" +
+		"│ Bash command                         │\n" +
+		"│   npm test                           │\n" +
+		"│ Do you want to proceed?              │\n" +
+		"│ ❯ 1. Yes                             │\n" +
+		"│   2. No                              │\n" +
+		"╰──────────────────────────────────────╯\n"
+}
+
+// A pinned send's status judges each screen with no history kept, so nothing
+// it checks may rely on state that only an earlier look would have set up.
+func TestPinForSend_StatusOfAMenuBelowAnAwaitedAgent(t *testing.T) {
+	inst, _ := startKeyLogPane(t, "claude", menuBelowAwaitedAgentText())
+	pane := mustPin(t, inst.tmuxSession)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("PinnedPane.GetStatus panicked: %v", r)
+		}
+	}()
+	if status, err := pane.GetStatus(); err != nil {
+		t.Fatalf("GetStatus = %q, %v", status, err)
+	}
+}
+
 // The longest line a send can deliver depends on its pane's terminal mode, so
 // that must not be read from another pane either.
 func TestPinForSend_ReadsItsOwnPanesLineLimit(t *testing.T) {

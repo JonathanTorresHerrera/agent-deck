@@ -56,6 +56,22 @@ func preAcceptLaunchTrust(inst *session.Instance) {
 	}
 }
 
+// launchStartWithMessage starts a launch's session and sends it the initial
+// message. Tests replace it to stop the message without a real Claude.
+var launchStartWithMessage = (*session.Instance).StartWithMessage
+
+// afterLaunchMessageStopped runs once a launch knows that its message was
+// stopped, before the launch ends. Tests use it to retry the launch at that
+// moment.
+var afterLaunchMessageStopped = func() {}
+
+// launchMessageStopped runs as soon as a launch knows that its message was
+// stopped. The keyed record is still written when the launch exits; this
+// only marks the moment.
+func launchMessageStopped(storage *session.Storage, id, launchKey string) {
+	afterLaunchMessageStopped()
+}
+
 // handleLaunch combines add + start + optional send into a single command.
 // It creates a new session, starts it, and optionally sends an initial message.
 func handleLaunch(profile string, args []string) {
@@ -920,11 +936,14 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if initialMessage != "" && (!*noWait || promptRidesArgv) {
 		if err := creationRollback.run("start session", func() error {
 			var startErr error
-			messageErr, startErr = splitTrustPromptStop(newInstance.StartWithMessage(initialMessage))
+			messageErr, startErr = splitTrustPromptStop(launchStartWithMessage(newInstance, initialMessage))
 			return startErr
 		}); err != nil {
 			out.Error(fmt.Sprintf("failed to start session: %v", err), ErrCodeInvalidOperation)
 			os.Exit(1)
+		}
+		if messageErr != nil {
+			launchMessageStopped(storage, newInstance.ID, launchKey)
 		}
 	} else {
 		if err := creationRollback.run("start session", newInstance.Start); err != nil {
@@ -1022,6 +1041,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 				})
 				out.Error(fmt.Sprintf("failed to send initial message: %v", err), ErrCodeInvalidOperation)
 				os.Exit(1)
+			}
+			if messageErr != nil {
+				launchMessageStopped(storage, newInstance.ID, launchKey)
 			}
 		}
 	}
