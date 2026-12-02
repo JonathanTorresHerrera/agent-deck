@@ -22,10 +22,10 @@ import (
 // dialog_blocked, both retry-safe, so callers queue them), and readiness-
 // waited sends wait for the turn to end first.
 
-// deliveryDialogBlocked: no input sent because a Codex modal owns the
-// keyboard (update prompt, approval, trust or another selection menu). Typed
-// text would answer it and Enter would pick its default. Nothing was typed,
-// so a retry once the modal closes is safe.
+// deliveryDialogBlocked: no input sent because a dialog owns the keyboard: a
+// Codex modal (update prompt, approval, trust or another selection menu) or
+// Claude's folder-trust prompt. Typed text would answer it and Enter would
+// pick its default. Nothing was typed, so a retry once it closes is safe.
 const deliveryDialogBlocked = "dialog_blocked"
 
 // reasonTrustPrompt names Claude's folder-trust prompt, the same reason a Codex

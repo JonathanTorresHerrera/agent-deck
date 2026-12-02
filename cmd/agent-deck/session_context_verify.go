@@ -111,9 +111,23 @@ func runContextVerify(out *CLIOutput, v contextView, sess contextLiveSession, op
 	// running it here rather than sending blind is the difference between
 	// "agent-deck asked the agent for its panel" and "agent-deck appended
 	// /context to the operator's half-written prompt and submitted it".
+	//
+	// From here on, every look and every key uses the session's Claude pane.
+	// If it can't be confirmed, nothing is read or typed, and the refusal is
+	// logged like the trust prompt's.
+	if pane, ok := sess.(tmux.SendPinner); ok {
+		pinned, err := pane.PinForSend()
+		if err != nil {
+			emitContextVerifyFailure(out, v, spec.Command, err, jsonMode)
+			journalTrustPromptStop(v.Profile, opts.SessionID, err)
+			return contextExitError
+		}
+		sess = pinned
+	}
 	draft, err := awaitContextVerifySendable(sess, v.Tool, opts.ReadyWait)
 	if err != nil {
 		emitContextVerifyFailure(out, v, spec.Command, err, jsonMode)
+		journalTrustPromptStop(v.Profile, opts.SessionID, err)
 		return contextExitError
 	}
 
@@ -125,6 +139,7 @@ func runContextVerify(out *CLIOutput, v contextView, sess contextLiveSession, op
 	if runErr != nil {
 		emitContextVerifyFailure(out, v, spec.Command, runErr, jsonMode)
 		emitContextVerifyWarnings(warnings, jsonMode)
+		journalTrustPromptStop(v.Profile, opts.SessionID, runErr)
 		return contextExitError
 	}
 
@@ -181,6 +196,9 @@ func awaitContextVerifySendable(sess contextLiveSession, tool string, readyWait 
 		ClaudeComposer: claudeLike,
 		CodexPrompt:    session.IsCodexCompatible(tool),
 	}); err != nil {
+		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
+			return "", err
+		}
 		return "", fmt.Errorf("the session is still working, so there is nothing safe to type into: %w\n"+
 			"agent-deck will not drop a slash command into a mid-turn composer. Re-run when the session is idle", err)
 	}
@@ -201,6 +219,9 @@ func awaitContextVerifySendable(sess contextLiveSession, tool string, readyWait 
 		ClearWait:    contextVerifyGuardClearWait,
 		Strip:        tmux.StripANSI,
 	})
+	if guard.TrustPrompt {
+		return "", tmux.ErrClaudeTrustPrompt
+	}
 	return guard.SavedDraft, nil
 }
 

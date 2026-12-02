@@ -97,13 +97,35 @@ func WriteLaunchIdempotencyKeyToToolData(td json.RawMessage, key, request string
 }
 
 // LaunchMessageNotSent is what a keyed launch records when its initial message
-// was stopped, so that a retry with the same key fails as that launch did.
+// was stopped (Claude's folder-trust prompt, or a Claude pane that could not be
+// confirmed), so that a retry with the same key fails as that launch did. Nothing else is recorded: a row without
+// it (a message that was sent, no message, or a launch made before this
+// record existed) replays as a success.
 const LaunchMessageNotSent = "not_sent"
 
+const toolDataLaunchMessageStatus = "launch_message_status"
+
 // SaveLaunchMessageStatus records what became of a keyed launch's initial
-// message. Stub until the send guard lands: it records nothing.
+// message. It changes nothing else in the row. Full saves never write this
+// value, and statedb.MergeToolDataExtras carries it through them, so a save
+// from an older snapshot can't drop it.
 func (s *Storage) SaveLaunchMessageStatus(id, status string) error {
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return fmt.Errorf("storage database not initialized")
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return err
+	}
+	return s.db.WriteToolDataExtra(id, toolDataLaunchMessageStatus, raw)
+}
+
+// ReadLaunchMessageStatusFromToolData extracts that status ("" when none was
+// recorded).
+func ReadLaunchMessageStatusFromToolData(td json.RawMessage) string {
+	return readToolDataString(td, toolDataLaunchMessageStatus)
 }
 
 // ReadLaunchIdempotencyRequestFromToolData extracts the request fingerprint.

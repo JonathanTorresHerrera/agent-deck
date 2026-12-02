@@ -1058,6 +1058,13 @@ type Home struct {
 	// session's active window; >= 0 targets that specific window. When nil, the
 	// dispatch calls the tmux session directly. See issue #1369.
 	quickApproveSink func(inst *session.Instance, windowIndex int) error
+
+	// failedSends are failures of background sends that wait to be shown, one
+	// at a time. Only the update loop may set err, but any goroutine may add
+	// one here.
+	failedSendsMu sync.Mutex
+	failedSends   []error
+
 	// Patch 19: Ask Aida (ask_aida.go). askAidaPending holds each session's
 	// unfinished ask (key + frozen request) until a terminal result;
 	// askAidaInFlight marks a script run in progress. Both are written only on
@@ -1244,24 +1251,30 @@ func (h *Home) openInNewWindow(req terminal.AttachRequest, sessionExists bool) e
 // attaching. windowIndex < 0 targets the session's active window (the
 // session-row path); >= 0 targets that specific tmux window (the window-row
 // path, #1369). Routed through quickApproveSink in tests. A nil instance or
-// absent tmux session is a silent no-op.
+// absent tmux session is a silent no-op. A send that fails is shown.
 func (h *Home) quickApprove(inst *session.Instance, windowIndex int) {
 	if inst == nil {
 		return
 	}
-	if h.quickApproveSink != nil {
-		_ = h.quickApproveSink(inst, windowIndex)
-		return
+	approve := h.quickApproveSink
+	if approve == nil {
+		approve = sendQuickApprove
 	}
+	if err := approve(inst, windowIndex); err != nil {
+		h.setError(fmt.Errorf("quick approve of %q failed: %w", inst.Title, err))
+	}
+}
+
+// sendQuickApprove is the real delivery behind quickApprove.
+func sendQuickApprove(inst *session.Instance, windowIndex int) error {
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
-		return
+		return nil
 	}
 	if windowIndex < 0 {
-		_ = tmuxSess.SendKeysAndEnter("1")
-		return
+		return tmuxSess.SendKeysAndEnter("1")
 	}
-	_ = tmuxSess.SendKeysAndEnterToWindow(windowIndex, "1")
+	return tmuxSess.SendKeysAndEnterToWindow(windowIndex, "1")
 }
 
 // openPromptInput opens the inline one-line prompt input bound to inst (#1410).
@@ -1771,6 +1784,9 @@ type sendOutputResultMsg struct {
 	lineCount   int
 	err         error
 }
+
+// sendFailedMsg is the failure of a send that an update started.
+type sendFailedMsg struct{ err error }
 
 // remoteFetchRoundMsg starts one fleet poll: the config was read and every
 // remote gets its own fetch Cmd. Each Cmd answers with a
@@ -6655,15 +6671,12 @@ func (h *Home) backgroundStatusUpdate() {
 		}
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
 			h.clearOnCompactSent[inst.ID] = time.Now()
-			conductorName := strings.TrimPrefix(inst.Title, "conductor-")
+			title := inst.Title
 			safego.Go(uiLog, "conductor_clear_and_heartbeat", func() {
 				time.Sleep(500 * time.Millisecond)
-				msg := fmt.Sprintf("Heartbeat: Check sessions in your group (%s). List any that are waiting, auto-respond where safe, and report what needs my attention.", conductorName)
-				if err := clearConductorAndHeartbeat(func(body string) error {
+				h.sendClearAndHeartbeat(title, func(body string) error {
 					return deliverToConductorPane(tmuxSess, body)
-				}, msg, 3*time.Second); err != nil {
-					uiLog.Warn("conductor_clear_heartbeat_refused", slog.String("error", err.Error()))
-				}
+				}, 3*time.Second)
 			})
 		}
 	}
@@ -9211,7 +9224,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// #1410: deliver a one-line prompt to the highlighted session without
 		// attaching, reusing the prompt-state-aware send path (the #1409/#1432
 		// composer-draft guard) so the prompt never merges with a half-typed
-		// operator draft and delivery is verified. Dispatch in a goroutine —
+		// operator draft and delivery is verified. Dispatch in a command —
 		// the guard holds briefly and the verify loop polls the pane.
 		h.instancesMu.RLock()
 		inst := h.instanceByID[msg.instanceID]
@@ -9234,15 +9247,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.setError(err)
 			return h, nil
 		}
-		text := msg.text
-		tmuxName := ts.Name
-		go func() {
-			if err := deliverToConductorPane(ts, text); err != nil {
-				uiLog.Warn("list_prompt_send_failed",
-					slog.String("tmux_session", tmuxName),
-					slog.String("error", err.Error()))
-			}
-		}()
+		return h, deliverInBackground(ts, msg.text, fmt.Sprintf("prompt to %q", inst.Title), "list_prompt_send_failed")
+
+	case sendFailedMsg:
+		h.queueFailedSend(msg.err)
+		h.showFailedSend()
 		return h, nil
 
 	case refreshMsg:
@@ -9844,23 +9853,24 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.refreshWatcherPanel()
 		// Deliver event to the routed conductor's tmux pane (parity with
 		// dispatchHealthAlert). Skipped for triage and unrouted events.
-		h.dispatchWatcherEvent(msg.event)
+		deliver := h.dispatchWatcherEvent(msg.event)
 		if h.watcherEngine != nil {
-			return h, listenForWatcherEvent(h.watcherEngine.EventCh())
+			return h, tea.Batch(deliver, listenForWatcherEvent(h.watcherEngine.EventCh()))
 		}
-		return h, nil
+		return h, deliver
 
 	case watcherHealthMsg:
 		// Update health display and re-register listener.
 		h.refreshWatcherPanel()
 		// Dispatch health alert to conductor session on warning/error transitions (D-22, D-23).
+		var deliver tea.Cmd
 		if msg.state.Status == watcher.HealthStatusWarning || msg.state.Status == watcher.HealthStatusError {
-			h.dispatchHealthAlert(msg.state)
+			deliver = h.dispatchHealthAlert(msg.state)
 		}
 		if h.watcherEngine != nil {
-			return h, listenForWatcherHealth(h.watcherEngine.HealthCh())
+			return h, tea.Batch(deliver, listenForWatcherHealth(h.watcherEngine.HealthCh()))
 		}
-		return h, nil
+		return h, deliver
 
 	case WatcherActionMsg:
 		db := statedb.GetGlobal()
@@ -9912,6 +9922,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.err != nil && !h.errTime.IsZero() && time.Since(h.errTime) > 5*time.Second {
 			h.clearError()
 		}
+		h.showFailedSend()
 
 		// PERFORMANCE: Detect when navigation has settled before re-enabling sync work.
 		// This allows background updates to resume after rapid navigation stops
@@ -14152,9 +14163,10 @@ func formatWatcherDispatchMsg(evt watcher.Event) string {
 // Skipped for triage and unrouted events (RoutedTo empty or "triage") since those have no
 // concrete delivery target yet. Mirrors dispatchHealthAlert: looks up the conductor session
 // by title and uses tmux send-keys (T-16-08) to deliver the formatted line.
-func (h *Home) dispatchWatcherEvent(evt watcher.Event) {
+// The returned command, if any, does the delivery.
+func (h *Home) dispatchWatcherEvent(evt watcher.Event) tea.Cmd {
 	if evt.RoutedTo == "" || evt.RoutedTo == "triage" || strings.HasPrefix(evt.RoutedTo, "triage-") {
-		return
+		return nil
 	}
 	msg := formatWatcherDispatchMsg(evt)
 	sessionTitle := session.ConductorSessionTitle(evt.RoutedTo)
@@ -14167,37 +14179,50 @@ func (h *Home) dispatchWatcherEvent(evt watcher.Event) {
 		}
 		ts := inst.GetTmuxSession()
 		if ts == nil || ts.Name == "" {
-			return
+			return nil
 		}
-		tmuxName := ts.Name
-		go func() {
-			if err := deliverToConductorPane(ts, msg); err != nil {
-				uiLog.Warn("dispatch_watcher_event_send_failed",
-					slog.String("tmux_session", tmuxName),
-					slog.String("error", err.Error()))
-			}
-		}()
-		return
+		return deliverInBackground(ts, msg, fmt.Sprintf("watcher event to %q", inst.Title), "dispatch_watcher_event_send_failed")
 	}
+	return nil
 }
 
 // deliverInBackground returns a command that delivers text to ts. A failure is
-// only logged as event; showing it in the TUI comes with the fix.
+// logged as event, and shown in the TUI as "<what> failed".
 func deliverInBackground(ts *tmux.Session, text, what, event string) tea.Cmd {
 	tmuxName := ts.Name
 	return func() tea.Msg {
-		if err := deliverToConductorPane(ts, text); err != nil {
-			uiLog.Warn(event,
-				slog.String("tmux_session", tmuxName),
-				slog.String("error", err.Error()))
+		err := deliverToConductorPane(ts, text)
+		if err == nil {
+			return nil
 		}
-		return nil
+		uiLog.Warn(event,
+			slog.String("tmux_session", tmuxName),
+			slog.String("error", err.Error()))
+		return sendFailedMsg{err: fmt.Errorf("%s failed: %w", what, err)}
 	}
 }
 
-// showFailedSend is a stub: no failed send waits to be shown yet. The queue
-// comes with the fix.
-func (h *Home) showFailedSend() {}
+// queueFailedSend makes err wait to be shown. It can be called from any
+// goroutine. A repeat of a failure that is still waiting is dropped.
+func (h *Home) queueFailedSend(err error) {
+	h.failedSendsMu.Lock()
+	defer h.failedSendsMu.Unlock()
+	if !slices.ContainsFunc(h.failedSends, func(waiting error) bool { return waiting.Error() == err.Error() }) {
+		h.failedSends = append(h.failedSends, err)
+	}
+}
+
+// showFailedSend shows the failure that has waited longest, unless an error is
+// already on screen. Every tick tries again, so each failure gets its turn. Only
+// the update loop may call it.
+func (h *Home) showFailedSend() {
+	h.failedSendsMu.Lock()
+	defer h.failedSendsMu.Unlock()
+	if h.err == nil && len(h.failedSends) > 0 {
+		h.setError(h.failedSends[0])
+		h.failedSends = h.failedSends[1:]
+	}
+}
 
 // deliverToConductorPane sends msg into a conductor's tmux pane and verifies it
 // was actually submitted, then returns. A raw single
@@ -14243,12 +14268,13 @@ func clearConductorAndHeartbeat(deliver func(string) error, heartbeat string, se
 }
 
 // sendClearAndHeartbeat clears the conductor called title, then sends it a
-// heartbeat. A failure is only logged; leaving it for a tick to show comes
-// with the fix.
+// heartbeat. It runs in the background, so it leaves a failure for a tick to
+// show.
 func (h *Home) sendClearAndHeartbeat(title string, deliver func(string) error, settle time.Duration) {
 	msg := fmt.Sprintf("Heartbeat: Check sessions in your group (%s). List any that are waiting, auto-respond where safe, and report what needs my attention.", strings.TrimPrefix(title, "conductor-"))
 	if err := clearConductorAndHeartbeat(deliver, msg, settle); err != nil {
 		uiLog.Warn("conductor_clear_heartbeat_refused", slog.String("error", err.Error()))
+		h.queueFailedSend(fmt.Errorf("heartbeat to %q failed: %w", title, err))
 	}
 }
 
@@ -14268,7 +14294,19 @@ func conductorComposerGuardOptions() send.ComposerGuardOptions {
 // deliverToConductorPaneGuarded waits for operator input to clear naturally.
 // If it remains or cannot be read, refuse before sending any input.
 func deliverToConductorPaneGuarded(p guardableConductorPane, msg string, guardOpts send.ComposerGuardOptions, maxChecks int, checkDelay time.Duration) error {
+	// Every look and every key of this delivery uses the same pane. If that
+	// pane can't be confirmed, nothing is read from it and nothing is typed.
+	if pinner, ok := p.(tmux.SendPinner); ok {
+		pane, err := pinner.PinForSend()
+		if err != nil {
+			return err
+		}
+		p = pane
+	}
 	guard := send.GuardComposerDraft(p, guardOpts)
+	if guard.TrustPrompt {
+		return tmux.ErrClaudeTrustPrompt
+	}
 	if guard.Refused {
 		return fmt.Errorf("message not sent: composer is occupied or unreadable; existing draft preserved")
 	}
@@ -14341,6 +14379,9 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 		content := tmux.StripANSI(raw)
 
 		switch {
+		case tmux.ClaudeTrustPromptOpen(content):
+			// The prompt came up after the text was typed. Enter would answer
+			// it, and it is no cleared composer: press nothing, confirm nothing.
 		case send.HasUnsentComposerPrompt(content, msg):
 			// Introspectable composer still holds the message: the trailing
 			// Enter was swallowed, so re-press it. Surface a tmux rejection
@@ -14386,15 +14427,16 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 
 // dispatchHealthAlert sends a health alert message to the conductor session associated
 // with the watcher that entered warning or error state (D-22, D-23, TUI-03).
-func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
+// The returned command, if any, does the delivery.
+func (h *Home) dispatchHealthAlert(state watcher.HealthState) tea.Cmd {
 	db := statedb.GetGlobal()
 	if db == nil {
-		return
+		return nil
 	}
 
 	watchers, err := db.LoadWatchers()
 	if err != nil {
-		return
+		return nil
 	}
 
 	var conductorName string
@@ -14405,7 +14447,7 @@ func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
 		}
 	}
 	if conductorName == "" {
-		return // No conductor configured, skip alert.
+		return nil // No conductor configured, skip alert.
 	}
 
 	// Build alert message (D-23): include name, status, reason, and suggested action.
@@ -14421,18 +14463,12 @@ func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
 		if inst.Title == sessionTitle {
 			ts := inst.GetTmuxSession()
 			if ts != nil && ts.Name != "" {
-				tmuxName := ts.Name
-				go func() {
-					if err := deliverToConductorPane(ts, alertMsg); err != nil {
-						uiLog.Warn("dispatch_health_alert_send_failed",
-							slog.String("tmux_session", tmuxName),
-							slog.String("error", err.Error()))
-					}
-				}()
+				return deliverInBackground(ts, alertMsg, fmt.Sprintf("health alert to %q", inst.Title), "dispatch_health_alert_send_failed")
 			}
 			break
 		}
 	}
+	return nil
 }
 
 // handleMCPDialogKey handles keys when MCP dialog is visible

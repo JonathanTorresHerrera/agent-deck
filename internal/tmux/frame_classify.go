@@ -27,9 +27,20 @@ const (
 // detector change is scored against real frames before it ships.
 func ClassifyPaneFrame(tool, content string) FrameVerdict {
 	s := &Session{DisplayName: "frame", detectedTool: strings.ToLower(strings.TrimSpace(tool))}
+	return s.classifyFrame(content)
+}
+
+// classifyFrame is ClassifyPaneFrame for a Session made only to judge frames
+// (PinnedPane.GetStatus builds one with its session's tool and patterns). The
+// detectors write the state GetStatus keeps between calls, so it must never
+// run on a Session in use.
+func (s *Session) classifyFrame(content string) FrameVerdict {
 	content = s.prepareFrame(StripANSI(content))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// markBackgroundWorkActiveLocked needs the tracker, and an open Claude menu
+	// returns from the busy check before anything else creates it.
+	s.ensureStateTrackerLocked()
 	if s.classifyFrameLocked(content) == SubstateModelUnavailable {
 		return FrameError
 	}

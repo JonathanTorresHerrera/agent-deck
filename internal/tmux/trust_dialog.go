@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 )
 
@@ -115,13 +116,57 @@ func StoppedAtClaudeTrustPrompt(err error) bool {
 	return errors.Is(err, ErrClaudeTrustPrompt) || errors.Is(err, ErrClaudeTrustPromptAfterText)
 }
 
-// ClaudeTrustPromptOpen reports whether screen shows Claude's folder-trust
-// prompt waiting for an answer. Stub until the send guard lands: it never
-// does, so nothing is refused.
+// The end of the prompt's screen with all whitespace removed, so that neither
+// word wrapping nor tmux's reflow can hide it. The "$" in the key hint is what
+// tells a waiting prompt from a quoted or answered one, which has an input
+// box, a status line or a shell prompt below it.
+//
+// When Claude drops a key or ignores text, a message covers the hint's last
+// row. If the hint has more rows, they stay above it (the first ".{0,30}"). If
+// the pane is too narrow for the message, its end is cut off with "…".
+const (
+	claudeTrustNo      = `(?:\d[.)])?No,(?:exit|continuewithoutthesepermissions)`
+	claudeTrustYes     = `(?:\d[.)])?Yes,Itrustthisfolder`
+	claudeTrustCovered = `.{0,30}Notanswered(?:yet·(?:waitasecond,thenpressagain|↓afterasecond)|.{0,30}…)`
+	claudeTrustHint    = `(?:Entertoconfirm·Esctocancel|Press.{1,16}againtoexit|` + claudeTrustCovered + `)$`
+)
+
+var claudeTrustPromptRE = regexp.MustCompile(`(?:` +
+	`[❯>]` + claudeTrustNo + claudeTrustYes + `|` + claudeTrustNo + `[❯>]` + claudeTrustYes + `|` +
+	`[❯>]` + claudeTrustYes + claudeTrustNo + `|` + claudeTrustYes + `[❯>]` + claudeTrustNo +
+	`)` + claudeTrustHint)
+
+// ClaudeTrustPromptOpen reports whether screen, a capture of the visible pane,
+// shows Claude's folder-trust prompt waiting for an answer: both options in
+// either order with a selection marker on one, then the key hint, or the
+// message that covers it, as the last text on screen. DetectTrustDialog also
+// matches a prompt quoted above an input box, so a send must not be refused on
+// it.
 func ClaudeTrustPromptOpen(screen string) bool {
-	return false
+	return claudeTrustPromptRE.MatchString(strings.Join(strings.Fields(StripANSI(screen)), ""))
 }
 
-// SetClaudeTrustGuard turns the send guard on for a Claude-compatible tool.
-// Stub until the send guard lands: sends are not guarded.
-func (s *Session) SetClaudeTrustGuard(on bool) {}
+// SetClaudeTrustGuard makes this session's text sends (SendKeysAndEnter and its
+// variants, SendKeysChunked) return ErrClaudeTrustPrompt at the prompt instead
+// of typing, and makes those that press Enter check for it again first. It also
+// keeps every such send on Claude's pane, the first pane of the first window
+// (or of the window SendKeysAndEnterToWindow names), and refuses it with
+// ErrAgentPaneUnconfirmed when tmux can't confirm that pane (see PinForSend).
+// The session layer turns it on for Claude-compatible tools. Raw keys are never
+// guarded: a person answers the prompt with them.
+func (s *Session) SetClaudeTrustGuard(on bool) {
+	s.claudeTrustGuard.Store(on)
+}
+
+// refuseAtClaudeTrustPrompt is the guard's check on target, the pane about to
+// be typed into. A screen that cannot be read refuses nothing.
+func (s *Session) refuseAtClaudeTrustPrompt(target string) error {
+	if !s.claudeTrustGuard.Load() {
+		return nil
+	}
+	screen, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
+	if err == nil && ClaudeTrustPromptOpen(string(screen)) {
+		return ErrClaudeTrustPrompt
+	}
+	return nil
+}
