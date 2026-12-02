@@ -977,12 +977,14 @@ func startNativeSwitchInstance(inst *Instance) error {
 // would restart with an empty conversation otherwise). A running session must
 // also not move its conversation when it exits.
 func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
+	// The stop continues from this attempt's scan, never from an earlier one.
+	worktreeScans.Delete(inst.ID)
 	export, err := ExportClaudeContext(inst, 0)
 	if err == nil {
 		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
 	}
 	if err == nil && nativeSwitchRunning(inst) {
-		err = refuseInOwnWorktree(inst)
+		err = preflightOwnWorktree(inst)
 	}
 	if err != nil {
 		return ContextArtifact{}, fmt.Errorf("exact source preflight failed: %w", err)
