@@ -2100,7 +2100,7 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 		if loadErr != nil {
 			return "", loadErr
 		}
-		if journal == nil || !journal.UpdatedAt.After(than.UpdatedAt) { // BREAK D+E: failed and inert switches count as later
+		if journal == nil { // BREAK D+E+G: failed, inert and earlier switches count as later
 			continue
 		}
 		return path, nil
