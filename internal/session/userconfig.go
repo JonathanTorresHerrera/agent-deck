@@ -3902,6 +3902,14 @@ type DisplaySettings struct {
 	// provider counts on the filter bar double as its legend. Default: false.
 	ShowProviderBadge bool `toml:"show_provider_badge,omitempty"`
 
+	// Patch 56 (header legend): the filter bar (header line 2) becomes a full
+	// legend for the provider badges. It names every provider that has a row in
+	// the list, not only those with a live session, and it stops repeating the
+	// per-status counts that header line 1 already draws as clickable chips,
+	// which is where the room comes from. Config-only (not panel-managed), so a
+	// Settings save keeps the on-disk value. Default: false.
+	HeaderLegend bool `toml:"header_legend,omitempty"`
+
 	// WrapRows (patch 48) draws each session on two lines in the classic
 	// list: the title alone on the first, its seat, age, branch and other
 	// badges on the second. Default: false (one line per session).
