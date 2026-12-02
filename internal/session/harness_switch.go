@@ -2103,8 +2103,9 @@ func incompleteSwitchJournalPath(id, exceptPath string) (string, error) {
 // laterSwitchJournalPath returns a journal of this session that was saved after
 // than and shows the session has switched since, or "". A switch that failed,
 // or that had not stopped or installed anything yet (switchJournalInert), moved
-// nothing, so it doesn't count. Archived journals keep the time they were last
-// saved, so history never counts as later than what superseded it.
+// nothing, so it doesn't count. Nor does a journal archived as superseded
+// (archiveSwitchJournal): it keeps the time it was last saved, and after a
+// clock stepped back, that can read later than the journal that superseded it.
 func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string, error) {
 	root, err := runtimeDataPath("harness-switch")
 	if err != nil {
@@ -2121,6 +2122,9 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
+		}
+		if strings.Contains(entry.Name(), ".superseded-") {
+			continue // <request>.superseded-<time>.json: history, see above
 		}
 		path := filepath.Join(root, entry.Name())
 		if path == exceptPath {
@@ -2184,12 +2188,17 @@ func switchSourceMoved(j *switchJournal, inst *Instance) (bool, error) {
 		// the session's ID counts as moved. A journal that recorded no ID is
 		// looked for by the name it recorded.
 		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(j.SourcePath))))
-		pattern := "rollout-*-" + j.Source.CodexID + ".jsonl"
-		if j.Source.CodexID == "" {
-			pattern = name
+		rollout := func(file string) (bool, error) {
+			if j.Source.CodexID == "" {
+				return file == name, nil
+			}
+			return filepath.Match("rollout-*-"+j.Source.CodexID+".jsonl", file)
 		}
-		found, err := filepath.Glob(filepath.Join(sessions, "*", "*", "*", pattern))
-		return len(found) > 0, err
+		found, err := fileInDayFolders(sessions, 3, rollout)
+		if os.IsNotExist(err) {
+			return false, nil // no sessions folder at all
+		}
+		return found, err
 	}
 	// A transcript is <config dir>/projects/<project>/<name>. Like the last step
 	// of locateExactClaudeSource, look in every real project folder, but not
@@ -2203,6 +2212,35 @@ func switchSourceMoved(j *switchJournal, inst *Instance) (bool, error) {
 	for _, path := range found {
 		if !stale[filepath.Base(filepath.Dir(path))] {
 			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// fileInDayFolders reports whether match accepts the name of a file depth
+// folders below dir: for a depth of 3, in the day folders of a Codex home's
+// sessions folder. The folders are listed, not globbed, so no part of their
+// path is read as a pattern, and a folder that can't be read is an error, not
+// "not there". A folder below dir that is gone by the time it is read, or is a
+// file, is skipped.
+func fileInDayFolders(dir string, depth int, match func(name string) (bool, error)) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if depth == 0 {
+			if found, err := match(entry.Name()); err != nil || found {
+				return found, err
+			}
+			continue
+		}
+		found, err := fileInDayFolders(filepath.Join(dir, entry.Name()), depth-1, match)
+		if absentPathErr(err) {
+			continue
+		}
+		if err != nil || found {
+			return found, err
 		}
 	}
 	return false, nil
