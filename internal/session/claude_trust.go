@@ -73,6 +73,12 @@ func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 		entry["hasTrustDialogAccepted"] = true
 		projects[dir] = entry
 	}
+	if len(granted) == 0 {
+		// Every folder is already trusted. Running Claude programs write this
+		// file too, and a rewrite would re-serialize their data and could lose a
+		// write they make between our read and ours.
+		return nil
+	}
 	cfg["projects"] = projects
 
 	if err := os.MkdirAll(filepath.Dir(claudeJSONPath), 0o755); err != nil {
