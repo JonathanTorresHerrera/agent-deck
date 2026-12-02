@@ -28,7 +28,8 @@ import (
 // accepting it in the UI would.
 //
 // If claudeJSONPath does not exist, it is created with the new entry. If it
-// exists but is malformed, an error is returned without touching the file.
+// exists but is malformed, an error is returned without touching the file. If
+// the folder is already trusted, the file is not written at all.
 func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	return preAcceptClaudeTrust(claudeJSONPath, parentDir)
 }
