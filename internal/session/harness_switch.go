@@ -204,6 +204,32 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	} else if acknowledged != nil {
 		return resultFromCommittedJournal(preview, acknowledged, acknowledgedPath, true), nil
 	}
+	// A completed journal stands in for its request only while nothing has
+	// happened to the session since: the switch finished, and at most its record
+	// update is missing. A switch saved after it means the session has moved, so
+	// this request is a new switch and must run as one. A session that goes from
+	// A to B and back asks for A to B again with the first switch's exact
+	// request, because a restart through a switch keeps its start time.
+	if journal != nil && journal.State == switchCompleted {
+		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
+		if findErr != nil {
+			return nil, findErr
+		}
+		if later != "" {
+			// A switch that is still unfinished may yet fail, and a failed one
+			// moved nothing. Refuse as any new switch would, and keep this
+			// journal where it is until that one is resolved.
+			if incompletePath, blockErr := blockingSwitchJournalPath(inst.ID, journalPath); blockErr != nil {
+				return nil, blockErr
+			} else if incompletePath != "" {
+				return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", incompletePath)
+			}
+			if _, archiveErr := archiveSwitchJournal(journalPath, journal, "superseded"); archiveErr != nil {
+				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
+			}
+			journal = nil
+		}
+	}
 	// Version-2 request names did not bind StorageTool. Before creating a
 	// version-3 operation (or exporting any current source bytes), find an
 	// exact completed predecessor so the only action is its scoped registry
@@ -243,7 +269,15 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			if legacy.Version == 1 && legacy.State != switchCompleted && legacy.State != switchFailed {
 				return nil, fmt.Errorf("refusing recovery: unsupported uncertain legacy version-1 journal is preserved at %s; it will not be adopted or replayed", legacyPath)
 			}
+			later := ""
+			if legacy.State == switchCompleted {
+				if later, loadErr = laterSwitchJournalPath(inst.ID, legacyPath, legacy); loadErr != nil {
+					return nil, loadErr
+				}
+			}
 			switch {
+			case later != "":
+				// The session has switched since: this one is history.
 			case journalMatchesRequest(legacy, inst, preview, opts):
 				journal, journalPath = legacy, legacyPath
 			case legacy.State != switchCompleted && legacy.State != switchFailed:
@@ -1938,6 +1972,12 @@ func completedSwitchJournalForRecovery(id, exceptPath string, inst *Instance, pr
 			!journalMatchesRequest(journal, inst, preview, opts) {
 			continue
 		}
+		// Once the session has switched since, it is history, not a repair.
+		if later, laterErr := laterSwitchJournalPath(id, path, journal); laterErr != nil {
+			return nil, "", laterErr
+		} else if later != "" {
+			continue
+		}
 		if matched != nil {
 			return nil, "", fmt.Errorf("refusing recovery: multiple compatible completed legacy operations are preserved at %s and %s", matchedPath, path)
 		}
@@ -2034,6 +2074,44 @@ func incompleteSwitchJournalPath(id, exceptPath string) (string, error) {
 	return "", nil
 }
 
+// laterSwitchJournalPath returns a journal of this session that was saved after
+// than and shows the session has switched since, or "". A switch that failed,
+// or that had not stopped or installed anything yet (switchJournalInert), moved
+// nothing, so it doesn't count. Archived journals keep the time they were last
+// saved, so history never counts as later than what superseded it.
+func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string, error) {
+	root, err := runtimeDataPath("harness-switch")
+	if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	prefix := switchOperationID(id) + "-"
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		if path == exceptPath {
+			continue
+		}
+		journal, loadErr := loadSwitchJournal(path)
+		if loadErr != nil {
+			return "", loadErr
+		}
+		if journal == nil || journal.State == switchFailed || switchJournalInert(journal) || !journal.UpdatedAt.After(than.UpdatedAt) {
+			continue
+		}
+		return path, nil
+	}
+	return "", nil
+}
+
 // switchJournalInert reports whether an unfinished journal proves that its
 // switch neither stopped its source nor installed anything. Only a native
 // Claude switch of a session with a Claude ID is trusted to: it saves "staged"
@@ -2090,6 +2168,13 @@ func blockingSwitchJournalPath(id, exceptPath string) (string, error) {
 // fresh attempt. The failure is preserved on disk as history (never deleted)
 // instead of blocking every subsequent retry forever.
 func archiveFailedSwitchJournal(path string, journal *switchJournal) (string, error) {
+	return archiveSwitchJournal(path, journal, "failed")
+}
+
+// archiveSwitchJournal renames a journal out of its request path as history,
+// named for what it was ("failed" or "superseded") and when it was last saved.
+// It is never rewritten or deleted.
+func archiveSwitchJournal(path string, journal *switchJournal, kind string) (string, error) {
 	if journal == nil {
 		return "", nil
 	}
@@ -2103,7 +2188,7 @@ func archiveFailedSwitchJournal(path string, journal *switchJournal) (string, er
 		if n > 0 {
 			suffix = fmt.Sprintf("%s-%d", suffix, n)
 		}
-		archived := base + ".failed-" + suffix + ".json"
+		archived := base + "." + kind + "-" + suffix + ".json"
 		if _, statErr := os.Lstat(archived); statErr == nil {
 			continue
 		} else if !os.IsNotExist(statErr) {
@@ -2115,7 +2200,7 @@ func archiveFailedSwitchJournal(path string, journal *switchJournal) (string, er
 				// to preserve, and the caller can safely start a fresh journal.
 				return "", nil
 			}
-			return "", fmt.Errorf("archive failed switch journal: %w", err)
+			return "", fmt.Errorf("archive %s switch journal: %w", kind, err)
 		}
 		fsyncDir(filepath.Dir(archived))
 		return archived, nil

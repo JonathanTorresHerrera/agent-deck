@@ -28,7 +28,8 @@ import (
 // accepting it in the UI would.
 //
 // If claudeJSONPath does not exist, it is created with the new entry. If it
-// exists but is malformed, an error is returned without touching the file.
+// exists but is malformed, an error is returned without touching the file. If
+// the folder is already trusted, the file is not written at all.
 func PreAcceptClaudeTrust(claudeJSONPath, parentDir string) error {
 	return preAcceptClaudeTrust(claudeJSONPath, parentDir)
 }
@@ -72,6 +73,12 @@ func preAcceptClaudeTrust(claudeJSONPath string, dirs ...string) error {
 		}
 		entry["hasTrustDialogAccepted"] = true
 		projects[dir] = entry
+	}
+	if len(granted) == 0 {
+		// Every folder is already trusted. Running Claude programs write this
+		// file too, and a rewrite would re-serialize their data and could lose a
+		// write they make between our read and ours.
+		return nil
 	}
 	cfg["projects"] = projects
 
