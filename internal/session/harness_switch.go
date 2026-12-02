@@ -210,10 +210,11 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// this request is a new switch and must run as one. A session that goes from
 	// A to B and back asks for A to B again with the first switch's exact
 	// request, because a restart through a switch keeps its start time. Save
-	// times alone can miss that switch back, so a source that changed or is
-	// gone since counts too (switchSourceChangedSince). A source that can't be
-	// read shows neither, and a new switch would save its journal over this
-	// one, so the request is refused.
+	// times alone can miss that switch back, so a source that changed or moved
+	// since counts too (switchSourceChangedSince). One that was deleted doesn't:
+	// the session can't be running on it. A source that can't be read, or that
+	// is gone from an account that can't be searched, shows neither, and a new
+	// switch would save its journal over this one, so the request is refused.
 	if journal != nil && journal.State == switchCompleted {
 		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
 		if findErr != nil {
@@ -221,7 +222,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		}
 		changed := false
 		if later == "" {
-			if changed, findErr = switchSourceChangedSince(journal); findErr != nil {
+			if changed, findErr = switchSourceChangedSince(journal, inst); findErr != nil {
 				return nil, unreadableSwitchSource(journalPath, findErr)
 			}
 		}
@@ -288,7 +289,7 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 					return nil, loadErr
 				}
 				if later == "" {
-					changed, readErr := switchSourceChangedSince(legacy)
+					changed, readErr := switchSourceChangedSince(legacy, inst)
 					moved, unreadable = changed, readErr != nil
 				}
 			}
@@ -1991,15 +1992,15 @@ func completedSwitchJournalForRecovery(id, exceptPath string, inst *Instance, pr
 			continue
 		}
 		// Once the session has switched since, or went back to its source, it
-		// is history, not a repair. One whose source can't be read can't show
-		// that the session didn't, so it isn't used either: a new switch reads
-		// its source before it stops anything.
+		// is history, not a repair. One whose source can't be read, or can't be
+		// looked for, can't show that the session didn't, so it isn't used
+		// either: a new switch reads its source before it stops anything.
 		if later, laterErr := laterSwitchJournalPath(id, path, journal); laterErr != nil {
 			return nil, "", laterErr
 		} else if later != "" {
 			continue
 		}
-		if moved, readErr := switchSourceChangedSince(journal); moved || readErr != nil {
+		if moved, readErr := switchSourceChangedSince(journal, inst); moved || readErr != nil {
 			continue
 		}
 		if matched != nil {
@@ -2136,28 +2137,26 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 	return "", nil
 }
 
-// switchSourceChangedSince reports whether the source transcript a completed
-// journal copied no longer holds the bytes it copied. A switch away from a
-// source leaves it as it was: from then on the session writes the copy at the
-// destination. So a changed source means the session came back to it, which
-// save times can miss: a clock that steps back, as a VM's or WSL's can after
-// sleep, stamps the switch back earlier than the switch it undid.
+// switchSourceChangedSince reports whether the session went back to the source
+// transcript a completed journal copied. A switch away from a source leaves it
+// as it was: from then on the session writes the copy at the destination. So a
+// source that no longer holds the bytes it copied, or that moved, means the
+// session came back to it, which save times can miss: a clock that steps back,
+// as a VM's or WSL's can after sleep, stamps the switch back earlier than the
+// switch it undid.
 //
 // A journal that recorded no source, such as a fresh session's, can't tell, so
-// only the save times decide for it, as before. A source that is gone counts as
-// changed: Claude moves a transcript when a session enters or leaves a
-// worktree, so the conversation may go on from another folder, and standing in
-// would resume an old copy. A new switch looks for its source before it stops
-// anything, and fails and says why if it finds none. Any other read error is
-// returned, since whether the session came back can't be told: the journal must
-// then neither stand in nor be retired.
-func switchSourceChangedSince(j *switchJournal) (bool, error) {
+// only the save times decide for it, as before. A source that is gone is looked
+// for where a new switch would find it (switchSourceMoved). Any other read
+// error is returned, since whether the session came back can't be told: the
+// journal must then neither stand in nor be retired.
+func switchSourceChangedSince(j *switchJournal, inst *Instance) (bool, error) {
 	if j.SourcePath == "" || j.SourceSHA256 == "" {
 		return false, nil
 	}
 	got, err := sha256File(j.SourcePath)
 	if absentPathErr(err) {
-		return true, nil
+		return switchSourceMoved(j, inst)
 	}
 	if err != nil {
 		return false, err
@@ -2165,11 +2164,48 @@ func switchSourceChangedSince(j *switchJournal) (bool, error) {
 	return got != j.SourceSHA256, nil
 }
 
+// switchSourceMoved reports whether the source a completed journal copied,
+// gone from where the journal recorded it, is where a new switch of inst would
+// find it: under its exact name, in the same account. From the switch on, the
+// session runs on the copy, so only a session that came back can have moved its
+// source, as Claude moves a transcript when a session enters or leaves a
+// worktree. The journal is then history, and the new switch takes the source
+// from where it is, or says why it can't. A source found nowhere was deleted,
+// and the session can't be running on it. Its journal still stands in: a new
+// switch would find no source, so the journal is the only repair left. An error
+// means the account can't be searched, so whether the source moved is unknown.
+func switchSourceMoved(j *switchJournal, inst *Instance) (bool, error) {
+	name := filepath.Base(j.SourcePath)
+	if IsCodexCompatible(j.Source.Tool) {
+		// A rollout is <home>/sessions/<yyyy>/<mm>/<dd>/<name>, and a Codex
+		// switch looks in every day folder of its home (exactCodexRolloutMatches).
+		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(j.SourcePath))))
+		found, err := filepath.Glob(filepath.Join(sessions, "*", "*", "*", name))
+		return len(found) > 0, err
+	}
+	// A transcript is <config dir>/projects/<project>/<name>. Like the last step
+	// of locateExactClaudeSource, look in every real project folder, but not
+	// under a multi-repo session's display path, where a copy is a stale
+	// neighbour that a switch never takes.
+	found, _, _, err := scanProjectsForExactTranscript(filepath.Dir(filepath.Dir(j.SourcePath)), name)
+	if err != nil {
+		return false, err
+	}
+	stale := displayProjectKeysToExclude(inst)
+	for _, path := range found {
+		if !stale[filepath.Base(filepath.Dir(path))] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // unreadableSwitchSource refuses a switch whose completed journal recorded a
-// source that is there but can't be read. Nothing is stopped or moved, and the
-// journal stays as it is, for a retry once the source can be read.
+// source that can't be read, or that is gone from an account that can't be
+// searched. Nothing is stopped or moved, and the journal stays as it is, for a
+// retry once the source can be read.
 func unreadableSwitchSource(journalPath string, err error) error {
-	return fmt.Errorf("refusing switch: can't read the source of the completed switch at %s, so whether the session went back to it is unknown; nothing was stopped and that journal is kept: %w", journalPath, err)
+	return fmt.Errorf("refusing switch: can't tell whether the session went back to the source of the completed switch at %s; nothing was stopped and that journal is kept: %w", journalPath, err)
 }
 
 // switchJournalInert reports whether an unfinished journal proves that its
@@ -2572,11 +2608,18 @@ func resultFromCompletedJournal(preview *SwitchPreview, j *switchJournal) *Harne
 	}
 	return nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: j.Source.Tool, NewTool: j.Target.Tool, OldAccount: j.Source.Account, NewAccount: j.Target.Account, FreshSession: fresh, Continuity: map[bool]string{true: "native", false: "transferred"}[IsClaudeCompatible(j.Target.Tool) || IsCodexCompatible(j.Source.Tool) && IsCodexCompatible(j.Target.Tool)], Conversation: conversation, SourceArtifactSHA256: j.SourceSHA256, DestinationPath: j.Destination, DestinationReady: j.DestinationReady, Committed: true, LossDisclosure: append([]string(nil), preview.Fidelity.Exclusions...)}, j.Source, j.Target)
 }
+
+// sha256File hashes a file as it reads it, so a large transcript is never held
+// in memory whole.
 func sha256File(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	defer file.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
