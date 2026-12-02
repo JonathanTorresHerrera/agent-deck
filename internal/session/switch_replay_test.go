@@ -76,14 +76,27 @@ func TestSwitchReplay_ARepeatedSwitchMovesTheNewestConversation(t *testing.T) {
 // one. A later failed switch, or one that had not done anything yet, moved
 // nothing. A later switch that is still unfinished decides nothing yet: the
 // request is refused as any new switch would be, and the completed journal
-// stays where it is, because that switch may still fail.
+// stays where it is, because that switch may still fail. A switch saved
+// before it is how the session got here, so it never counts, not even once it
+// is kept as history.
 func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(t *testing.T) {
 	for name, tc := range map[string]struct {
+		earlier func(*testing.T, *switchLeftoverFixture, *Instance)
 		later   func(*testing.T, *switchLeftoverFixture, *Instance)
 		stands  bool
 		blocked bool
 	}{
 		"nothing later": {stands: true},
+		"a completed switch before it": {stands: true, earlier: func(t *testing.T, f *switchLeftoverFixture, inst *Instance) {
+			seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
+		}},
+		"a switch before it that is kept as history": {stands: true, earlier: func(t *testing.T, f *switchLeftoverFixture, inst *Instance) {
+			path := seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted))
+			journal, err := loadSwitchJournal(path)
+			require.NoError(t, err)
+			_, err = archiveSwitchJournal(path, journal, "superseded")
+			require.NoError(t, err)
+		}},
 		"a failed switch later": {stands: true, later: func(t *testing.T, _ *switchLeftoverFixture, inst *Instance) {
 			seedSwitchJournal(t, inst, "spare", inState(switchFailed))
 		}},
@@ -100,6 +113,9 @@ func TestSwitchReplay_ACompletedJournalStandsInOnlyUntilTheSessionSwitchesAgain(
 		t.Run(name, func(t *testing.T) {
 			f := newSwitchLeftoverFixture(t)
 			inst := f.claude("stands-in", "work") // no transcript, so a new switch is refused at its preflight
+			if tc.earlier != nil {
+				tc.earlier(t, f, inst)
+			}
 			path := seedSwitchJournal(t, inst, "personal", inState(switchCompleted))
 			before := mustReadSwitchFixture(t, path)
 			if tc.later != nil {
