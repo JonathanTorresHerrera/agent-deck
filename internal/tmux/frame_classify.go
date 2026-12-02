@@ -30,14 +30,19 @@ func ClassifyPaneFrame(tool, content string) FrameVerdict {
 	return s.classifyFrame(content)
 }
 
-// classifyFrame is ClassifyPaneFrame for a Session made only to judge frames
-// (PinnedPane.GetStatus builds one with its session's tool and patterns). The
-// detectors write the state GetStatus keeps between calls, so it must never
-// run on a Session in use.
+// classifyFrame is ClassifyPaneFrame for a Session made only to judge frames.
+// The detectors write the state GetStatus keeps between calls, so it must
+// never run on a Session in use.
 func (s *Session) classifyFrame(content string) FrameVerdict {
 	content = s.prepareFrame(StripANSI(content))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.frameVerdictLocked(content)
+}
+
+// frameVerdictLocked is classifyFrame for a prepared frame.
+// MUST be called with s.mu held.
+func (s *Session) frameVerdictLocked(content string) FrameVerdict {
 	// markBackgroundWorkActiveLocked needs the tracker, and an open Claude menu
 	// returns from the busy check before anything else creates it.
 	s.ensureStateTrackerLocked()
@@ -59,22 +64,48 @@ func (s *Session) classifyFrame(content string) FrameVerdict {
 	return FrameUnknown
 }
 
-// judgeFrame is the status of one frame, with no history: "idle" when the
-// frame carries no cue.
+// judgeFrame is the status of one frame of a pane that is read again and
+// again, as GetStatus reads a frame it captures: "active", "error", "waiting",
+// or "idle" when the frame carries no cue. It keeps what GetStatus keeps
+// between calls. A spinner seen within its grace period still counts
+// (hasBusyIndicator), and a prompt that comes right after work is held active
+// for a couple of calls (shouldHoldActiveOnPromptLocked), so a frame between
+// two tool calls doesn't read as the end of the turn. A PinnedPane keeps one
+// such Session for its status. Like classifyFrame, it must never run on a
+// Session in use.
 func (s *Session) judgeFrame(content string) string {
-	switch s.classifyFrame(content) {
-	case FrameActive:
+	content = s.prepareFrame(StripANSI(content))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	verdict := s.frameVerdictLocked(content)
+	if verdict == FrameWaiting && s.shouldHoldActiveOnPromptLocked() {
 		return "active"
-	case FrameError:
-		return "error"
-	case FrameWaiting:
-		return "waiting"
 	}
-	return "idle"
+	s.resetPromptNoBusyHoldLocked()
+	switch verdict {
+	case FrameActive:
+		s.lastStableStatus = "active"
+	case FrameError:
+		s.lastStableStatus = "error"
+	case FrameWaiting:
+		s.lastStableStatus = "waiting"
+	default:
+		s.lastStableStatus = "idle"
+	}
+	return s.lastStableStatus
 }
 
-// markWorking records nothing.
-func (s *Session) markWorking() {}
+// markWorking records work seen outside the frame, in the pane's title, as
+// GetStatus records it: the spinner's grace and the hold on the next prompt
+// run from here.
+func (s *Session) markWorking() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureStateTrackerLocked()
+	s.stateTracker.spinnerTracker.MarkBusy()
+	s.resetPromptNoBusyHoldLocked()
+	s.lastStableStatus = "active"
+}
 
 // prepareFrame is the per-tool normalisation GetStatus applies to a captured
 // (ANSI-stripped) frame before any window-bounded detector looks at it.

@@ -191,6 +191,11 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 	// Reclassify one settled frame without modifying the composer.
 	time.Sleep(saveReconfirmDelay)
 	raw, err := t.CapturePaneFresh()
+	if err == nil && tmux.ClaudeTrustPromptOpen(raw) {
+		// The prompt can be up by now. Its "> No, exit" row would pass as no
+		// composer at all.
+		return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
+	}
 	if err == nil && composerProvenanceFree(raw, strip) {
 		return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 	}

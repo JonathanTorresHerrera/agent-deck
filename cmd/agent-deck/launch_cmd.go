@@ -108,7 +108,9 @@ func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
 		composerPasteFreeBeforeSend: pasteFreeBeforeSend,
 	})
 	if err == nil {
-		_ = verifyPromptConsumedAfterLaunchAttributed(
+		// A trust prompt the check saw stops the message here, even if it
+		// is gone by the time trustPromptStopNow looks again.
+		err = verifyPromptConsumedAfterLaunchAttributed(
 			target, message, pasteFreeBeforeSend,
 			10*time.Second, 250*time.Millisecond,
 			os.Stderr,

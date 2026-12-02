@@ -14381,7 +14381,9 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 		switch {
 		case tmux.ClaudeTrustPromptOpen(content):
 			// The prompt came up after the text was typed. Enter would answer
-			// it, and it is no cleared composer: press nothing, confirm nothing.
+			// it, and it is no cleared composer: press nothing, and say that
+			// the prompt stopped the message.
+			return tmux.ErrClaudeTrustPromptAfterText
 		case send.HasUnsentComposerPrompt(content, msg):
 			// Introspectable composer still holds the message: the trailing
 			// Enter was swallowed, so re-press it. Surface a tmux rejection

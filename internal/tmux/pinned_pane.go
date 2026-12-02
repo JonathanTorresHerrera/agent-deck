@@ -23,11 +23,12 @@ var ErrAgentPaneUnconfirmed = errors.New("can't confirm the session's Claude pan
 type PinnedPane struct {
 	*Session
 	target string
-	// tool and patterns are what the Session's status reads a screen with,
-	// taken when the send began, so the pinned status reads its pane the way
-	// GetStatus would.
-	tool     string
-	patterns *ResolvedPatterns
+	// judge reads the pane's screens for the pinned status: a Session made
+	// only for that, with the tool and patterns the Session's status reads a
+	// screen with, taken when the send began. It keeps what GetStatus keeps
+	// between calls for as long as the pin, so the pinned status reads its
+	// pane the way GetStatus would.
+	judge *Session
 }
 
 // SendPinner is a pane that a send can be pinned to. *Session and *PinnedPane
@@ -54,10 +55,13 @@ func (s *Session) PinForSend() (*PinnedPane, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &PinnedPane{
-		Session:  s,
-		target:   paneID,
-		tool:     inferToolFromSessionFields(s.detectedTool, s.customToolName, s.Command),
-		patterns: s.resolvedPatterns,
+		Session: s,
+		target:  paneID,
+		judge: &Session{
+			DisplayName:      s.DisplayName,
+			detectedTool:     inferToolFromSessionFields(s.detectedTool, s.customToolName, s.Command),
+			resolvedPatterns: s.resolvedPatterns,
+		},
 	}, nil
 }
 
@@ -164,11 +168,12 @@ func (p *PinnedPane) SendCtrlC() error {
 
 // GetStatus judges the pane alone: "inactive" once it has exited or is gone,
 // "active" while its title shows Claude's working spinner, otherwise what its
-// own screen shows now ("active", "error", "waiting", or "idle" when the
-// screen carries no cue). The Session's status reads the session's active
-// pane, with history kept across calls, so it can describe a pane other than
-// the one the send types into. This one keeps no history and never reports
-// "starting". Without a pin it is the Session's status.
+// own screen shows ("active", "error", "waiting", or "idle" when the screen
+// carries no cue), read with the history kept across this pin's calls, as the
+// Session's status keeps it (see judgeFrame). The Session's status reads the
+// session's active pane, so it can describe a pane other than the one the
+// send types into. This one never reports "starting". Without a pin it is the
+// Session's status.
 func (p *PinnedPane) GetStatus() (string, error) {
 	if p.target == p.Name {
 		return p.Session.GetStatus()
@@ -188,6 +193,7 @@ func (p *PinnedPane) GetStatus() (string, error) {
 	// The Session's status reads the title first too: the screen alone can
 	// miss a turn in progress.
 	if AnalyzePaneTitle(title, "") == TitleStateWorking {
+		p.judge.markWorking()
 		return "active", nil
 	}
 	content, err := p.capturePaneFreshFrom(p.target)
@@ -197,14 +203,5 @@ func (p *PinnedPane) GetStatus() (string, error) {
 		}
 		return "", err
 	}
-	frame := &Session{DisplayName: p.DisplayName, detectedTool: p.tool, resolvedPatterns: p.patterns}
-	switch frame.classifyFrame(content) {
-	case FrameActive:
-		return "active", nil
-	case FrameError:
-		return "error", nil
-	case FrameWaiting:
-		return "waiting", nil
-	}
-	return "idle", nil
+	return p.judge.judgeFrame(content), nil
 }

@@ -56,8 +56,10 @@ const (
 //  3. Poll again for up to maxWait.
 //  4. If still unconsumed, emit a warning to `warn` and return.
 //
-// Never returns an error — this is best-effort verification layered on top
-// of the existing --no-wait contract.
+// This is best-effort verification layered on top of the existing --no-wait
+// contract, so it returns an error for one outcome only: Claude's folder-trust
+// prompt, which stopped the message (tmux.ErrClaudeTrustPromptAfterText).
+// Every other outcome is a warning.
 func verifyPromptConsumedAfterLaunch(
 	target sendRetryTarget,
 	message string,
@@ -98,7 +100,7 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		return nil
 	case promptAtTrustPrompt:
 		warnTrustPrompt(warn)
-		return nil
+		return tmux.ErrClaudeTrustPromptAfterText
 	}
 	// The retry types the message and presses Enter, so it submits whatever
 	// the composer holds at that moment. If that is content agent-deck cannot
@@ -110,7 +112,7 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	if capture.OK && tmux.ClaudeTrustPromptOpen(capture.Raw) {
 		// The check below would blame the composer.
 		warnTrustPrompt(warn)
-		return nil
+		return tmux.ErrClaudeTrustPromptAfterText
 	}
 	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
 		if warn != nil {
@@ -138,7 +140,7 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		return nil
 	case promptAtTrustPrompt:
 		warnTrustPrompt(warn)
-		return nil
+		return tmux.ErrClaudeTrustPromptAfterText
 	}
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt may not have been consumed by claude after retry; session may still be on the welcome screen")
