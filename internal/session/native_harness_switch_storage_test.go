@@ -75,9 +75,10 @@ config_dir = "~/.claude-spare"
 	require.Equal(t, "personal", stored[0].Account)
 }
 
-// A completed journal can be retried after the native source artifact is no
-// longer available. Recovery must return only the bound storage mutation and
-// must not restart, stop, or freshly export the old source.
+// A completed journal that recorded no source transcript can be retried after
+// the native source artifact is no longer available. Recovery must return only
+// the bound storage mutation and must not restart, stop, or freshly export the
+// old source. One that did record its source, and finds it gone, is history.
 func TestSwitchAccountCompletedJournalRepairsOnlyStorageBeforeFreshExport(t *testing.T) {
 	home := withTempAgentDeckHome(t, `
 [profiles.personal.claude]
