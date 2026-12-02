@@ -9,3 +9,6 @@
 # when the test fails. It only labels the row "known flake" in the job summary
 # so a retry is an informed decision rather than a blind re-push. Remove an
 # entry as soon as the flake is fixed.
+
+# Fails intermittently on CI across unrelated branches since 2026-12-01; a retry usually passes.
+internal/tmux TestDiscoverAllTmuxSessions_WorkDirWithColonSurvives
