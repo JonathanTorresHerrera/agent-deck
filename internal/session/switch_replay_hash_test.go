@@ -438,8 +438,10 @@ func TestSwitchStandInSourceHash_AJournalWithoutItsSourceStandsInAsBefore(t *tes
 }
 
 // A Codex switch's completed journal follows the same rule. A Codex switch
-// finds a rollout by its name in any day folder of its home
-// (exactCodexRolloutMatches), so a gone one is looked for there.
+// finds a rollout by its session ID in any day folder of its home
+// (exactCodexRolloutMatches), so a gone one is looked for the same way: another
+// or renamed rollout with the session's ID means it moved. A journal that
+// recorded no ID, which no build writes, is looked for by the name it recorded.
 func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 	t.Run("changed", func(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
@@ -473,6 +475,36 @@ func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, string(mustReadSwitchFixture(t, moved)), string(mustReadSwitchFixture(t, result.DestinationPath)),
 			"the new switch takes the rollout from where it is")
+		requireKeptAsHistory(t, journalPath, journal)
+	})
+	t.Run("another rollout with its ID", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, _ := codexSwitchThenLoseTheRecord(t, f, "codex-another", "")
+		journal, stops := mustReadSwitchFixture(t, journalPath), f.stops
+		another := filepath.Join(filepath.Dir(rollout), "rollout-20261202-"+inst.CodexSessionID+".jsonl")
+		require.NoError(t, os.Rename(rollout, another))
+
+		result, err := switchCodexToWork(f, inst)
+		require.NoError(t, err)
+		require.Equal(t, stops+1, f.stops, "the journal is history, so a new switch stops its source")
+		require.Equal(t, string(mustReadSwitchFixture(t, another)), string(mustReadSwitchFixture(t, result.DestinationPath)),
+			"the new switch takes the rollout with the session's ID")
+		requireKeptAsHistory(t, journalPath, journal)
+	})
+	t.Run("elsewhere in its home, with no ID recorded", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, _ := codexSwitchThenLoseTheRecord(t, f, "codex-no-id", "")
+		editSavedSwitchJournal(t, journalPath, func(j *switchJournal) { j.Source.CodexID = "" })
+		journal := mustReadSwitchFixture(t, journalPath)
+		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(rollout))))
+		moved := filepath.Join(sessions, "2026", "11", "30", filepath.Base(rollout))
+		require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o700))
+		require.NoError(t, os.Rename(rollout, moved))
+
+		result, err := switchCodexToWork(f, inst)
+		require.NoError(t, err)
+		require.Equal(t, string(mustReadSwitchFixture(t, moved)), string(mustReadSwitchFixture(t, result.DestinationPath)),
+			"the name the journal recorded is found where it is now")
 		requireKeptAsHistory(t, journalPath, journal)
 	})
 }

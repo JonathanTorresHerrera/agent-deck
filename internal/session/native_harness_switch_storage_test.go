@@ -78,7 +78,9 @@ config_dir = "~/.claude-spare"
 // A completed journal that recorded no source transcript can be retried after
 // the native source artifact is no longer available. Recovery must return only
 // the bound storage mutation and must not restart, stop, or freshly export the
-// old source. One that did record its source, and finds it gone, is history.
+// old source. One that did record its source, and finds it gone, stands in the
+// same way while the source is nowhere in its account, and is history once the
+// source is found elsewhere (switch_replay_hash_test.go).
 func TestSwitchAccountCompletedJournalRepairsOnlyStorageBeforeFreshExport(t *testing.T) {
 	home := withTempAgentDeckHome(t, `
 [profiles.personal.claude]
