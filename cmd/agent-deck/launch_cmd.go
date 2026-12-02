@@ -66,9 +66,17 @@ var launchStartWithMessage = (*session.Instance).StartWithMessage
 var afterLaunchMessageStopped = func() {}
 
 // launchMessageStopped runs as soon as a launch knows that its message was
-// stopped. The keyed record is still written when the launch exits; this
-// only marks the moment.
+// stopped. A keyed launch records that at once: its session row exists
+// already, and a retry with the same key can come before this launch has
+// waited for Claude's session ID and saved the session again. That retry must
+// fail as this launch does (replayKeyedLaunch). The later saves keep the
+// record. If it can't be written, the launch still fails.
 func launchMessageStopped(storage *session.Storage, id, launchKey string) {
+	if launchKey != "" {
+		if err := storage.SaveLaunchMessageStatus(id, session.LaunchMessageNotSent); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not record that the message was not sent, so a retry with the same key may report this launch as done: %v\n", err)
+		}
+	}
 	afterLaunchMessageStopped()
 }
 
@@ -1115,13 +1123,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 
 	if messageErr != nil {
 		jsonData["message_pending"] = false
-		// A retry with the same key must fail as this launch does
-		// (replayKeyedLaunch). If this can't be recorded, the launch still fails.
-		if launchKey != "" {
-			if err := storage.SaveLaunchMessageStatus(newInstance.ID, session.LaunchMessageNotSent); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: could not record that the message was not sent, so a retry with the same key may report this launch as done: %v\n", err)
-			}
-		}
+		// launchMessageStopped already recorded it for a keyed retry.
 		exitMessageNotSent(out, storage.Profile(), newInstance.ID, newInstance.Title,
 			messageNotSentJSON(jsonData, messageErr), messageErr)
 	}
