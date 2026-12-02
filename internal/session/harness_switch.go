@@ -209,13 +209,23 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// update is missing. A switch saved after it means the session has moved, so
 	// this request is a new switch and must run as one. A session that goes from
 	// A to B and back asks for A to B again with the first switch's exact
-	// request, because a restart through a switch keeps its start time.
+	// request, because a restart through a switch keeps its start time. Save
+	// times alone can miss that switch back, so a source that changed or is
+	// gone since counts too (switchSourceChangedSince). A source that can't be
+	// read shows neither, and a new switch would save its journal over this
+	// one, so the request is refused.
 	if journal != nil && journal.State == switchCompleted {
 		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
 		if findErr != nil {
 			return nil, findErr
 		}
-		if later != "" {
+		changed := false
+		if later == "" {
+			if changed, findErr = switchSourceChangedSince(journal); findErr != nil {
+				return nil, unreadableSwitchSource(journalPath, findErr)
+			}
+		}
+		if later != "" || changed {
 			// A switch that is still unfinished may yet fail, and a failed one
 			// moved nothing. Refuse as any new switch would, and keep this
 			// journal where it is until that one is resolved.
@@ -225,6 +235,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", incompletePath)
 			}
 			if _, archiveErr := archiveSwitchJournal(journalPath, journal, "superseded"); archiveErr != nil {
+				if changed {
+					return nil, fmt.Errorf("refusing switch: the source %s changed or is gone since the completed switch at %s, and keeping that one as history failed: %w", journal.SourcePath, journalPath, archiveErr)
+				}
 				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
 			}
 			journal = nil
@@ -269,15 +282,24 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			if legacy.Version == 1 && legacy.State != switchCompleted && legacy.State != switchFailed {
 				return nil, fmt.Errorf("refusing recovery: unsupported uncertain legacy version-1 journal is preserved at %s; it will not be adopted or replayed", legacyPath)
 			}
-			later := ""
+			later, moved, unreadable := "", false, false
 			if legacy.State == switchCompleted {
 				if later, loadErr = laterSwitchJournalPath(inst.ID, legacyPath, legacy); loadErr != nil {
 					return nil, loadErr
+				}
+				if later == "" {
+					changed, readErr := switchSourceChangedSince(legacy)
+					moved, unreadable = changed, readErr != nil
 				}
 			}
 			switch {
 			case later != "":
 				// The session has switched since: this one is history.
+			case moved:
+				// The session went back to its source since: history as well.
+			case unreadable:
+				// It can't show that the session didn't, so it isn't used, as in
+				// the version-2 scan. The new switch reads its source first.
 			case journalMatchesRequest(legacy, inst, preview, opts):
 				journal, journalPath = legacy, legacyPath
 			case legacy.State != switchCompleted && legacy.State != switchFailed:
@@ -1968,10 +1990,16 @@ func completedSwitchJournalForRecovery(id, exceptPath string, inst *Instance, pr
 			!journalMatchesRequest(journal, inst, preview, opts) {
 			continue
 		}
-		// Once the session has switched since, it is history, not a repair.
+		// Once the session has switched since, or went back to its source, it
+		// is history, not a repair. One whose source can't be read can't show
+		// that the session didn't, so it isn't used either: a new switch reads
+		// its source before it stops anything.
 		if later, laterErr := laterSwitchJournalPath(id, path, journal); laterErr != nil {
 			return nil, "", laterErr
 		} else if later != "" {
+			continue
+		}
+		if moved, readErr := switchSourceChangedSince(journal); moved || readErr != nil {
 			continue
 		}
 		if matched != nil {
@@ -2106,6 +2134,42 @@ func laterSwitchJournalPath(id, exceptPath string, than *switchJournal) (string,
 		return path, nil
 	}
 	return "", nil
+}
+
+// switchSourceChangedSince reports whether the source transcript a completed
+// journal copied no longer holds the bytes it copied. A switch away from a
+// source leaves it as it was: from then on the session writes the copy at the
+// destination. So a changed source means the session came back to it, which
+// save times can miss: a clock that steps back, as a VM's or WSL's can after
+// sleep, stamps the switch back earlier than the switch it undid.
+//
+// A journal that recorded no source, such as a fresh session's, can't tell, so
+// only the save times decide for it, as before. A source that is gone counts as
+// changed: Claude moves a transcript when a session enters or leaves a
+// worktree, so the conversation may go on from another folder, and standing in
+// would resume an old copy. A new switch looks for its source before it stops
+// anything, and fails and says why if it finds none. Any other read error is
+// returned, since whether the session came back can't be told: the journal must
+// then neither stand in nor be retired.
+func switchSourceChangedSince(j *switchJournal) (bool, error) {
+	if j.SourcePath == "" || j.SourceSHA256 == "" {
+		return false, nil
+	}
+	got, err := sha256File(j.SourcePath)
+	if absentPathErr(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return got != j.SourceSHA256, nil
+}
+
+// unreadableSwitchSource refuses a switch whose completed journal recorded a
+// source that is there but can't be read. Nothing is stopped or moved, and the
+// journal stays as it is, for a retry once the source can be read.
+func unreadableSwitchSource(journalPath string, err error) error {
+	return fmt.Errorf("refusing switch: can't read the source of the completed switch at %s, so whether the session went back to it is unknown; nothing was stopped and that journal is kept: %w", journalPath, err)
 }
 
 // switchJournalInert reports whether an unfinished journal proves that its
