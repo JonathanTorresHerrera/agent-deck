@@ -69,6 +69,7 @@ func TestClaudeInWorktree_TheNewestRecordCounts(t *testing.T) {
 		{"a half-written line that is no record", leftWorktree + `{"type":"progress","da`, false, ""},
 		{"a finished line that doesn't parse is skipped", inWorktreeRecord + `{"type":"worktree-state","worktreeSession":{` + "\n", true, ""},
 		{"a record longer than the buffer is no record", leftWorktree + longWorktreeRecord + "\n", false, ""},
+		{"a long line whose last part is a record", leftWorktree + strings.Repeat(" ", worktreeLineMax) + inWorktreeRecord, false, ""},
 		{"a message that quotes a record", leftWorktree + message(inWorktreeRecord), false, ""},
 		{"a record inside another one", leftWorktree + `{"type":"progress","data":` + strings.TrimSpace(inWorktreeRecord) + "}\n", false, ""},
 		{"another kind of record", leftWorktree + `{"type":"progress","about":"worktree-state","worktreeSession":{"worktreePath":"/repo/w"}}` + "\n", false, ""},
@@ -355,8 +356,13 @@ func TestSwitchWorktree_ThePreflightRemembersAndTheStopTakesIt(t *testing.T) {
 
 	_, err := provenClaudeSource(s.inst)
 	require.NoError(t, err)
-	_, ok := worktreeScans.Load(s.inst.ID)
+	entry, ok := worktreeScans.Load(s.inst.ID)
 	require.True(t, ok, "the preflight scan is remembered for the stop")
+	info, err := os.Stat(s.source)
+	require.NoError(t, err)
+	remembered := entry.(worktreeScan)
+	require.True(t, os.SameFile(remembered.info, info), "it is the file the stop will read")
+	require.Equal(t, info.Size(), remembered.offset, "it is where the preflight stopped, so the stop reads only what is added after it")
 
 	fastSwitchClock(t)
 	pane := &scriptedSwitchPane{frames: []string{claudeSwitchFrame("a draft"), claudeSwitchFrame("")}}
@@ -379,9 +385,12 @@ func TestSwitchWorktree_TheStopTrustsOnlyTheSameFileUpToTheOffset(t *testing.T) 
 		}, false},
 		{"the same file, with the offset before the record", func(t *testing.T, s stagingSwitch) { scanEntry(t, s, 0) }, true},
 		{"another file", func(t *testing.T, s stagingSwitch) {
-			info, err := os.Stat(writeWorktreeTranscript(t, "x"))
+			other, err := os.Stat(writeWorktreeTranscript(t, "x"))
 			require.NoError(t, err)
-			worktreeScans.Store(s.inst.ID, worktreeScan{info: info, offset: 1 << 20})
+			source, err := os.Stat(s.source)
+			require.NoError(t, err)
+			// The offset is not past the end of the source, so only the file decides.
+			worktreeScans.Store(s.inst.ID, worktreeScan{info: other, offset: source.Size()})
 			t.Cleanup(func() { worktreeScans.Delete(s.inst.ID) })
 		}, true},
 		{"a file that is shorter than the offset", func(t *testing.T, s stagingSwitch) {
