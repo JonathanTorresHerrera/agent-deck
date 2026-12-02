@@ -471,6 +471,7 @@ func handleMCPAttach(profile string, args []string) {
 
 	// Restart if requested
 	restarted := false
+	var continueErr error
 	if *restart && inst.SupportsMCPAgentRestart() {
 		if err := inst.Restart(); err != nil {
 			// Don't fail the whole operation, just warn
@@ -483,7 +484,7 @@ func handleMCPAttach(profile string, args []string) {
 			time.Sleep(2 * time.Second)
 			if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil && inst.Tool != "cursor" {
 				// Cursor restart already resumes the agent session.
-				_ = tmuxSess.SendKeysAndEnter("continue")
+				continueErr = tmuxSess.SendKeysAndEnter("continue")
 			}
 		}
 	}
@@ -494,8 +495,10 @@ func handleMCPAttach(profile string, args []string) {
 	// so writing that snapshot back would overwrite whatever another process
 	// changed meanwhile. All that is left is to report the outcome honestly.
 	outcome := restartOutcomeFor(inst, restarted)
+	outcome.ContinueErr = continueErr
 	if !*jsonOutput {
 		outcome.warn(os.Stderr)
+		outcome.warnContinue(os.Stderr)
 	}
 
 	// Output result
@@ -512,6 +515,7 @@ func handleMCPAttach(profile string, args []string) {
 		message := fmt.Sprintf("Attached %s to %s (%s)", mcpName, inst.Title, scope)
 		out.Success(outcome.describe(message), nil)
 	}
+	journalTrustPromptStop(profile, inst.ID, outcome.ContinueErr)
 }
 
 // handleMCPDetach detaches an MCP from a session
@@ -644,6 +648,7 @@ func handleMCPDetach(profile string, args []string) {
 
 	// Restart if requested
 	restarted := false
+	var continueErr error
 	if *restart && inst.SupportsMCPAgentRestart() {
 		if err := inst.Restart(); err != nil {
 			// Don't fail the whole operation, just warn
@@ -656,7 +661,7 @@ func handleMCPDetach(profile string, args []string) {
 			time.Sleep(2 * time.Second)
 			if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil && inst.Tool != "cursor" {
 				// Cursor restart already resumes the agent session.
-				_ = tmuxSess.SendKeysAndEnter("continue")
+				continueErr = tmuxSess.SendKeysAndEnter("continue")
 			}
 		}
 	}
@@ -664,8 +669,10 @@ func handleMCPDetach(profile string, args []string) {
 	// See handleMCPAttach: the new tmux name is recorded at the restart
 	// chokepoint, not by writing this command's stale snapshot back.
 	outcome := restartOutcomeFor(inst, restarted)
+	outcome.ContinueErr = continueErr
 	if !*jsonOutput {
 		outcome.warn(os.Stderr)
+		outcome.warnContinue(os.Stderr)
 	}
 
 	// Output result
@@ -682,6 +689,7 @@ func handleMCPDetach(profile string, args []string) {
 		message := fmt.Sprintf("Detached %s from %s (%s)", mcpName, inst.Title, scope)
 		out.Success(outcome.describe(message), nil)
 	}
+	journalTrustPromptStop(profile, inst.ID, outcome.ContinueErr)
 }
 
 // handleMCPServer handles mcp server subcommands (start/stop/status)

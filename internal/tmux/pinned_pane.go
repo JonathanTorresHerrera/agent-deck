@@ -1,16 +1,33 @@
 package tmux
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+)
 
 // ErrAgentPaneUnconfirmed refuses a send to a Claude-compatible session when
 // tmux can't confirm the pane Claude runs in: the first pane of the session's
 // first window, still alive. Nothing was typed, so the send is safe to repeat.
+// The error returned wraps it with the reason. Its text doesn't say that the
+// message was not sent, because every caller already says so.
 var ErrAgentPaneUnconfirmed = errors.New("can't confirm the session's Claude pane")
 
-// PinnedPane is a Session during one send. Stub until the send guard lands:
-// nothing is pinned, so everything is still the Session's.
+// PinnedPane is a Session during one send. For a Claude-compatible tool it is
+// pinned to Claude's pane, confirmed when the send began: everything the send
+// types and everything it reads, the status included, uses that pane and no
+// other, so a window or pane that a person opens or focuses meanwhile can't
+// make the send check one pane and type into another. For other tools nothing
+// is pinned (see PinForSend). Everything else is still the Session's.
 type PinnedPane struct {
 	*Session
+	target string
+	// tool and patterns are what the Session's status reads a screen with,
+	// taken when the send began, so the pinned status reads its pane the way
+	// GetStatus would.
+	tool     string
+	patterns *ResolvedPatterns
 }
 
 // SendPinner is a pane that a send can be pinned to. *Session and *PinnedPane
@@ -19,11 +36,175 @@ type SendPinner interface {
 	PinForSend() (*PinnedPane, error)
 }
 
-// PinForSend starts a send. Stub until the send guard lands: it pins nothing
-// and never refuses, so the send uses the session's active pane at each step.
+// PinForSend starts a send. For a Claude-compatible tool (the trust-prompt
+// guard is on) it asks tmux once for Claude's pane, the first pane of the
+// session's first window, and pins the send to it. If tmux fails, names no
+// pane, or reports that pane dead, it returns an error wrapping
+// ErrAgentPaneUnconfirmed instead, and the send must stop there: nothing has
+// been typed. For other tools it never fails and pins nothing, so the send uses
+// the session's active pane at each step, as before.
 func (s *Session) PinForSend() (*PinnedPane, error) {
-	return &PinnedPane{Session: s}, nil
+	if !s.claudeTrustGuard.Load() {
+		return &PinnedPane{Session: s, target: s.Name}, nil
+	}
+	paneID, err := s.firstLivePane(s.primaryWindowTarget())
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &PinnedPane{
+		Session:  s,
+		target:   paneID,
+		tool:     inferToolFromSessionFields(s.detectedTool, s.customToolName, s.Command),
+		patterns: s.resolvedPatterns,
+	}, nil
+}
+
+// sendTarget is where a text send made on the Session itself goes: Claude's
+// pane for a Claude-compatible tool, confirmed for this send alone, or the
+// session's active pane for any other tool.
+func (s *Session) sendTarget() (string, error) {
+	if !s.claudeTrustGuard.Load() {
+		return s.Name, nil
+	}
+	return s.firstLivePane(s.primaryWindowTarget())
+}
+
+// firstLivePane returns the ID of the first pane of window, from one tmux call
+// on the session's socket. If tmux fails, lists no pane, or that pane is dead,
+// it returns an error wrapping ErrAgentPaneUnconfirmed.
+func (s *Session) firstLivePane(window string) (string, error) {
+	out, err := s.runBoundedOutput("list-panes", "-t", window, "-F", tmuxFmt("#{pane_id}", "#{pane_dead}"))
+	if err != nil {
+		return "", fmt.Errorf("%w: tmux list-panes -t %s failed: %s", ErrAgentPaneUnconfirmed, window, tmuxErrorText(err))
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	paneID, dead, _ := strings.Cut(strings.TrimSpace(first), tmuxFieldSep)
+	if !strings.HasPrefix(paneID, "%") {
+		return "", fmt.Errorf("%w: tmux listed no pane in %s", ErrAgentPaneUnconfirmed, window)
+	}
+	if dead == "1" {
+		return "", fmt.Errorf("%w: pane %s of %s has exited", ErrAgentPaneUnconfirmed, paneID, window)
+	}
+	return paneID, nil
+}
+
+// tmuxErrorText is tmux's own message for err, which exec keeps in the
+// error's Stderr rather than in its text.
+func tmuxErrorText(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+			return msg
+		}
+	}
+	return err.Error()
+}
+
+// pinPane returns the ID of the pane target stands for now. It returns target
+// unchanged if that is already a pane ID, or if tmux can't say. Sends to other
+// tools use it for payloads large enough to need the transport probe (issue
+// #1793); a send to Claude is pinned by PinForSend or sendTarget instead, and
+// refused when its pane can't be confirmed.
+func (s *Session) pinPane(target string) string {
+	if strings.HasPrefix(target, "%") {
+		return target
+	}
+	if paneID, err := s.resolvePaneID(target); err == nil && paneID != "" {
+		return paneID
+	}
+	return target
 }
 
 // PinForSend returns p: a send that is already pinned stays on its pane.
 func (p *PinnedPane) PinForSend() (*PinnedPane, error) { return p, nil }
+
+func (p *PinnedPane) CapturePaneFresh() (string, error) {
+	return p.capturePaneFreshFrom(p.target)
+}
+
+func (p *PinnedPane) CaptureHistoryLines(n int) (string, error) {
+	return p.captureHistoryLinesFrom(p.target, n)
+}
+
+func (p *PinnedPane) PaneLineCapacity() (int, bool) {
+	return p.paneLineCapacityOf(p.target)
+}
+
+func (p *PinnedPane) SendKeysAndEnter(keys string) error {
+	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, nil, nil)
+}
+
+func (p *PinnedPane) SendKeysAndEnterChecked(keys string, capture func() (string, error), check PostPasteCheck) error {
+	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, capture, check)
+}
+
+func (p *PinnedPane) SendKeysChunked(content string) error {
+	return p.sendTextOnlyToTarget(p.target, content)
+}
+
+// SendEnter presses Enter in the pane. At Claude's folder-trust prompt it
+// presses nothing at all, not even the Escape that puts a vim-mode composer in
+// insert mode, and returns ErrClaudeTrustPrompt: either key would answer the
+// prompt.
+func (p *PinnedPane) SendEnter() error {
+	if err := p.refuseAtClaudeTrustPrompt(p.target); err != nil {
+		return err
+	}
+	p.ensureInsertModeOnTarget(p.target)
+	return p.sendEnterRawToTarget(p.target)
+}
+
+// SendCtrlC sends Ctrl+C to the pane.
+func (p *PinnedPane) SendCtrlC() error {
+	p.invalidateCache()
+	return runSendKeysBounded(p.tmuxCmd("send-keys", "-t", p.target, "C-c"))
+}
+
+// GetStatus judges the pane alone: "inactive" once it has exited or is gone,
+// "active" while its title shows Claude's working spinner, otherwise what its
+// own screen shows now ("active", "error", "waiting", or "idle" when the
+// screen carries no cue). The Session's status reads the session's active
+// pane, with history kept across calls, so it can describe a pane other than
+// the one the send types into. This one keeps no history and never reports
+// "starting". Without a pin it is the Session's status.
+func (p *PinnedPane) GetStatus() (string, error) {
+	if p.target == p.Name {
+		return p.Session.GetStatus()
+	}
+	out, err := p.runBoundedOutput("display-message", "-t", p.target, "-p", tmuxFmt("#{pane_dead}", "#{pane_title}"))
+	if err != nil {
+		if captureGoneFromErr(err) {
+			return "inactive", nil
+		}
+		return "", fmt.Errorf("failed to read pane %s: %w", p.target, err)
+	}
+	// The title is free text, so it comes last and keeps any separator in it.
+	dead, title, _ := strings.Cut(strings.TrimSpace(string(out)), tmuxFieldSep)
+	if dead == "1" {
+		return "inactive", nil
+	}
+	// The Session's status reads the title first too: the screen alone can
+	// miss a turn in progress.
+	if AnalyzePaneTitle(title, "") == TitleStateWorking {
+		return "active", nil
+	}
+	content, err := p.capturePaneFreshFrom(p.target)
+	if err != nil {
+		if errors.Is(err, ErrCaptureGone) {
+			return "inactive", nil
+		}
+		return "", err
+	}
+	frame := &Session{DisplayName: p.DisplayName, detectedTool: p.tool, resolvedPatterns: p.patterns}
+	switch frame.classifyFrame(content) {
+	case FrameActive:
+		return "active", nil
+	case FrameError:
+		return "error", nil
+	case FrameWaiting:
+		return "waiting", nil
+	}
+	return "idle", nil
+}

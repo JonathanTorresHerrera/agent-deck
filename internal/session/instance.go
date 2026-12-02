@@ -296,8 +296,10 @@ type Instance struct {
 	// it, not against row fields that legitimately change after creation.
 	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
 	// LaunchMessageStatus is LaunchMessageNotSent when this keyed launch's
-	// initial message was stopped. Stub until the send guard lands: it is never
-	// set or loaded.
+	// initial message was stopped (Claude's folder-trust prompt, or a Claude
+	// pane that could not be confirmed), and empty otherwise.
+	// Only Storage.SaveLaunchMessageStatus writes it, so a full save from an
+	// older snapshot can't drop it (launch_idempotency.go).
 	LaunchMessageStatus string `json:"launch_message_status,omitempty"`
 	// claudeSessionIDsFromDiskScan records every conversation id this
 	// instance ever obtained from an mtime-based DISK SCAN rather than from a
@@ -4862,6 +4864,10 @@ func (i *Instance) loadCustomPatternsFromConfig() {
 	if i.tmuxSession == nil {
 		return
 	}
+	// Loading an instance, starting it and recreating its tmux session all come
+	// through here, and an in-place respawn keeps its tmux session. So this is
+	// where that session learns whether its tool can show Claude's trust prompt.
+	i.tmuxSession.SetClaudeTrustGuard(IsClaudeCompatible(i.Tool))
 
 	// Merge built-in defaults with any user config overrides/extras
 	raw := MergeToolPatterns(i.Tool)
@@ -5869,7 +5875,17 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 		ClaudeComposer: IsClaudeCompatible(i.Tool),
 		CodexPrompt:    IsCodexCompatible(i.Tool),
 	}); err != nil {
+		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
+			return err
+		}
 		return fmt.Errorf("timeout waiting for agent to be ready")
+	}
+	// From here on, every look and every key uses the same pane. For Claude
+	// that is its own pane, and if tmux can't confirm it nothing is sent: the
+	// error (tmux.ErrAgentPaneUnconfirmed) says the message was not typed.
+	pane, err := i.tmuxSession.PinForSend()
+	if err != nil {
+		return err
 	}
 
 	// Pre-send provenance probe for the #1777 attribution gate: Claude
@@ -5880,7 +5896,7 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 	// there. A capture failure leaves it false, and the gate then withholds
 	// the nudge.
 	composerPasteFreeBeforeSend := false
-	if raw, captureErr := i.tmuxSession.CapturePaneFresh(); captureErr == nil {
+	if raw, captureErr := pane.CapturePaneFresh(); captureErr == nil {
 		composerPasteFreeBeforeSend = !send.ComposerHoldsPasteMarker(raw, tmux.StripANSI)
 	}
 
@@ -5902,9 +5918,9 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 	// launch regression). send.CheckPasteMarker owns that comparison.
 	var sendErr error
 	if expectedBreaks := send.ExpectedPasteMarkerLineBreaks(message); expectedBreaks > 0 && UsesClaudeDeliveryVerify(i.Tool) {
-		sendErr = i.tmuxSession.SendKeysAndEnterChecked(message, i.tmuxSession.CapturePaneFresh, send.PasteTruncationCheck(expectedBreaks))
+		sendErr = pane.SendKeysAndEnterChecked(message, pane.CapturePaneFresh, send.PasteTruncationCheck(expectedBreaks))
 	} else {
-		sendErr = i.tmuxSession.SendKeysAndEnter(message)
+		sendErr = pane.SendKeysAndEnter(message)
 	}
 	if sendErr != nil {
 		return fmt.Errorf("failed to send message: %w", sendErr)
@@ -5943,18 +5959,23 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 		unsentPromptDetected := false
 		// paneNow is this iteration's observation (raw ANSI + whether the
 		// capture succeeded at all), and is what the attribution gate reads.
-		captured, captureErr := i.tmuxSession.CapturePaneFresh()
+		captured, captureErr := pane.CapturePaneFresh()
 		paneNow := send.CaptureOutcome(captured, captureErr)
 		if paneNow.OK {
+			if tmux.ClaudeTrustPromptOpen(captured) {
+				// Claude shows this before its first input box, so the message
+				// never reached one.
+				return tmux.ErrClaudeTrustPromptAfterText
+			}
 			content := tmux.StripANSI(captured)
 			unsentPromptDetected = send.ComposerHoldsPasteMarker(captured, tmux.StripANSI) || send.HasUnsentComposerPrompt(content, message)
 		}
-		verifiedStatus, statusErr := i.tmuxSession.GetStatus()
+		verifiedStatus, statusErr := pane.GetStatus()
 
 		if unsentPromptDetected {
 			waitingNoMarkerChecks = 0
 			activeChecks = 0
-			attrib.NudgeEnter(i.tmuxSession, paneNow, tmux.StripANSI)
+			attrib.NudgeEnter(pane, paneNow, tmux.StripANSI)
 			continue
 		}
 
@@ -5978,7 +5999,7 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 			} else {
 				waitingNoMarkerChecks = 0
 				if retry < 5 || retry%2 == 0 {
-					attrib.NudgeEnter(i.tmuxSession, paneNow, tmux.StripANSI)
+					attrib.NudgeEnter(pane, paneNow, tmux.StripANSI)
 				}
 			}
 			continue
@@ -5986,7 +6007,7 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 
 		waitingNoMarkerChecks = 0
 		if retry < 4 {
-			attrib.NudgeEnter(i.tmuxSession, paneNow, tmux.StripANSI)
+			attrib.NudgeEnter(pane, paneNow, tmux.StripANSI)
 		}
 	}
 
@@ -7942,7 +7963,14 @@ func (i *Instance) autoConfirmClaudeResumePicker() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _ = autoResolveClaudeResumePicker(ctx, i.tmuxSession, i.tmuxSession, autoResumeOptions{
+	// One pane for every look and for the Enter, so that the trust-prompt check
+	// reads the pane the Enter would go to (see tmux.Session.PinForSend). If
+	// Claude's pane can't be confirmed, nothing is pressed.
+	pane, err := i.tmuxSession.PinForSend()
+	if err != nil {
+		return
+	}
+	_, _ = autoResolveClaudeResumePicker(ctx, pane, pane, autoResumeOptions{
 		PollInterval: 250 * time.Millisecond,
 		Timeout:      3 * time.Second,
 	})

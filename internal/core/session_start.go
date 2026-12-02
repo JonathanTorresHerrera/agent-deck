@@ -2,9 +2,13 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/asheshgoplani/agent-deck/internal/health"
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // SessionStartIn is the input of session.start.
@@ -59,24 +63,45 @@ func MessageNotSentText(id, title string, cause error) string {
 }
 
 // MessageStopped reports whether err stopped a message with nothing wrong with
-// its session. Stub until the send guard lands: no error does, so a start
-// whose message failed is a failed start.
+// its session: Claude's folder-trust prompt stopped it, or the session's Claude
+// pane could not be confirmed. A start that fails this way keeps its session.
 func MessageStopped(err error) bool {
-	return false
+	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed)
 }
 
 // MessageStopDelivery is the delivery and reason code that `session send`
-// reports for an error that stopped a message. Stub until the send guard
-// lands: a failed send with no reason.
+// reports for an error that stopped a message (see MessageStopped). The reason
+// code is also the journal's stopped_by. Only "send_failed" says that the text
+// may have been typed; the other deliveries guarantee that nothing was.
 func MessageStopDelivery(err error) (delivery, reasonCode string) {
+	switch {
+	case errors.Is(err, tmux.ErrClaudeTrustPrompt):
+		return "dialog_blocked", send.CodexDialogTrust
+	case errors.Is(err, tmux.ErrClaudeTrustPromptAfterText):
+		return "send_failed", send.CodexDialogTrust
+	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
+		return "composer_blocked", send.AgentPaneUnconfirmed
+	}
 	return "send_failed", ""
 }
 
 // failMessage returns the error for a session that started and was saved, but
-// whose message was stopped by cause. Stub until the send guard lands: the
-// error of a failed start.
+// whose message was stopped by cause.
 func failMessage(ctx context.Context, profile string, out SessionStartOut, cause error) error {
-	return &Error{Code: CodeInvalid, Message: fmt.Sprintf("failed to start session: %v", cause), Cause: cause}
+	delivery, reasonCode := MessageStopDelivery(cause)
+	data := &MessageNotSent{
+		ID: out.ID, Title: out.Title, Tmux: out.Tmux, ClaudeSessionID: out.ClaudeSessionID,
+		Started: true, Delivery: delivery, ReasonCode: reasonCode,
+	}
+	// Journaled after the verdict, like a stop.
+	AfterFunc(ctx, func() {
+		detail := map[string]any{"outcome": health.SendFailed, "delivery": delivery, "transport": "tmux"}
+		if reasonCode != "" {
+			detail["stopped_by"] = reasonCode
+		}
+		session.RecordSessionEvent(profile, out.ID, health.KindSend, detail)
+	})
+	return &Error{Code: CodeMessageNotSent, Message: MessageNotSentText(out.ID, out.Title, cause), Data: data, Cause: cause}
 }
 
 func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionStartOut, error) {
@@ -113,8 +138,15 @@ func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionSt
 		return out, nil
 	}
 
+	// messageErr is set when the message was stopped with nothing wrong with
+	// the session (MessageStopped). The session itself started, so it is still
+	// saved.
+	var messageErr error
 	if in.Message != "" {
 		err = inst.StartWithMessage(in.Message)
+		if MessageStopped(err) {
+			messageErr, err = err, nil
+		}
 	} else {
 		err = inst.Start()
 	}
@@ -125,7 +157,10 @@ func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionSt
 	if err := inst.VerifySpawned(SpawnVerifyWait); err != nil {
 		return SessionStartOut{}, d.failSpawn("start", inst, err)
 	}
-	if !in.NoWait {
+	if messageErr != nil {
+		// Not PostStartSync: to close Claude's resume picker, it can press Enter.
+		inst.WaitForClaudeSession(PostStartSyncWait)
+	} else if !in.NoWait {
 		inst.PostStartSync(PostStartSyncWait)
 	}
 	if err := d.saveOr("failed to save session state"); err != nil {
@@ -137,6 +172,9 @@ func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionSt
 		out.Tmux = tmuxSess.Name
 	}
 	out.ClaudeSessionID = inst.ClaudeSessionID
+	if messageErr != nil {
+		return SessionStartOut{}, failMessage(ctx, in.Profile, out, messageErr)
+	}
 	out.Message = in.Message
 	return out, nil
 }

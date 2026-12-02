@@ -34,6 +34,9 @@ const (
 	// observed for a message that expects one. Delivery integrity cannot be
 	// confirmed either way, so this must never be reported as success.
 	promptUnknown
+	// promptAtTrustPrompt: Claude's folder-trust prompt is open. There is no
+	// composer until a person answers it, so neither waiting nor a retry helps.
+	promptAtTrustPrompt
 )
 
 // verifyPromptConsumedAfterLaunch observes whether claude actually consumed
@@ -93,6 +96,9 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	case promptUnknown:
 		warnUnknown(warn)
 		return
+	case promptAtTrustPrompt:
+		warnTrustPrompt(warn)
+		return
 	}
 	// The retry types the message and presses Enter, so it submits whatever
 	// the composer holds at that moment. If that is content agent-deck cannot
@@ -101,6 +107,11 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	// let the warning below surface the unconsumed prompt instead.
 	attrib := send.EnterAttribution{Message: message, OwnPasteMarker: ownPasteMarker}
 	capture := send.CaptureOutcome(target.CapturePaneFresh())
+	if capture.OK && tmux.ClaudeTrustPromptOpen(capture.Raw) {
+		// The check below would blame the composer.
+		warnTrustPrompt(warn)
+		return
+	}
 	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
 		if warn != nil {
 			fmt.Fprintln(warn, "warning: launch prompt not consumed and the composer holds unattributable content; skipping the retry so nothing unauthored is submitted")
@@ -125,6 +136,9 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	case promptUnknown:
 		warnUnknown(warn)
 		return
+	case promptAtTrustPrompt:
+		warnTrustPrompt(warn)
+		return
 	}
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt may not have been consumed by claude after retry; session may still be on the welcome screen")
@@ -147,6 +161,13 @@ func warnTruncated(warn io.Writer) {
 func warnUnknown(warn io.Writer) {
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: composer appears clear but no paste marker was visible to confirm the message arrived intact")
+	}
+}
+
+// warnTrustPrompt reports that the folder-trust prompt is in the way.
+func warnTrustPrompt(warn io.Writer) {
+	if warn != nil {
+		fmt.Fprintln(warn, "warning: launch message not delivered: the session is at Claude's folder-trust prompt, and a person has to answer it")
 	}
 }
 
@@ -181,7 +202,8 @@ func warnUnknown(warn io.Writer) {
 // held as a candidate (render lag: the marker may not have painted yet) and
 // only classified promptUnknown if the budget expires without one ever
 // appearing; a pane that never even reaches the consumed shape times out as
-// promptNotConsumed, unchanged from before #2079.
+// promptNotConsumed, unchanged from before #2079. Claude's folder-trust prompt
+// ends the poll at once, as promptAtTrustPrompt.
 func pollPromptConsumed(target sendRetryTarget, message string, maxWait, pollInterval time.Duration) promptConsumeOutcome {
 	if pollInterval <= 0 {
 		pollInterval = 100 * time.Millisecond
@@ -191,6 +213,9 @@ func pollPromptConsumed(target sendRetryTarget, message string, maxWait, pollInt
 	sawConsumedWithoutMarker := false
 	for {
 		if raw, err := target.CapturePaneFresh(); err == nil {
+			if tmux.ClaudeTrustPromptOpen(raw) {
+				return promptAtTrustPrompt
+			}
 			content := tmux.StripANSI(raw)
 			if send.HasCurrentComposerPrompt(content) && !send.ComposerHasDraft(raw, tmux.StripANSI) {
 				if expectedBreaks == 0 {

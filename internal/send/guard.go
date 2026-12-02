@@ -3,6 +3,8 @@ package send
 import (
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // IsComposerPlaceholder reports whether the visible composer text is Claude's
@@ -92,7 +94,8 @@ type ComposerGuardResult struct {
 	// Callers must return without typing or pressing Enter.
 	Refused bool
 	// TrustPrompt means the refusal is Claude's folder-trust prompt, not a
-	// draft. Stub until the send guard lands: it is never set.
+	// draft. Refused is set with it, and callers report
+	// tmux.ErrClaudeTrustPrompt.
 	TrustPrompt bool
 	// Legacy delivery metadata remains zero: operator input is preserved in
 	// place, never saved, cleared, or restored by automated delivery.
@@ -162,6 +165,12 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 		if err != nil {
 			// An unreadable pane cannot authorize input.
 			return ComposerGuardResult{Held: time.Since(start), Refused: true}
+		}
+		if tmux.ClaudeTrustPromptOpen(raw) {
+			// Holding cannot clear this. It comes first because the prompt's
+			// "❯ No, exit" row reads as a draft, and its "> No, exit" row as
+			// no composer at all.
+			return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
 		}
 		if composerProvenanceFree(raw, strip) {
 			return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}

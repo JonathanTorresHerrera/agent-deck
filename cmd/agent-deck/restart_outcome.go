@@ -90,9 +90,12 @@ func (o restartOutcome) warn(w io.Writer) {
 }
 
 // warnContinue says that "continue" was not delivered, and nothing otherwise.
-// Stub: the warning comes with the fix. Until then it writes nothing, as
-// before.
-func (o restartOutcome) warnContinue(w io.Writer) {}
+// Like warn, it ignores quiet mode: the agent restarted, but isn't working.
+func (o restartOutcome) warnContinue(w io.Writer) {
+	if o.ContinueErr != nil {
+		fmt.Fprintf(w, "Warning: the session restarted, but \"continue\" was not delivered: %v\n", o.ContinueErr)
+	}
+}
 
 // describe appends the outcome to a human-readable success message.
 func (o restartOutcome) describe(message string) string {
@@ -111,7 +114,8 @@ func (o restartOutcome) describe(message string) string {
 // tmux_name_recorded is present whenever a restart ran, so a script can tell a
 // fully-recorded restart from an unrecorded one without string-matching a
 // warning. It is absent when no restart was requested, where there is nothing
-// to record and a blanket `false` would read as a failure.
+// to record and a blanket `false` would read as a failure. continue_sent and
+// continue_error are present only when "continue" was not delivered.
 func (o restartOutcome) addTo(payload map[string]interface{}) {
 	payload["restarted"] = o.Restarted
 	if !o.Restarted {
@@ -120,5 +124,9 @@ func (o restartOutcome) addTo(payload map[string]interface{}) {
 	payload["tmux_name_recorded"] = o.Recorded
 	if o.unrecorded() {
 		payload["restart_warning"] = o.Reason
+	}
+	if o.ContinueErr != nil {
+		payload["continue_sent"] = false
+		payload["continue_error"] = o.ContinueErr.Error()
 	}
 }
