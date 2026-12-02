@@ -38,27 +38,102 @@ func switchToPersonal(f *switchLeftoverFixture, inst *Instance) (*HarnessSwitchR
 	return ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "personal"}, NoStart: !f.running})
 }
 
+// switchCodexToWork asks to switch a Codex session to the work account, and to
+// restart it there when the fixture's session runs.
+func switchCodexToWork(f *switchLeftoverFixture, inst *Instance) (*HarnessSwitchResult, error) {
+	return ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, NoStart: !f.running})
+}
+
+// codexTurn is a line a Codex session adds to its rollout.
+func codexTurn(text string) string {
+	return `{"type":"event_msg","payload":{"type":"agent_message","message":"` + text + `"}}` + "\n"
+}
+
 // switchThenLoseTheRecord switches a running session from work to personal and
 // lets it write there. Then its record update is lost: a stale save names work
 // again, so the session's next request to switch to personal is the first
-// one's exact retry, which is what a completed journal stands in for. It
+// one's exact retry, which is what a completed journal stands in for. Unless
+// atStop is empty, the session writes it to its transcript as it stops. It
 // returns the session, the first switch's journal, and the source and
 // destination transcripts.
-func switchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id string) (*Instance, string, string, string) {
+func switchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, atStop string) (*Instance, string, string, string) {
 	t.Helper()
 	f.running = true
 	work := f.transcript(t, "work", f.project)
 	personal := filepath.Join(f.home, ".claude-personal", "projects", ConvertToClaudeDirName(f.project), leftoverSID+".jsonl")
+	if atStop != "" {
+		f.onStop = func() { appendTurn(t, work, sessionTurn(atStop)) }
+	}
 	storage := newTestStorage(t)
 	inst := f.claude(id, "work")
 	require.NoError(t, storage.Save([]*Instance{inst}))
 	first, err := switchToPersonal(f, inst)
 	require.NoError(t, err)
+	f.onStop = nil
 	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	appendTurn(t, personal, sessionTurn("written on personal"))
 	inst.Account = "work"
 	return inst, first.nativeJournalPath, work, personal
+}
+
+// codexSwitchThenLoseTheRecord does the same for a running Codex session, which
+// switches to the work account. Loaded again, its record names the source
+// account and pins no Codex home (the switch pinned the destination's). It
+// returns the session, the switch's journal, and the rollout and its copy.
+func codexSwitchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, atStop string) (*Instance, string, string, string) {
+	t.Helper()
+	f.running = true
+	inst := f.codex(t, id)
+	rollout := filepath.Join(os.Getenv("CODEX_HOME"), "sessions", "2026", "12", "01", "rollout-20261201-"+inst.CodexSessionID+".jsonl")
+	if atStop != "" {
+		f.onStop = func() { appendTurn(t, rollout, codexTurn(atStop)) }
+	}
+	storage := newTestStorage(t)
+	require.NoError(t, storage.Save([]*Instance{inst}))
+	first, err := switchCodexToWork(f, inst)
+	require.NoError(t, err)
+	f.onStop = nil
+	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
+	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
+	inst.Account, inst.runtimeCodexHome = "", ""
+	return inst, first.nativeJournalPath, rollout, first.DestinationPath
+}
+
+// requireStandsIn runs a request that a completed journal must stand in for:
+// only the record is repaired, so nothing is stopped or copied, and the journal
+// is used as it is.
+func requireStandsIn(t *testing.T, f *switchLeftoverFixture, journalPath, destination string, request func() (*HarnessSwitchResult, error)) {
+	t.Helper()
+	journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, destination), f.stops
+	result, err := request()
+	require.NoError(t, err)
+	require.True(t, result.Committed)
+	require.Contains(t, result.Conversation, "recovered from completed journal")
+	require.Equal(t, stops, f.stops, "a record repair stops nothing")
+	require.Equal(t, string(copied), string(mustReadSwitchFixture(t, destination)), "a record repair copies nothing")
+	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)), "the journal is used as it is")
+}
+
+// requireKeptAsHistory checks that a completed journal was renamed as history,
+// as it was, and not deleted. A new switch of the same request saves its own
+// journal where that one was.
+func requireKeptAsHistory(t *testing.T, journalPath string, journal []byte) {
+	t.Helper()
+	archived, err := filepath.Glob(strings.TrimSuffix(journalPath, ".json") + ".superseded-*.json")
+	require.NoError(t, err)
+	require.Len(t, archived, 1, "the completed journal is kept as history, not deleted")
+	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, archived[0])))
+}
+
+// requireJournalInPlace checks that a completed journal is still where it was,
+// as it was, and not history.
+func requireJournalInPlace(t *testing.T, journalPath string, journal []byte) {
+	t.Helper()
+	archived, err := filepath.Glob(strings.TrimSuffix(journalPath, ".json") + ".superseded-*.json")
+	require.NoError(t, err)
+	require.Empty(t, archived, "the journal isn't history yet")
+	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)), "the journal stays where it is")
 }
 
 // The reported sequence, A to B, B to A, then A to B again, with a clock that
@@ -101,10 +176,7 @@ func TestSwitchStandInSourceHash_ASwitchBackSavedEarlierStillMovesTheNewestConve
 			if running {
 				require.Equal(t, stops+1, f.stops, "a repeated switch stops its source like any other")
 			}
-			archived, err := filepath.Glob(strings.TrimSuffix(first.nativeJournalPath, ".json") + ".superseded-*.json")
-			require.NoError(t, err)
-			require.Len(t, archived, 1, "the first switch's journal is kept as history, not deleted")
-			require.Equal(t, string(firstJournal), string(mustReadSwitchFixture(t, archived[0])))
+			requireKeptAsHistory(t, first.nativeJournalPath, firstJournal)
 		})
 	}
 }
@@ -115,68 +187,182 @@ func TestSwitchStandInSourceHash_ASwitchBackSavedEarlierStillMovesTheNewestConve
 // changed since, so the check must read the source, not the copy.
 func TestSwitchStandInSourceHash_AnUnchangedSourceStillStandsIn(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	inst, journalPath, _, personal := switchThenLoseTheRecord(t, f, "unchanged")
-	journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
+	inst, journalPath, _, personal := switchThenLoseTheRecord(t, f, "unchanged", "")
 
-	result, err := switchToPersonal(f, inst)
-	require.NoError(t, err)
-	require.True(t, result.Committed)
-	require.Contains(t, result.Conversation, "recovered from completed journal")
-	require.Equal(t, stops, f.stops, "a record repair stops nothing")
-	require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)), "a record repair copies nothing")
-	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)), "the journal is used as it is")
+	requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
 	require.Equal(t, "work", inst.Account, "only the record repair may move the account, and only in storage")
 }
 
-// A source that is gone or can't be read can't show that nothing happened
-// since, so its journal doesn't stand in. Gone counts as moved: Claude moves a
-// transcript when a session enters or leaves a worktree, and the conversation
-// goes on from the other folder. That journal is history, and the new switch
-// looks for its source before it stops anything, so it fails and says why. A
-// source that is there but can't be read shows neither, so the switch is
-// refused before a new one starts, and the journal stays where it is until the
-// source can be read again.
-func TestSwitchStandInSourceHash_ASourceThatCantBeReadDoesNotStandIn(t *testing.T) {
+// A session writes to its transcript as it exits, so the copy is taken again
+// after the stop, and the hash a completed journal records is of the source as
+// the stop left it. Kept from before the stop, every completed journal would
+// look changed, and a retry would run a new switch instead of repairing the
+// record.
+func TestSwitchStandInSourceHash_TheHashIsOfTheSourceAsTheStopLeftIt(t *testing.T) {
+	for harness, switchThenLose := range map[string]func(*testing.T, *switchLeftoverFixture, string, string) (*Instance, string, string, string){
+		"claude": switchThenLoseTheRecord,
+		"codex":  codexSwitchThenLoseTheRecord,
+	} {
+		t.Run(harness, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			inst, journalPath, _, copied := switchThenLose(t, f, "written-at-stop", "written as the session stopped")
+			require.Contains(t, string(mustReadSwitchFixture(t, copied)), "written as the session stopped", "the copy is taken after the stop")
+
+			requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) {
+				if harness == "codex" {
+					return switchCodexToWork(f, inst)
+				}
+				return switchToPersonal(f, inst)
+			})
+		})
+	}
+}
+
+// A source that is gone is looked for where a new switch would find it: in the
+// other project folders of its account. Since the switch, the session runs on
+// the copy, so only a session that came back can move its source, as Claude
+// does when a session enters or leaves a worktree. Found elsewhere, the journal
+// is history, and the new switch takes the source from there or says why it
+// can't. Found nowhere, the source was deleted, and the session can't be
+// running on it. Its journal still stands in: a new switch would find no
+// source, so it is the only repair left. When the other folders can't be
+// searched, the switch is refused and the journal stays where it is, as for a
+// source that can't be read.
+func TestSwitchStandInSourceHash_AGoneSourceStandsInUnlessItMoved(t *testing.T) {
 	for name, tc := range map[string]struct {
-		lose func(*testing.T, string)
-		want []string
-		kept bool
+		lose func(t *testing.T, f *switchLeftoverFixture, work string)
+		want []string // empty: the journal stands in
+		kept bool     // the journal stays where it is
 	}{
-		"gone": {want: []string{"no exact context artifact"}, lose: func(t *testing.T, work string) {
+		"deleted": {lose: func(t *testing.T, _ *switchLeftoverFixture, work string) {
 			require.NoError(t, os.Remove(work))
 		}},
-		"unreadable": {want: []string{"permission denied", "that journal is kept"}, kept: true, lose: func(t *testing.T, work string) {
+		"its folder replaced by a file": {lose: func(t *testing.T, _ *switchLeftoverFixture, work string) {
+			require.NoError(t, os.RemoveAll(filepath.Dir(work)))
+			require.NoError(t, os.WriteFile(filepath.Dir(work), nil, 0o600))
+		}},
+		"moved to another folder of its account": {want: []string{"keyed to projects/"}, lose: func(t *testing.T, f *switchLeftoverFixture, work string) {
+			moved := filepath.Join(filepath.Dir(filepath.Dir(work)), ConvertToClaudeDirName(f.project+"-wt-a"), filepath.Base(work))
+			require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o700))
+			require.NoError(t, os.Rename(work, moved))
+		}},
+		"deleted, beside a folder that can't be searched": {want: []string{"permission denied", "that journal is kept"}, kept: true, lose: func(t *testing.T, _ *switchLeftoverFixture, work string) {
 			if os.Geteuid() == 0 {
-				t.Skip("root reads any file")
+				t.Skip("root searches any folder")
 			}
-			require.NoError(t, os.Chmod(work, 0o000))
+			require.NoError(t, os.Remove(work))
+			locked := filepath.Join(filepath.Dir(filepath.Dir(work)), "another-project")
+			require.NoError(t, os.Mkdir(locked, 0o700))
+			require.NoError(t, os.Chmod(locked, 0o000))
+			t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSwitchLeftoverFixture(t)
-			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "lost-source")
+			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "gone-source", "")
 			journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
-			tc.lose(t, work)
+			tc.lose(t, f, work)
+			if len(tc.want) == 0 {
+				requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+				return
+			}
 
 			_, err := switchToPersonal(f, inst)
 			for _, want := range tc.want {
 				require.ErrorContains(t, err, want)
 			}
+			require.Equal(t, stops, f.stops, "nothing is stopped")
+			require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)), "nothing is copied")
+			require.Equal(t, "work", inst.Account)
+			if tc.kept {
+				requireJournalInPlace(t, journalPath, journal)
+				return
+			}
+			require.NoFileExists(t, journalPath, "the new switch failed before it saved anything")
+			requireKeptAsHistory(t, journalPath, journal)
+		})
+	}
+}
+
+// A multi-repo session runs in a folder of its own, and a copy keyed to its
+// display path is a stale neighbour that a switch never takes as its source
+// (locateExactClaudeSource). So such a copy doesn't show that the source moved.
+func TestSwitchStandInSourceHash_AStaleCopyUnderAMultiRepoDisplayPathIsNotAMove(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	launch := filepath.Join(f.home, "multi-repo")
+	work := f.transcript(t, "work", launch)
+	f.transcript(t, "work", f.project) // the stale neighbour
+	personal := filepath.Join(f.home, ".claude-personal", "projects", ConvertToClaudeDirName(launch), leftoverSID+".jsonl")
+	inst := f.claude("multi-repo", "work")
+	inst.MultiRepoEnabled, inst.MultiRepoTempDir = true, launch
+	storage := newTestStorage(t)
+	require.NoError(t, storage.Save([]*Instance{inst}))
+	first, err := switchToPersonal(f, inst)
+	require.NoError(t, err)
+	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
+	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
+	require.FileExists(t, personal)
+	inst.Account = "work" // the record update is lost
+	require.NoError(t, os.Remove(work))
+
+	requireStandsIn(t, f, first.nativeJournalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+}
+
+// A source that is there but can't be read shows neither that the session
+// came back nor that it didn't. A new switch would save its journal over this
+// one, so the switch is refused before anything starts, and the journal stays
+// where it is until the source can be read again.
+func TestSwitchStandInSourceHash_ASourceThatCantBeReadDoesNotStandIn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lose func(*testing.T, string)
+		want string
+	}{
+		"unreadable": {want: "permission denied", lose: func(t *testing.T, work string) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads any file")
+			}
+			require.NoError(t, os.Chmod(work, 0o000))
+		}},
+		"a folder in its place": {want: "is a directory", lose: func(t *testing.T, work string) {
+			require.NoError(t, os.Remove(work))
+			require.NoError(t, os.Mkdir(work, 0o700))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "lost-source", "")
+			journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
+			tc.lose(t, work)
+
+			_, err := switchToPersonal(f, inst)
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorContains(t, err, "that journal is kept")
 			require.Equal(t, stops, f.stops, "nothing is stopped before the source is read")
 			require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)), "nothing is copied")
 			require.Equal(t, "work", inst.Account)
-			archived, err := filepath.Glob(strings.TrimSuffix(journalPath, ".json") + ".superseded-*.json")
-			require.NoError(t, err)
-			if tc.kept {
-				require.Empty(t, archived, "a journal whose source can't be read isn't history yet")
-				require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)), "the journal stays where it is")
-				return
-			}
-			require.NoFileExists(t, journalPath)
-			require.Len(t, archived, 1, "the completed journal is kept as history, not deleted")
-			require.Equal(t, string(journal), string(mustReadSwitchFixture(t, archived[0])))
+			requireJournalInPlace(t, journalPath, journal)
 		})
 	}
+}
+
+// A switch saved after a completed journal decides by itself: the journal is
+// history whatever its source holds, so the source isn't read. Read anyway, a
+// source that can't be read would refuse a request that is a new switch.
+func TestSwitchStandInSourceHash_ALaterSwitchDecidesWithoutTheSource(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "later-switch", "")
+	seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchCompleted)) // saved after it
+	journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
+	require.NoError(t, os.Remove(work))
+	require.NoError(t, os.Mkdir(work, 0o700)) // there, but it can't be read
+
+	_, err := switchToPersonal(f, inst)
+	require.ErrorContains(t, err, "no exact context artifact", "the new switch looks for its source, and says why it found none")
+	require.NotContains(t, err.Error(), "that journal is kept")
+	require.Equal(t, stops, f.stops)
+	require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)))
+	require.NoFileExists(t, journalPath, "the new switch failed before it saved anything")
+	requireKeptAsHistory(t, journalPath, journal)
 }
 
 // A changed source decides as a later switch does. While another switch is
@@ -186,7 +372,7 @@ func TestSwitchStandInSourceHash_ASourceThatCantBeReadDoesNotStandIn(t *testing.
 // that the session moved.
 func TestSwitchStandInSourceHash_AnUnfinishedSwitchIsRefusedFirst(t *testing.T) {
 	f := newSwitchLeftoverFixture(t)
-	inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "unfinished")
+	inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "unfinished", "")
 	firstSaved := loadedSwitchJournal(t, journalPath).UpdatedAt
 	unfinished := seedSwitchJournal(t, f.claude(inst.ID, "personal"), "work", inState(switchStaged))
 	editSavedSwitchJournal(t, unfinished, func(j *switchJournal) { j.UpdatedAt = firstSaved.Add(-time.Hour) })
@@ -199,10 +385,7 @@ func TestSwitchStandInSourceHash_AnUnfinishedSwitchIsRefusedFirst(t *testing.T) 
 	require.Equal(t, stops, f.stops)
 	require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)))
 	require.FileExists(t, journalPath, "the unfinished switch may still fail, so the completed journal must stay where it is")
-	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)))
-	archived, err := filepath.Glob(strings.TrimSuffix(journalPath, ".json") + ".superseded-*.json")
-	require.NoError(t, err)
-	require.Empty(t, archived)
+	requireJournalInPlace(t, journalPath, journal)
 }
 
 // A changed source makes the completed journal history. When it can't be kept
@@ -213,7 +396,7 @@ func TestSwitchStandInSourceHash_AJournalThatCantBeKeptAsHistoryRefusesTheSwitch
 		t.Skip("root writes into any folder")
 	}
 	f := newSwitchLeftoverFixture(t)
-	inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "no-history")
+	inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "no-history", "")
 	appendTurn(t, work, sessionTurn("written on work since"))
 	journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
 	// The journals' folder takes no new names, so the journal can't be renamed
@@ -245,20 +428,53 @@ func TestSwitchStandInSourceHash_AJournalWithoutItsSourceStandsInAsBefore(t *tes
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSwitchLeftoverFixture(t)
-			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "no-source")
+			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "no-source", "")
 			editSavedSwitchJournal(t, journalPath, forget)
 			appendTurn(t, work, sessionTurn("written on work since"))
-			journal, copied, stops := mustReadSwitchFixture(t, journalPath), mustReadSwitchFixture(t, personal), f.stops
 
-			result, err := switchToPersonal(f, inst)
-			require.NoError(t, err)
-			require.True(t, result.Committed)
-			require.Contains(t, result.Conversation, "recovered from completed journal")
-			require.Equal(t, stops, f.stops)
-			require.Equal(t, string(copied), string(mustReadSwitchFixture(t, personal)))
-			require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)))
+			requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
 		})
 	}
+}
+
+// A Codex switch's completed journal follows the same rule. A Codex switch
+// finds a rollout by its name in any day folder of its home
+// (exactCodexRolloutMatches), so a gone one is looked for there.
+func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
+	t.Run("changed", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-changed", "")
+		journal, stops := mustReadSwitchFixture(t, journalPath), f.stops
+		appendTurn(t, rollout, codexTurn("written after coming back"))
+
+		_, err := switchCodexToWork(f, inst)
+		require.NoError(t, err)
+		require.Equal(t, stops+1, f.stops, "a new switch stops its source like any other")
+		require.Equal(t, string(mustReadSwitchFixture(t, rollout)), string(mustReadSwitchFixture(t, copied)), "the newest rollout is installed")
+		requireKeptAsHistory(t, journalPath, journal)
+	})
+	t.Run("deleted", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-deleted", "")
+		require.NoError(t, os.Remove(rollout))
+
+		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
+	})
+	t.Run("elsewhere in its home", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, rollout, _ := codexSwitchThenLoseTheRecord(t, f, "codex-elsewhere", "")
+		journal := mustReadSwitchFixture(t, journalPath)
+		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(rollout))))
+		moved := filepath.Join(sessions, "2026", "11", "30", filepath.Base(rollout))
+		require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o700))
+		require.NoError(t, os.Rename(rollout, moved))
+
+		result, err := switchCodexToWork(f, inst)
+		require.NoError(t, err)
+		require.Equal(t, string(mustReadSwitchFixture(t, moved)), string(mustReadSwitchFixture(t, result.DestinationPath)),
+			"the new switch takes the rollout from where it is")
+		requireKeptAsHistory(t, journalPath, journal)
+	})
 }
 
 // olderJournalLayout is where a build before journal version 3 saved a
@@ -293,6 +509,29 @@ func seedOlderCompletedJournal(t *testing.T, inst *Instance, layout olderJournal
 	require.NoError(t, writeSwitchJournal(path, &switchJournal{Version: layout.version, OperationID: "legacy-completed", State: switchCompleted,
 		Source: from, Target: to, SourcePath: source, SourceSHA256: copied, NoStart: true, RequestGeneration: "legacy-request"}))
 	return path
+}
+
+// An older build's completed journal stands in, as a current one does, while
+// its source holds what it copied, and also once its source was deleted.
+func TestSwitchStandInSourceHash_AnOlderBuildsJournalStandsInWhileItsSourceIsAsItLeftIt(t *testing.T) {
+	for name, layout := range olderJournalLayouts {
+		for change, lose := range map[string]func(*testing.T, string){
+			"unchanged": func(*testing.T, string) {},
+			"deleted":   func(t *testing.T, work string) { require.NoError(t, os.Remove(work)) },
+		} {
+			t.Run(name+"/"+change, func(t *testing.T) {
+				f := newSwitchLeftoverFixture(t)
+				work := f.transcript(t, "work", f.project)
+				personal := f.transcript(t, "personal", f.project) // that build's switch to personal left this copy
+				inst := f.claude("legacy-stand-in", "work")
+				legacyPath := seedOlderCompletedJournal(t, inst, layout, work)
+				lose(t, work)
+
+				requireStandsIn(t, f, legacyPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+				require.Equal(t, "work", inst.Account)
+			})
+		}
+	}
 }
 
 // The same rule holds for a completed journal of an older build that recorded
