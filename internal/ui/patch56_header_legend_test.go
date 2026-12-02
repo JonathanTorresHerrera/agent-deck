@@ -104,6 +104,23 @@ func TestPatch56_LegendNamesEveryProviderAndStopsRepeatingStatuses(t *testing.T)
 	}
 }
 
+// With the legend OFF, filtering to a provider that has no live session still
+// appends it via providerCountsForBar. That entry has live == 0, so it must keep
+// taking the selected-pill branch and render its count exactly as before — the
+// dimmed, count-less legend form is for the legend only. Pins the coupling that
+// keeps "off by default" byte-identical.
+func TestPatch56_OffByDefaultFilteredEmptyProviderKeepsItsCount(t *testing.T) {
+	home := providerTestHome(t) // no gemini session at all
+	if home.headerLegend {
+		t.Fatal("header_legend must default to off")
+	}
+	home.toggleProviderFilter("gemini")
+	_, filter := legendHeaderLines(t, home)
+	if !strings.Contains(filter, "Gemini 0") {
+		t.Fatalf("with the legend off a filtered empty provider must keep its count: %q", filter)
+	}
+}
+
 func TestPatch56_ProviderWithNothingLiveIsStillAClickTarget(t *testing.T) {
 	home := legendTestHome(t)
 	home.headerLegend = true
