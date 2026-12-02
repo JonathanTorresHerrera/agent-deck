@@ -1415,7 +1415,7 @@ func (s *SettingsPanel) View() string {
 	}
 	content.WriteString("  " + labelStyle.Render(line) + "\n")
 
-	line = s.renderCheckbox("Show provider badge", s.showProviderBadge) + " - C/G/X letter after the status icon" // Patch 45
+	line = s.renderCheckbox("Show provider badge", s.showProviderBadge) + " - provider symbol after the status icon" // Patch 45
 	if s.cursor == int(SettingShowProviderBadge) {
 		line = highlightStyle.Render(line)
 	}

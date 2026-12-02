@@ -6,7 +6,7 @@ package ui
 //    click shows only that provider's sessions, a second click clears it, and
 //    the "All" chip clears it with everything else. It stacks with the status
 //    pills and chips, so "Grok, waiting only" is two clicks.
-// 2. [display] show_provider_badge puts one provider-coloured letter right
+// 2. [display] show_provider_badge puts one provider-coloured symbol right
 //    after each row's status glyph. The counts on the filter bar name each
 //    provider next to its letter, so they double as the legend. The deck's
 //    own tool icons are emoji, which Windows Terminal draws two cells wide
@@ -44,23 +44,38 @@ func providerDisplayName(key string) string {
 		return "Gemini"
 	case "opencode":
 		return "OpenCode"
+	case "cursor":
+		return "Cursor"
 	}
 	return key
 }
 
 // providerBadgeLetter is the one-cell badge for a provider.
+//
+// Every provider gets an explicit symbol rather than a letter: once Cursor became
+// launchable, the lowercase-first-letter default gave it "c" next to Claude's "C",
+// which is indistinguishable at a glance. Each glyph below is one cell under the
+// same width function the list uses (cellWidth / ansi.StringWidth) and is ordinary
+// Unicode, so no Nerd Font or private-use range is involved. The tool emojis
+// (GetToolIcon) stay out of this column: Windows Terminal draws them two cells wide.
 func providerBadgeLetter(key string) string {
 	switch key {
 	case "claude":
-		return "C"
+		return "✻" // U+273B teardrop-spoked asterisk; same glyph as sidebarToolIcon("claude")
 	case "codex":
-		return "G"
-	case "grok":
-		return "X"
+		return "⌬" // U+232C benzene ring; same glyph as sidebarToolIcon("codex")
 	case "gemini":
-		return "*"
+		return "✦" // U+2726 black four pointed star (not the two-cell emoji U+2728)
+	case "opencode":
+		return "◊" // U+25CA lozenge
+	// cursor is listed explicitly so it no longer falls through to the lowercase
+	// first letter below, which rendered "c" directly beside Claude's badge.
+	case "cursor":
+		return "▸" // U+25B8 black right-pointing small triangle
+	case "grok":
+		return "⨯" // U+2A2F vector or cross product; X-shaped, but not the letter X
 	case "shell":
-		return "$"
+		return "$" // U+0024
 	}
 	r := []rune(key)
 	if len(r) == 0 {

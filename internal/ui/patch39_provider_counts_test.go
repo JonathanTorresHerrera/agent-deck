@@ -53,7 +53,7 @@ func TestPatch39_ProviderCountsLiveActivePartition(t *testing.T) {
 func TestPatch39_RenderLevels(t *testing.T) {
 	counts := []providerCount{{tool: "claude", live: 65, running: 7}, {tool: "codex", live: 2}}
 	full := stripAnsi(renderProviderCounts(counts, 0))
-	for _, want := range []string{"C Claude 65", "(7▶)", "G ChatGPT 2"} {
+	for _, want := range []string{"✻ Claude 65", "(7▶)", "⌬ ChatGPT 2"} {
 		if !strings.Contains(full, want) {
 			t.Fatalf("level 0 %q missing %q", full, want)
 		}
@@ -79,7 +79,7 @@ func TestPatch39_FilterBarShowsProvidersAndFits(t *testing.T) {
 		if lipgloss.Width(bar) > w {
 			t.Fatalf("width %d: filter bar is %d wide", w, lipgloss.Width(bar))
 		}
-		if w >= 150 && !strings.Contains(plain, "C Claude 3 (1▶) · G ChatGPT 2 · X Grok 1 · $ shell 1") {
+		if w >= 150 && !strings.Contains(plain, "✻ Claude 3 (1▶) · ⌬ ChatGPT 2 · ⨯ Grok 1 · $ shell 1") {
 			t.Fatalf("width %d: provider counts missing: %q", w, plain)
 		}
 	}

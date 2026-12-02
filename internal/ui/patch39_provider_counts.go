@@ -64,9 +64,9 @@ func (h *Home) providerCounts() []providerCount {
 }
 
 // renderProviderCounts renders the segment at a detail level:
-// 0 = "C Claude 65 (7>) . G ChatGPT 2", 1 = without the running figure,
+// 0 = "✻ Claude 65 (7>) . ⌬ ChatGPT 2", 1 = without the running figure,
 // 2 = nothing. Returns "" when there are no live sessions. Patch 45 added the
-// badge letters and display names (renderProviderCountsSel).
+// badge symbols and display names (renderProviderCountsSel).
 func renderProviderCounts(counts []providerCount, level int) string {
 	return renderProviderCountsSel(counts, level, "")
 }
