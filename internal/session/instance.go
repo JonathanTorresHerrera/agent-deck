@@ -295,6 +295,10 @@ type Instance struct {
 	// (tool, path, branch, additional paths, title). A retry is matched against
 	// it, not against row fields that legitimately change after creation.
 	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
+	// LaunchMessageStatus is LaunchMessageNotSent when this keyed launch's
+	// initial message was stopped. Stub until the send guard lands: it is never
+	// set or loaded.
+	LaunchMessageStatus string `json:"launch_message_status,omitempty"`
 	// claudeSessionIDsFromDiskScan records every conversation id this
 	// instance ever obtained from an mtime-based DISK SCAN rather than from a
 	// source identifying THIS session (own tmux env, own hook payload, an

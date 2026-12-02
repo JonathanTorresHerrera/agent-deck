@@ -28,6 +28,17 @@ import (
 // so a retry once the modal closes is safe.
 const deliveryDialogBlocked = "dialog_blocked"
 
+// reasonTrustPrompt names Claude's folder-trust prompt, the same reason a Codex
+// trust prompt reports. With deliveryDialogBlocked nothing was typed; with
+// deliverySendFailed the prompt came up after the text, which may have been
+// typed.
+const reasonTrustPrompt = send.CodexDialogTrust
+
+// reasonAgentPaneUnconfirmed is deliveryComposerBlocked's reason when a Claude
+// send can't confirm the session's Claude pane (the live first pane of its
+// first window). Nothing was typed, so a retry is safe.
+const reasonAgentPaneUnconfirmed = send.AgentPaneUnconfirmed
+
 // Machine-readable reasons for the nothing-typed refusals, reported as
 // `reason_code` next to `delivery` in --json output.
 const (

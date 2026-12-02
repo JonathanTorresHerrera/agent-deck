@@ -19,6 +19,9 @@ import (
 
 // contextVerifyOptions are the knobs `--verify` exposes.
 type contextVerifyOptions struct {
+	// SessionID is the agent-deck session that a refused send is logged under.
+	// The report's session ID is the harness's own.
+	SessionID string
 	// Yes skips the interactive confirmation. It exists for CI, and it is the
 	// only way to run the comparison unattended: the default always asks,
 	// because the comparison types into a live session.

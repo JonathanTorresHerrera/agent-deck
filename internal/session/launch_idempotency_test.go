@@ -55,6 +55,66 @@ func TestLaunchIdempotencyKeyPersistsWithTheRow(t *testing.T) {
 	}
 }
 
+// A keyed launch that Claude's folder-trust prompt refused records that its
+// message was not sent, so that a retry with the same key fails as it did.
+// Other processes save whole rows from snapshots loaded before that record,
+// and those saves must not drop it.
+func TestPersistence_LaunchMessageNotSentSurvivesSavesFromOlderSnapshots(t *testing.T) {
+	withTempHome(t)
+	storage, err := NewStorageWithProfile("message_status_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storage.Close() }()
+	inst := NewInstanceWithGroupAndTool("keyed", t.TempDir(), "work", "claude")
+	inst.LaunchIdempotencyKey = "launch-1"
+	if err := storage.InsertSessionAndVerify(inst, NewGroupTree([]*Instance{inst})); err != nil {
+		t.Fatal(err)
+	}
+	older, err := storage.Load()
+	if err != nil || len(older) != 1 {
+		t.Fatalf("load: %v (%d rows)", err, len(older))
+	}
+	if got := older[0].LaunchMessageStatus; got != "" {
+		t.Fatalf("status before one is recorded = %q, want none", got)
+	}
+
+	requireNotSent := func(when string) {
+		t.Helper()
+		rows, err := storage.Load()
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("%s: load: %v (%d rows)", when, err, len(rows))
+		}
+		if got := rows[0].LaunchMessageStatus; got != LaunchMessageNotSent {
+			t.Errorf("%s: status = %q, want %q", when, got, LaunchMessageNotSent)
+		}
+		if got := rows[0].LaunchIdempotencyKey; got != "launch-1" {
+			t.Errorf("%s: key = %q, want launch-1", when, got)
+		}
+		lite, _, err := storage.LoadLite()
+		if err != nil || len(lite) != 1 {
+			t.Fatalf("%s: light load: %v (%d rows)", when, err, len(lite))
+		}
+		if got := lite[0].LaunchMessageStatus; got != LaunchMessageNotSent {
+			t.Errorf("%s: status from a light load = %q, want %q", when, got, LaunchMessageNotSent)
+		}
+	}
+	if err := storage.SaveLaunchMessageStatus(inst.ID, LaunchMessageNotSent); err != nil {
+		t.Fatal(err)
+	}
+	requireNotSent("once recorded")
+
+	// older was loaded before the record, so its row has no status.
+	if err := storage.SaveWithGroups(older, NewGroupTree(older)); err != nil {
+		t.Fatal(err)
+	}
+	requireNotSent("after a full save from an older snapshot")
+	if err := storage.InsertSessionAndVerify(older[0], NewGroupTree(older)); err != nil {
+		t.Fatal(err)
+	}
+	requireNotSent("after a one-row save from an older snapshot")
+}
+
 // Review finding (MCP #61, scenario B): agent-deck-mcp frees a key after 24 h
 // (IDEMPOTENCY_TTL_MS). A deck that matched keys forever answered that freed
 // key with the old session, so the MCP typed a new brief into it.

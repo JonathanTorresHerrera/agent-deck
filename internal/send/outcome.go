@@ -47,7 +47,12 @@ const (
 	FailurePaneGone        FailureKind = "pane_gone"
 	FailureComposerHolds   FailureKind = "composer_holds_body"
 	FailureInteractiveMenu FailureKind = "interactive_menu"
+	FailureTrustPrompt     FailureKind = "trust_prompt"
 )
+
+// AgentPaneUnconfirmed is the reason code, and the stopped_by value, for a
+// send refused because the session's Claude pane could not be confirmed.
+const AgentPaneUnconfirmed = "agent_pane_unconfirmed"
 
 // DeliveryEvidence is everything the post-send observation window established.
 // Each field is positive evidence of one thing; a field left false means "not
@@ -70,6 +75,10 @@ type DeliveryEvidence struct {
 	// MenuOpen is the FINAL frame showing an open AskUserQuestion picker or
 	// permission dialog (internal/tmux substate) with the message not taken.
 	MenuOpen bool
+	// TrustPrompt is the FINAL frame showing Claude's folder-trust prompt
+	// waiting for an answer, with the message not taken. Stub until the send
+	// guard lands: it is never set.
+	TrustPrompt bool
 	// Checks and Window describe the observation budget, for the wording.
 	Checks int
 	Window string

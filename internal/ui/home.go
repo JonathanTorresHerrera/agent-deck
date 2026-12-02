@@ -14181,6 +14181,24 @@ func (h *Home) dispatchWatcherEvent(evt watcher.Event) {
 	}
 }
 
+// deliverInBackground returns a command that delivers text to ts. A failure is
+// only logged as event; showing it in the TUI comes with the fix.
+func deliverInBackground(ts *tmux.Session, text, what, event string) tea.Cmd {
+	tmuxName := ts.Name
+	return func() tea.Msg {
+		if err := deliverToConductorPane(ts, text); err != nil {
+			uiLog.Warn(event,
+				slog.String("tmux_session", tmuxName),
+				slog.String("error", err.Error()))
+		}
+		return nil
+	}
+}
+
+// showFailedSend is a stub: no failed send waits to be shown yet. The queue
+// comes with the fix.
+func (h *Home) showFailedSend() {}
+
 // deliverToConductorPane sends msg into a conductor's tmux pane and verifies it
 // was actually submitted, then returns. A raw single
 // `send-keys <msg> Enter` races the inner agent's input handler: tmux 3.2+ wraps the
@@ -14222,6 +14240,16 @@ func clearConductorAndHeartbeat(deliver func(string) error, heartbeat string, se
 		time.Sleep(settle)
 	}
 	return deliver(heartbeat)
+}
+
+// sendClearAndHeartbeat clears the conductor called title, then sends it a
+// heartbeat. A failure is only logged; leaving it for a tick to show comes
+// with the fix.
+func (h *Home) sendClearAndHeartbeat(title string, deliver func(string) error, settle time.Duration) {
+	msg := fmt.Sprintf("Heartbeat: Check sessions in your group (%s). List any that are waiting, auto-respond where safe, and report what needs my attention.", strings.TrimPrefix(title, "conductor-"))
+	if err := clearConductorAndHeartbeat(deliver, msg, settle); err != nil {
+		uiLog.Warn("conductor_clear_heartbeat_refused", slog.String("error", err.Error()))
+	}
 }
 
 // conductorComposerGuardOptions are the production bounds of the watcher/

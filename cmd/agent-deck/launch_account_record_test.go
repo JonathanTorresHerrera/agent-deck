@@ -317,6 +317,103 @@ func TestLaunchIdempotencyKeyIsValidated(t *testing.T) {
 	}
 }
 
+// savedKeyedLaunch saves the row that a keyed launch with a message leaves
+// behind, with its session alive, and returns the arguments of its retry.
+func savedKeyedLaunch(t *testing.T) (home string, inst *session.Instance, retry []string) {
+	t.Helper()
+	home, _ = launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inst = session.NewInstanceWithTool("refused launch", project, "claude")
+	inst.Status = session.StatusRunning
+	inst.LaunchIdempotencyKey = "refused-launch-1"
+	inst.ClaudeSessionID = "91fd7978-1a2b-3c4d-5e6f-7a8b9c0d1e2f"
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storage.Close() }()
+	if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
+		t.Fatal(err)
+	}
+	markLaunchedSessionsAlive(t, home)
+	return home, inst, []string{"launch", project, "-t", "refused launch", "-c", "claude", "--no-parent", "--no-wait",
+		"-m", "run the tests", "--idempotency-key", "refused-launch-1"}
+}
+
+// recordMessageNotSent writes what a launch that Claude's folder-trust prompt
+// refused records in its row. It writes the stored key and value directly:
+// rows saved by one version are read by the next.
+func recordMessageNotSent(t *testing.T, id string) {
+	t.Helper()
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storage.Close() }()
+	if err := storage.GetDB().WriteToolDataExtra(id, "launch_message_status", json.RawMessage(`"not_sent"`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A launch that Claude's folder-trust prompt refused keeps its session, says
+// "started, message not sent" and exits 1. agent-deck-mcp retries launches with
+// the same key, and that retry reported the launch as done, so the caller took
+// the message as delivered. It must fail as the launch did, still naming the
+// session, and must not point to a new key: that launches a twin.
+func TestLaunchIdempotencyKeyReplayOfARefusedLaunchFails(t *testing.T) {
+	home, inst, retry := savedKeyedLaunch(t)
+	recordMessageNotSent(t, inst.ID)
+
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil, append(retry, "--json")...)
+	if code != 1 {
+		t.Fatalf("retry exit %d, want 1 like the refused launch\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	got := launchJSON(t, stdout)
+	if got["success"] != false || got["replayed"] != true || got["code"] != ErrCodeDeliveryFailed ||
+		got["started"] != true || got["message_sent"] != false {
+		t.Errorf("retry = %v; want a failed replay with code %s, started true and message_sent false", got, ErrCodeDeliveryFailed)
+	}
+	if got["session_id"] != inst.ID || got["claude_session_id"] != inst.ClaudeSessionID {
+		t.Errorf("retry names session %v (Claude session %v), want %s (%s)", got["session_id"], got["claude_session_id"], inst.ID, inst.ClaudeSessionID)
+	}
+	text, _ := got["error"].(string)
+	for _, want := range []string{"started, message not sent", "folder-trust prompt"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("error %q does not say %q", text, want)
+		}
+	}
+	if strings.Contains(text, "key") {
+		t.Errorf("error %q mentions the key, which could lead to a second launch", text)
+	}
+
+	_, stderr, code = runAgentDeckEnv(t, home, "", nil, retry...)
+	if code != 1 || !strings.Contains(stderr, "started, message not sent") {
+		t.Errorf("text retry: exit %d, stderr %q; want 1 and \"started, message not sent\"", code, stderr)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// Keyed launches made before that record existed have none, and neither does
+// a launch whose message was sent. Their retries still replay as a success.
+func TestLaunchIdempotencyKeyReplayWithoutARecordStillSucceeds(t *testing.T) {
+	home, inst, retry := savedKeyedLaunch(t)
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil, append(retry, "--json")...)
+	if code != 0 {
+		t.Fatalf("retry exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if got := launchJSON(t, stdout); got["success"] != true || got["replayed"] != true || got["session_id"] != inst.ID {
+		t.Errorf("retry = %v, want a successful replay of %s", got, inst.ID)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
 func firstAccount(sessions []*session.Instance) string {
 	if len(sessions) == 0 {
 		return ""

@@ -230,6 +230,87 @@ func TestClassify_TurnStartedOutranksLaterMenu(t *testing.T) {
 	}
 }
 
+// --- trust prompt -----------------------------------------------------------
+
+// trustPromptScreen is Claude's full-screen folder-trust prompt waiting for an
+// answer, with "No, exit" selected.
+func trustPromptScreen() string {
+	return " Accessing workspace:\n\n /work/project\n\n" +
+		" Quick safety check: Is this a project you created or one you trust?\n\n" +
+		" ❯ No, exit\n   Yes, I trust this folder\n\n" +
+		" Enter to confirm · Esc to cancel\n"
+}
+
+func TestClassify_TrustPromptOutranksMenu(t *testing.T) {
+	v := Classify(DeliveryEvidence{TrustPrompt: true, MenuOpen: true, ComposerHoldsBody: true, BodyArrived: true})
+	if v.Outcome != OutcomeFailed || v.Failure != FailureTrustPrompt {
+		t.Fatalf("outcome = %q/%q, want failed/trust_prompt", v.Outcome, v.Failure)
+	}
+	if v.Confirmation != ConfirmationFailed {
+		t.Fatalf("confirmation = %q, want failed", v.Confirmation)
+	}
+	if want := "Claude's folder-trust prompt is open; message not submitted"; v.Message != want {
+		t.Fatalf("message = %q, want %q", v.Message, want)
+	}
+}
+
+func TestClassify_TurnStartedAndPaneGoneOutrankTrustPrompt(t *testing.T) {
+	if v := Classify(DeliveryEvidence{TrustPrompt: true, TurnStarted: true}); v.Outcome != OutcomeConfirmed {
+		t.Fatalf("turn started: outcome = %q, want confirmed", v.Outcome)
+	}
+	if v := Classify(DeliveryEvidence{TrustPrompt: true, PaneGone: true}); v.Failure != FailurePaneGone {
+		t.Fatalf("pane gone: failure = %q, want pane_gone", v.Failure)
+	}
+}
+
+func TestVerdict_ClaudeTrustPromptAfterEnter_IsTrustPromptNotMenu(t *testing.T) {
+	const msg = "please re-run the integration suite against staging"
+	o := NewObserver("claude", msg, Captured(claudePane("", "")))
+	o.ClaudeLike = true
+	v := replay(t, o, Captured(trustPromptScreen()), Captured(trustPromptScreen()))
+	if v.Outcome != OutcomeFailed || v.Failure != FailureTrustPrompt {
+		t.Fatalf("outcome = %q/%q (%s), want failed/trust_prompt", v.Outcome, v.Failure, v.Message)
+	}
+}
+
+// A held-then-cleared composer must not be read as submission while the trust
+// prompt is on screen.
+func TestVerdict_ClaudeTrustPromptAfterHeldBody_IsNotConfirmed(t *testing.T) {
+	const msg = "please re-run the integration suite against staging"
+	o := NewObserver("claude", msg, Captured(claudePane("", "")))
+	o.ClaudeLike = true
+	v := replay(t, o, Captured(claudePane("", msg)), Captured(trustPromptScreen()))
+	if v.Outcome != OutcomeFailed || v.Failure != FailureTrustPrompt {
+		t.Fatalf("outcome = %q/%q (%s), want failed/trust_prompt", v.Outcome, v.Failure, v.Message)
+	}
+}
+
+func TestVerdict_NonClaudeObserverIgnoresTrustPrompt(t *testing.T) {
+	const msg = "please re-run the integration suite against staging"
+	o := NewObserver("shell", msg, Captured("$ \n"))
+	v := replay(t, o, Captured(trustPromptScreen()))
+	if v.Failure == FailureTrustPrompt {
+		t.Fatalf("a non-Claude observer must never report trust_prompt: %+v", v)
+	}
+}
+
+func TestVerdict_OtherMenusStayInteractiveMenu(t *testing.T) {
+	const msg = "please re-run the integration suite against staging"
+	menu := "Which approach should I take?\n" +
+		"❯ 1. Option A\n" +
+		"  2. Option B\n" +
+		"\n" +
+		"Enter to select · Tab/Arrow keys to navigate · Esc to cancel\n"
+	perm := "│ Do you want to proceed?\n❯ Yes\n  No, and tell Claude what to do differently\n"
+	for name, screen := range map[string]string{"ask_user_question": menu, "permission": perm} {
+		o := NewObserver("claude", msg, Captured(claudePane("", "")))
+		o.ClaudeLike = true
+		if v := replay(t, o, Captured(screen)); v.Failure != FailureInteractiveMenu {
+			t.Fatalf("%s: failure = %q, want interactive_menu", name, v.Failure)
+		}
+	}
+}
+
 // --- pane gone --------------------------------------------------------------
 
 func TestClassify_PaneGone_IsFailed(t *testing.T) {
