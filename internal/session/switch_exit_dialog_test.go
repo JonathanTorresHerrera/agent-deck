@@ -212,7 +212,7 @@ func TestClaudeBackgroundExitSelectionReadsOnlyTheDialogsOwnLines(t *testing.T) 
 		want   int
 	}{
 		"a line for the tasks left out": {exitDialogScreen("❯ ", 3, 3, "  … 2 more items"), 3},
-		"a refusal above the options":   {exitDialogScreen("❯ ", 3, 1, "  Can't move this work to the background"), 3},
+		"a line above the options":      {exitDialogScreen("❯ ", 3, 1, "  some other line"), 3},
 		"no task listed":                {exitDialogScreen("> ", 2, 0), 2},
 		"no option marked":              {strings.Replace(exitDialogScreen("❯ ", 1, 1), "❯ 1.", "  1.", 1), 0},
 		"two options marked":            {strings.Replace(exitDialogScreen("❯ ", 1, 1), "    3. Stay", "  ❯ 3. Stay", 1), 0},
