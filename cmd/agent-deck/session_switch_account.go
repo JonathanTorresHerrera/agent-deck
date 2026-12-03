@@ -99,13 +99,21 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		ArchiveDestination: *archiveDestination,
 	})
 	if result == nil {
-		// Every abort path leaves the instance untouched, so there is nothing
-		// to persist.
+		// Every abort path leaves nothing for this command to persist. The
+		// receipt says whether storage still holds the new account (a failed
+		// start whose rollback could not restore the old one).
 		message := switchErr.Error()
 		if errors.Is(switchErr, session.ErrSwitchDestinationDivergent) {
 			message += "; re-run with --archive-destination to archive it and switch anyway"
 		}
-		out.ErrorWithData(message, ErrCodeInvalidOperation, map[string]any{"attempt_id": session.SwitchAttemptID(switchErr)})
+		data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
+		if progress := session.HarnessSwitchProgressFor(nil, switchErr); progress != nil {
+			data["operation_id"] = progress.OperationID
+			data["account_committed"] = progress.AccountCommitted
+			data["record_only"] = progress.RecordOnly
+			data["transcript_installed"] = progress.TranscriptInstalled
+		}
+		out.ErrorWithData(message, ErrCodeInvalidOperation, data)
 		os.Exit(1)
 	}
 	for _, warning := range result.Warnings {
@@ -114,7 +122,10 @@ func handleSessionSwitchAccount(profile string, args []string) {
 
 	if err := session.CommitAccountSwitch(storage, inst, result); err != nil {
 		logged := &session.SwitchAttemptError{AttemptID: result.AttemptID, Cause: fmt.Errorf("failed to save session state: %w", err)}
-		out.ErrorWithData(logged.Error(), ErrCodeInvalidOperation, map[string]any{"attempt_id": result.AttemptID})
+		out.ErrorWithData(logged.Error(), ErrCodeInvalidOperation, map[string]any{
+			"attempt_id": result.AttemptID, "operation_id": result.OperationID,
+			"account_committed": result.AccountCommitted, "record_only": result.RecordOnly, "transcript_installed": result.TranscriptInstalled,
+		})
 		os.Exit(1)
 	}
 
@@ -130,7 +141,11 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		os.Exit(1)
 	}
 
-	out.Success(fmt.Sprintf("Switched %s: account %q -> %q; %s", inst.Title, result.OldAccount, result.NewAccount, result.Conversation),
+	conversation := result.Conversation
+	if result.RecordOnly {
+		conversation += "; record repaired, nothing copied"
+	}
+	out.Success(fmt.Sprintf("Switched %s: account %q -> %q; %s", inst.Title, result.OldAccount, result.NewAccount, conversation),
 		map[string]interface{}{
 			"attempt_id":           result.AttemptID,
 			"success":              true,
@@ -142,5 +157,9 @@ func handleSessionSwitchAccount(profile string, args []string) {
 			"destination_archived": result.DestinationArchived,
 			"claude_session_id":    inst.ClaudeSessionID,
 			"restarted":            result.Restarted,
+			"operation_id":         result.OperationID,
+			"record_only":          result.RecordOnly,
+			"transcript_installed": result.TranscriptInstalled,
+			"account_committed":    result.AccountCommitted,
 		})
 }

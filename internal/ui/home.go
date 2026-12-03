@@ -17578,6 +17578,9 @@ func nativeHarnessSwitchMessage(msg accountSwitchedMsg, result *session.HarnessS
 		status = "failed"
 	}
 	msg.summary = fmt.Sprintf("status=%s; readiness=%s; recovery_required=%t; %s", status, switchTUIReadiness(result.DestinationReady), recoveryRequired, result.Conversation)
+	if result.RecordOnly {
+		msg.summary += "; record repaired, nothing copied"
+	}
 	return msg
 }
 

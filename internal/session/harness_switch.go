@@ -395,6 +395,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	var sourceBytes int64
 	var sourceInfo os.FileInfo // nil if the source is gone already, so it is checked again
 	if inst.ClaudeSessionID != "" {
+		setSwitchStep(opts, "resolve_session_id")
 		source, err := provenClaudeSource(inst)
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, journal, closable, err)
@@ -455,6 +456,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		j.StageCreated = true
 	}
 	if sourcePath != "" {
+		setSwitchStep(opts, "copying")
 		// If another build saved this journal as "prepared", its source may
 		// already be stopped, so a failed copy must not close it. No journal
 		// names that copy's folder then, so nothing else would remove it.
@@ -495,7 +497,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	}
 
 	if wasRunning && nativeSwitchRunning(inst) {
-		setSwitchStep(opts, "waiting_for_idle")
+		setSwitchStep(opts, "stopping")
 		if err := stopNativeClaudeSource(j, inst); err != nil {
 			return switchFailedOnStop(journalPath, j, inst, wasRunning, fmt.Errorf("stop source before install: %w", err))
 		}
@@ -506,6 +508,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	// A changed path/identity is a failure, never permission to fall back to an
 	// mtime scan.
 	if sourcePath != "" {
+		setSwitchStep(opts, "installing")
 		finalExport, exportErr := ExportClaudeContext(inst, 0)
 		if exportErr != nil {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("final source export failed: %w", exportErr))
@@ -553,6 +556,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
 		}
 		j.DestinationArchived = archived
+		noteTranscriptInstalled(opts)
 		if info, statErr := os.Stat(stageSidecar); statErr == nil && info.IsDir() {
 			if err := installStagedDirectory(stageSidecar, filepath.Join(filepath.Dir(dst), inst.ClaudeSessionID)); err != nil {
 				return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
@@ -737,6 +741,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		}
 		j.StageCreated = true
 	}
+	setSwitchStep(opts, "copying")
 	stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
 	if _, statErr := os.Stat(stagePath); os.IsNotExist(statErr) {
 		if err := copyFileVerified(sourcePath, stagePath); err != nil {
@@ -754,7 +759,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		return switchFailedBeforeStop(journalPath, j, closable, err)
 	}
 	if wasRunning && nativeSwitchRunning(inst) {
-		setSwitchStep(opts, "waiting_for_idle")
+		setSwitchStep(opts, "stopping")
 		if err := nativeSwitchStop(inst); err != nil {
 			return switchFailedOnStop(journalPath, j, inst, wasRunning, err)
 		}
@@ -782,6 +787,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, hashErr)
 		}
 	}
+	setSwitchStep(opts, "installing")
 	rel, err := filepath.Rel(ExpandPath(inst.getCodexHomeDir()), sourcePath)
 	if err != nil || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("Codex rollout is outside source CODEX_HOME"))
@@ -798,6 +804,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		return switchFailedNative(journalPath, j, err)
 	}
 	j.DestinationArchived = archived
+	noteTranscriptInstalled(opts)
 	j.State = switchInstalled
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		if wasRunning {
@@ -1026,6 +1033,14 @@ var (
 
 func startNativeSwitchInstance(inst *Instance) error {
 	return nativeSwitchStart(inst)
+}
+
+// noteTranscriptInstalled records on the receipt that this attempt installed
+// the conversation in the target account, even if a later step fails.
+func noteTranscriptInstalled(opts HarnessSwitchOptions) {
+	if opts.progress != nil {
+		opts.progress.TranscriptInstalled = true
+	}
 }
 
 // provenClaudeSource reads a native Claude switch's exact source and checks its
