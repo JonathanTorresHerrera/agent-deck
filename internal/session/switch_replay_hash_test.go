@@ -76,6 +76,7 @@ func switchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, atStop 
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	appendTurn(t, personal, sessionTurn("written on personal"))
 	inst.Account, inst.ClaudeTranscriptPath = "work", ""
+	moveStoredAccount(t, storage, inst.ID, "work") // the stale save
 	paneRunsOn(t, filepath.Join(f.home, ".claude-personal"))
 	return inst, first.nativeJournalPath, work, personal
 }
@@ -109,6 +110,7 @@ func codexSwitchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, at
 	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	inst.Account, inst.runtimeCodexHome = "", ""
+	moveStoredAccount(t, storage, inst.ID, "")
 	return inst, first.nativeJournalPath, rollout, first.DestinationPath
 }
 
@@ -319,6 +321,7 @@ func TestSwitchStandInSourceHash_AStaleCopyUnderAMultiRepoDisplayPathIsNotAMove(
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	require.FileExists(t, personal)
 	inst.Account, inst.ClaudeTranscriptPath = "work", "" // the record update is lost
+	moveStoredAccount(t, storage, inst.ID, "work")
 	require.NoError(t, os.Remove(work))
 
 	requireStandsIn(t, f, first.nativeJournalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
