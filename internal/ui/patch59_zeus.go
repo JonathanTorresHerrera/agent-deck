@@ -55,12 +55,26 @@ func isCenteredTUITool(tool string) bool {
 }
 
 // sessionTreeGlyph is treeGlyph for a session row: modern style blanks the
-// connector of a top-level session but keeps a child's.
-func sessionTreeGlyph(isSub bool, s string) string {
-	if modernStyle && isSub {
-		return treeLast
+// connector of a top-level session but keeps a nested child's. The elbow sits
+// one cell right of the classic connector, directly under the parent's status
+// glyph; modernSubChevron draws its arm in the chevron cell.
+//
+// nested is false for a sub-session drawn at group level (its parent is not
+// in the list): a connector there would point at an unrelated row above.
+func sessionTreeGlyph(nested bool, s string) string {
+	if modernStyle && nested {
+		return " └"
 	}
 	return treeGlyph(s)
+}
+
+// modernSubChevron fills a nested child's empty chevron cell with the
+// connector's arm, so the line reaches the status glyph.
+func modernSubChevron(nested bool, chevron string) string {
+	if modernStyle && nested && chevron == " " {
+		return TreeConnectorStyle.Render("─")
+	}
+	return chevron
 }
 
 // leadingBlankCells counts the cells of leading spaces in a captured line,

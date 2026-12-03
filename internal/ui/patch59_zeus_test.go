@@ -103,6 +103,18 @@ func TestPatch59_ModernKeepsSubSessionConnector(t *testing.T) {
 	if !strings.Contains(sub, "└─") {
 		t.Fatalf("modern sub-session lost its connector: %q", sub)
 	}
+	// The elbow hangs under the parent's status glyph.
+	top := render(false)
+	if got, want := ansi.StringWidth(sub[:strings.Index(sub, "└")]), ansi.StringWidth(top[:strings.Index(top, "○")]); got != want {
+		t.Fatalf("elbow at cell %d, parent glyph at %d:\n%q\n%q", got, want, top, sub)
+	}
+	// A sub-session drawn at group level (parent not listed) gets no connector.
+	var ob strings.Builder
+	h.renderSessionItem(&ob, session.Item{Type: session.ItemTypeSession, Session: inst, Level: 1, IsSubSession: true, IsLastSubSession: true},
+		false, map[string]sessionRenderState{inst.ID: st}, 80)
+	if orphan := ansi.Strip(ob.String()); strings.ContainsAny(orphan, "├└│─") {
+		t.Fatalf("orphan sub-session draws a connector: %q", orphan)
+	}
 	setModernStyle(false)
 	if classic := render(true); ansi.StringWidth(classic) != ansi.StringWidth(sub) {
 		t.Fatalf("sub-session row width changed: classic %q, modern %q", classic, sub)
