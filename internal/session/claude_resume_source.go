@@ -1288,7 +1288,7 @@ func installClaudeResumeSourceLocked(inst *Instance, plan *claudeResumeSourcePla
 		sessionLog.Warn("claude_resume_source_sync_failed", slog.String("path", logging.SanitizeValue(dst)), slog.String("error", logging.SanitizeValue(err.Error())))
 	}
 	fsyncDir(filepath.Dir(dst))
-	if verr := verifyClaudeResumeInstall(inst, plan.SessionID, dst, plan.Superset.LastUUID); verr != nil {
+	if verr := verifyClaudeResumeInstall(inst, plan.TargetDir, plan.SessionID, dst, plan.Superset.LastUUID); verr != nil {
 		return backup, rollbackClaudeResumeInstall(dst, backup, written, verr)
 	}
 	// The sidecar dir is merged only after the transcript passed verification,
@@ -1306,8 +1306,9 @@ func installClaudeResumeSourceLocked(inst *Instance, plan *claudeResumeSourcePla
 }
 
 // verifyClaudeResumeInstall checks that dst now ends at the superset's last
-// record and that the resume will read a conversation.
-func verifyClaudeResumeInstall(inst *Instance, sid, dst, wantUUID string) error {
+// record and that the resume reads dst itself: a primary-key copy that appears
+// during the install, or one in another project folder, would be read first.
+func verifyClaudeResumeInstall(inst *Instance, targetDir, sid, dst, wantUUID string) error {
 	info, err := os.Lstat(dst)
 	if err != nil {
 		return err
@@ -1318,6 +1319,17 @@ func verifyClaudeResumeInstall(inst *Instance, sid, dst, wantUUID string) error 
 	}
 	if got != wantUUID {
 		return fmt.Errorf("installed copy ends at record %q, want %q", got, wantUUID)
+	}
+	ti := resolveClaudeResumeTarget(inst, targetDir, sid)
+	if ti.err != nil {
+		return ti.err
+	}
+	want := filepath.Clean(dst)
+	if real, err := filepath.EvalSymlinks(dst); err == nil {
+		want = filepath.Clean(real)
+	}
+	if ti.readReal != want {
+		return fmt.Errorf("the resume would read %q, not %s", ti.readReal, dst)
 	}
 	if !sessionHasConversationData(inst, sid) {
 		return fmt.Errorf("the resume would not read %s", dst)

@@ -591,6 +591,25 @@ func TestClaudeResumeSource_FailedVerifyLeavesSidecarsAlone(t *testing.T) {
 	}
 }
 
+// Verification must fail unless the file the resume reads is the installed
+// file: a primary-key copy that is not dst is read first.
+func TestClaudeResumeSource_VerifyRequiresResumeToReadDst(t *testing.T) {
+	f := newCRSFixture(t)
+	conv := crsConv("u1", "u2")
+	targetDir := f.acct["acct-a"]
+
+	dst := crsWrite(t, f.path("acct-a"), conv)
+	if err := verifyClaudeResumeInstall(f.inst, targetDir, crsSID, dst, "u2"); err != nil {
+		t.Fatalf("verify with dst as the file the resume reads: %v", err)
+	}
+
+	// dst sits under another project key while a primary-key copy exists.
+	other := crsWrite(t, f.keyPath("acct-a", "other-key"), conv)
+	if err := verifyClaudeResumeInstall(f.inst, targetDir, crsSID, other, "u2"); err == nil {
+		t.Fatal("verify passed although the resume reads the primary-key copy, not dst")
+	}
+}
+
 func TestClaudeResumeSource_DivergentImportsNothing(t *testing.T) {
 	f := newCRSFixture(t)
 	shared := crsConv("u1", "u2")
