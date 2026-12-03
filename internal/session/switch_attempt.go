@@ -144,3 +144,13 @@ func (a *SwitchAttempt) Finish(outcome, step string, cause error) error {
 func RecordSwitchFailure(inst *Instance, target SwitchPreviewTarget, trigger, step string, cause error) error {
 	return NewSwitchAttempt(inst, target, trigger).Finish("failed", step, cause)
 }
+
+// RecordSwitchSaveFailure is a stub.
+func RecordSwitchSaveFailure(inst *Instance, trigger string, result *HarnessSwitchResult, cause error) error {
+	return nil
+}
+
+// RecordAccountSwitchSaveFailure is a stub.
+func RecordAccountSwitchSaveFailure(inst *Instance, trigger string, result *AccountSwitchResult, cause error) error {
+	return nil
+}
