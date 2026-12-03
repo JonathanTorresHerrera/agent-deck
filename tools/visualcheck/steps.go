@@ -651,19 +651,25 @@ func stepFork(w *widthRun) error {
 		if err != nil {
 			return false, err
 		}
-		if w.spec.width == 80 {
-			// The 24-line preview has no room to show the client's output.
-			return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-				strings.Contains(pane, "Status:  clean"), nil
-		}
-		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-			strings.Contains(pane, "Claude Code synthetic fixture") &&
-			!strings.Contains(pane, "Starting Claude session..."), nil
+		return forkPreviewSettled(pane, w.spec.width), nil
 	}, 30*time.Second); err != nil {
 		return fmt.Errorf("forked client did not settle: %w", err)
 	}
 	w.capture("14-fork")
 	return nil
+}
+
+// forkPreviewSettled keeps the existing size-specific client readiness checks
+// together with the displayed remote name captured by the fork golden.
+func forkPreviewSettled(pane string, width int) bool {
+	if width == 80 {
+		// The 24-line preview has no room to show the client's output.
+		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
+			strings.Contains(pane, "Status:  clean")
+	}
+	return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
+		strings.Contains(pane, "Claude Code synthetic fixture") &&
+		!strings.Contains(pane, "Starting Claude session...")
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }

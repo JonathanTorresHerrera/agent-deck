@@ -301,3 +301,64 @@ func TestCommittedGoldensKeepWholeDialogBoxes(t *testing.T) {
 		}
 	}
 }
+
+func TestForkPreviewSettled(t *testing.T) {
+	const title = "claude-waiting (fork)  ◐ waiting"
+	const name = "Name:    claude-waiting (fork)"
+	const output = "Claude Code synthetic fixture"
+	frame := func(lines ...string) string { return strings.Join(lines, "\n") }
+	cases := []struct {
+		name  string
+		width int
+		pane  string
+		want  bool
+	}{
+		{"narrow settled", 80, frame(title, "Status:  clean", name), true},
+		{"medium settled", 120, frame(title, name, output), true},
+		{"wide settled", 200, frame(title, name, output), true},
+		{"narrow early name", 80, frame(title, "Status:  clean", "Name:    auto petname — \"claude-waiting (fork)\" after restart"), false},
+		{"medium early name", 120, frame(title, output, "Name:    auto petname — \"claude-waiting (fork)\" after restart"), false},
+		{"wide early name", 200, frame(title, output, "Name:    auto petname — \"claude-waiting (fork)\" after restart"), false},
+		{"missing name", 120, frame(title, output), false},
+		{"wrong name", 120, frame(title, output, "Name:    claude-waiting"), false},
+		{"narrow missing clean", 80, frame(title, name, output), false},
+		{"medium missing output", 120, frame(title, name, "Status:  clean"), false},
+		{"wide missing output", 200, frame(title, name, "Status:  clean"), false},
+		{"medium still starting", 120, frame(title, name, output, "Starting Claude session..."), false},
+		{"wide still starting", 200, frame(title, name, output, "Starting Claude session..."), false},
+		{"not waiting", 120, frame(name, output, "claude-waiting (fork)  ● running"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := forkPreviewSettled(c.pane, c.width); got != c.want {
+				t.Fatalf("forkPreviewSettled = %v, want %v", got, c.want)
+			}
+		})
+	}
+	for _, c := range []struct {
+		file  string
+		width int
+	}{
+		{"14-fork_80x24.golden", 80},
+		{"14-fork_120x40.golden", 120},
+		{"14-fork_200x50.golden", 200},
+	} {
+		t.Run(c.file, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("testdata", "golden", c.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pane := string(raw)
+			if !forkPreviewSettled(pane, c.width) {
+				t.Fatal("approved fork golden must satisfy readiness")
+			}
+			if strings.Count(pane, name) != 1 {
+				t.Fatal("golden must contain exactly one expected remote name")
+			}
+			early := strings.Replace(pane, name, "Name:    auto petname — \"claude-waiting (fork)\" after restart", 1)
+			if forkPreviewSettled(early, c.width) {
+				t.Fatal("the observed early-name frame must not satisfy readiness")
+			}
+		})
+	}
+}
