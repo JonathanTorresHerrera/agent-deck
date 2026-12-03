@@ -48,13 +48,25 @@ def iso(dt):
 
 class RefreshTest(unittest.TestCase):
     def setUp(self):
+        # Cleanups are registered before the step they undo, so a setUp that
+        # fails part way still removes the folder and restores the environment.
         self.tmp = tempfile.mkdtemp(prefix="seat-usage-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = os.path.join(self.tmp, "home")
         self.router = os.path.join(self.tmp, "router")
         self.router_win = os.path.join(self.tmp, "router-win")
         for d in (self.home, self.router, self.router_win):
             os.makedirs(d)
-        self._env = {k: os.environ.get(k) for k in ("HOME", "JEV_ROUTER_HOME", "CODEX_HOME")}
+        saved = {k: os.environ.get(k) for k in ("HOME", "JEV_ROUTER_HOME", "CODEX_HOME")}
+
+        def restore_env():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(restore_env)
         os.environ["HOME"] = self.home
         os.environ["JEV_ROUTER_HOME"] = self.router
         os.environ.pop("CODEX_HOME", None)
@@ -66,14 +78,6 @@ class RefreshTest(unittest.TestCase):
         self.out = os.path.join(self.home, ".agent-deck", "seat-usage")
         self.assertEqual(self.mod.OUT, self.out)
         self.assertEqual(self.mod.ROUTER, self.router)
-
-    def tearDown(self):
-        for k, v in self._env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- fixtures ----------------------------------------------------------
 
