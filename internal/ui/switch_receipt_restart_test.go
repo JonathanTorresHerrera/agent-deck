@@ -241,3 +241,13 @@ func TestSwitchOfARestartingSessionIsAnnouncedWhileAnotherIsSelected(t *testing.
 			h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
 	}
 }
+
+// TestSwitchReceiptProgress_RemoteSessionsNotApplicable records why the
+// receipt poll has no remote (SSH) case. Switch receipts are files on this
+// host, keyed by local instance IDs: getSelectedSession returns nil for a
+// remote row, and a remote session's switch runs on its own host and writes
+// its receipt there. Mirrors TestDialogWidth_RemoteSessionsNotApplicable's
+// documented-skip convention.
+func TestSwitchReceiptProgress_RemoteSessionsNotApplicable(t *testing.T) {
+	t.Skip("not applicable: the switch receipt poll reads only local receipts, and getSelectedSession returns nil for remote rows")
+}
