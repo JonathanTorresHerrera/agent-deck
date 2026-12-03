@@ -241,9 +241,18 @@ func TestRestartSwitchLock_ProceedsAfterTheSwitchReleases(t *testing.T) {
 			inst := switchLockInstance(t, "released-"+entry.name)
 			release := holdSwitchLock(t, inst.ID)
 			waiting := switchLockWaitStarted(t)
-			var released, spawnedEarly atomic.Bool
+			// held says whether the switch still holds the session. It turns
+			// false in the same critical section as the release, so the spawn
+			// seam never sees the lock free while held is still true, or the
+			// reverse.
+			var mu sync.Mutex
+			held := true
+			var spawnedEarly atomic.Bool
 			instanceSpawnLockAcquireFn = func(string) (func(), error) {
-				if !released.Load() {
+				mu.Lock()
+				early := held
+				mu.Unlock()
+				if early {
 					spawnedEarly.Store(true)
 				}
 				return nil, errSwitchLockSpawnStop
@@ -251,8 +260,13 @@ func TestRestartSwitchLock_ProceedsAfterTheSwitchReleases(t *testing.T) {
 
 			call := goSwitchLockCall(t, release, func() error { return entry.call(inst) })
 			awaitSwitchLockWait(t, waiting)
-			released.Store(true)
+			// A call that does not wait for the lock reaches the spawn lock
+			// in this time, while the switch still holds the session.
+			time.Sleep(200 * time.Millisecond)
+			mu.Lock()
 			release()
+			held = false
+			mu.Unlock()
 
 			require.ErrorIs(t, call.result(t), errSwitchLockSpawnStop, "the call must go on to the spawn lock")
 			require.False(t, spawnedEarly.Load(), "the call reached the spawn lock before the switch released the session")

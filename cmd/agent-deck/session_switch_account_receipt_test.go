@@ -48,6 +48,7 @@ func TestCLISwitchAccountReceiptRecordsWhatTheSwitchDid(t *testing.T) {
 	require.Equal(t, false, refused["account_committed"])
 	refusedID, ok := refused["attempt_id"].(string)
 	require.True(t, ok)
+	require.NotEmpty(t, refusedID, "the refusal names its receipt")
 
 	// A stopped session: the conversation is copied, then the account moves.
 	stdout, stderr, code = runAgentDeck(t, home, "session", "switch-account", id, "personal", "--no-restart", "--json")
@@ -62,6 +63,7 @@ func TestCLISwitchAccountReceiptRecordsWhatTheSwitchDid(t *testing.T) {
 	require.NotEmpty(t, switched["operation_id"])
 	switchedID, ok := switched["attempt_id"].(string)
 	require.True(t, ok)
+	require.NotEmpty(t, switchedID, "the switch names its receipt")
 	copied, err := os.ReadFile(destination)
 	require.NoError(t, err)
 	require.Equal(t, conversation, string(copied))
@@ -74,6 +76,7 @@ func TestCLISwitchAccountReceiptRecordsWhatTheSwitchDid(t *testing.T) {
 		var row map[string]any
 		require.NoError(t, json.Unmarshal([]byte(line), &row))
 		attempt, _ := row["attempt_id"].(string)
+		require.NotEmpty(t, attempt, "every receipt names its attempt: %s", line)
 		receipts[attempt] = row
 	}
 	require.Contains(t, receipts, refusedID)
