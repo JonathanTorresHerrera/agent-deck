@@ -42,12 +42,19 @@ import (
 // switch executors and their rollbacks) must call startUnderSwitchLock or
 // startWithMessageUnderSwitchLock: the public entry points would wait for a
 // lock their own caller holds and fail with ErrSwitchInProgress.
+//
+// One nesting is deliberate: a cross-harness switch holds its source's lock
+// while it starts the new target through the public StartWithMessage, which
+// takes the target's lock. They are different files, and the target is a new
+// session; the bounded wait keeps any contention there from becoming a hang.
 
 // ErrSwitchInProgress is returned by Start, StartWithMessage, Restart,
 // RestartWithEnv and RestartFresh when the session's switch source lock is
-// still held after spawnSwitchLockWait. Nothing was started or stopped. It
-// wraps ErrSwitchBusy; the returned error also wraps ErrConfigLockBusy.
-var ErrSwitchInProgress = fmt.Errorf("%w: an account switch holds this session; try again when it finishes", ErrSwitchBusy)
+// still held after spawnSwitchLockWait. The holder is an account switch, or
+// another start or restart of the same session: they all take this lock.
+// Nothing was started or stopped. It wraps ErrSwitchBusy; the returned error
+// also wraps ErrConfigLockBusy.
+var ErrSwitchInProgress = fmt.Errorf("%w: an account switch, or another start or restart, holds this session; try again when it finishes", ErrSwitchBusy)
 
 // ErrStaleSessionRecord is returned by the same entry points when the stored
 // record's account or tool differs from this in-memory copy: something else,

@@ -264,16 +264,17 @@ func (r *Recoverer) Recover(as Assessment) Summary {
 		sum.Attempted++
 
 		if err := r.restart(c.Instance); err != nil {
-			// An account switch holding the session refused the restart before
-			// anything was stopped or started. That says nothing about tmux,
-			// spawn or credential health, so it neither feeds the failure brake
-			// nor reaches the auth gate, and like a session that came back on
-			// its own it does not consume an attempt: no boot happened.
+			// The session's switch lock refused the restart before anything was
+			// stopped or started: an account switch, or another start or restart,
+			// holds it. That says nothing about tmux, spawn or credential health,
+			// so it neither feeds the failure brake nor reaches the auth gate, and
+			// like a session that came back on its own it does not consume an
+			// attempt: no boot happened.
 			if errors.Is(err, session.ErrSwitchInProgress) {
 				attempts--
 				sum.Attempted--
 				res.Outcome = OutcomeSkipped
-				res.Reason = "an account switch is in progress for this session"
+				res.Reason = "busy: an account switch, or another start or restart, holds this session"
 				sum.Skipped++
 				sum.Results = append(sum.Results, res)
 				r.logf("fleet_recover_skipped_switch_in_progress", c)

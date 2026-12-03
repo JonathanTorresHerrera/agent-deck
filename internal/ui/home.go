@@ -8633,7 +8633,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch {
 			case errors.Is(msg.err, session.ErrSwitchInProgress):
 				// Refused before anything was stopped; the session is as it was.
-				h.setError(errors.New("account switch in progress, try again when it finishes"))
+				h.setError(errors.New("session busy (account switch, start or restart); try again when it finishes"))
 			case errors.Is(msg.err, session.ErrStaleSessionRecord):
 				// Another process (normally an account switch) changed this
 				// session since this TUI loaded it. Reload, then let the user

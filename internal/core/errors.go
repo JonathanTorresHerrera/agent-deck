@@ -22,8 +22,8 @@ const (
 	CodeUnknownCommand = "UNKNOWN_COMMAND"
 	CodeInternal       = "INTERNAL"
 
-	// CodeSwitchInProgress: an account switch held the session, so the start
-	// or restart did nothing. Try again when the switch finishes.
+	// CodeSwitchInProgress: an account switch, or another start or restart,
+	// held the session, so the start or restart did nothing. Try again later.
 	CodeSwitchInProgress = "SWITCH_IN_PROGRESS"
 )
 

@@ -693,8 +693,8 @@ const (
 	// confirm submission (delivery=typed_not_submitted, issue #1413).
 	ErrCodeDeliveryFailed = "DELIVERY_FAILED"
 	// ErrCodeSwitchInProgress: `session start|restart` did nothing because an
-	// account switch held the session. Exit status 75 (EX_TEMPFAIL): retry
-	// when the switch finishes.
+	// account switch, or another start or restart, held the session. Exit
+	// status 75 (EX_TEMPFAIL): retry when it finishes.
 	ErrCodeSwitchInProgress = "SWITCH_IN_PROGRESS"
 )
 

@@ -105,8 +105,8 @@ func failMessage(ctx context.Context, profile string, out SessionStartOut, cause
 }
 
 // startFailure is the error of a Start, StartWithMessage or Restart call that
-// failed. An account switch holding the session gets its own code, so callers
-// can tell "try again later" from a broken session.
+// failed. A session held by an account switch, or by another start or restart,
+// gets its own code, so callers can tell "try again later" from a broken session.
 func startFailure(verb string, err error) error {
 	code := CodeInvalid
 	if errors.Is(err, session.ErrSwitchInProgress) {
