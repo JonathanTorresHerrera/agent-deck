@@ -1,8 +1,8 @@
 [Unit]
-Description=agent-deck: hourly seat usage refresh
+Description=agent-deck: seat usage refresh every 15 minutes
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*:0/15
 OnBootSec=2min
 Persistent=true
 

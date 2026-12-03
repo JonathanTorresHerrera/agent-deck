@@ -4,7 +4,7 @@ package ui
 // ("Claude @claude-c0e6cb2b") the pane shows the seat's subscription account,
 // how much of each usage window is left with its reset time, and when that
 // was observed. The data is ~/.agent-deck/seat-usage/<seat>.json, written by
-// ~/.agent-deck/bin/seat-usage-refresh: hourly by seat-usage-refresh.timer,
+// ~/.agent-deck/bin/seat-usage-refresh: every 15 minutes by seat-usage-refresh.timer,
 // and by agent-deck itself after a seat switch (session.SwitchAttempt.Finish).
 // No file, no lines: the section looks as it did before.
 //
