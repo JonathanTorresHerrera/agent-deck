@@ -973,7 +973,7 @@ func codexInstallUnderLock(inst *Instance, id, dst string) (backup, next string,
 		return "", fresh.InstallPath, nil
 	}
 	started := time.Now()
-	backup, err = codexReplaceRollout(fresh.Superset, dst)
+	backup, err = codexReplaceRollout(fresh.Superset, fresh.Target, dst)
 	codexResumeMemo.Delete(inst.ID)
 	if err != nil {
 		return backup, "", err
@@ -992,18 +992,27 @@ func codexInstallUnderLock(inst *Instance, id, dst string) (backup, next string,
 }
 
 // codexReplaceRollout copies src over dst atomically: back up dst, copy src to
-// a temp file beside dst, fsync, verify, rename. dst is never opened for
-// writing, and src is only read.
-func codexReplaceRollout(src *codexRolloutCopy, dst string) (backup string, err error) {
+// a temp file beside dst, fsync, verify, rename. expect is the target copy the
+// selection compared (nil when the target held none); dst must still be exactly
+// that file. dst is never opened for writing, and src is only read.
+func codexReplaceRollout(src, expect *codexRolloutCopy, dst string) (backup string, err error) {
 	before, statErr := os.Lstat(dst)
 	existed := statErr == nil
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return "", fmt.Errorf("inspect Codex rollout %s: %w", dst, statErr)
 	}
+	if existed && (before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular()) {
+		return "", fmt.Errorf("refusing Codex recovery: %s is not a regular file; refusing to replace it", dst)
+	}
+	// Bytes written to dst after the selection compared it (a writer outside
+	// this session) are not in the superset: refuse rather than overwrite them.
+	switch {
+	case expect == nil && existed:
+		return "", fmt.Errorf("refusing Codex recovery: %s appeared after the copies were compared; start the session again", dst)
+	case expect != nil && (!existed || before.Size() != expect.Size || !before.ModTime().Equal(expect.ModTime)):
+		return "", fmt.Errorf("refusing Codex recovery: %s changed after the copies were compared; start the session again", dst)
+	}
 	if existed {
-		if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
-			return "", fmt.Errorf("refusing Codex recovery: %s is not a regular file; refusing to replace it", dst)
-		}
 		if backup, err = codexSnapshotPreResume(dst); err != nil {
 			return "", err
 		}
@@ -1034,8 +1043,8 @@ func codexReplaceRollout(src *codexRolloutCopy, dst string) (backup string, err 
 	if err := codexVerifyInstalledCopy(src, tmp); err != nil {
 		return backup, err
 	}
-	// A writer outside this session (a hand-started codex in the same home)
-	// must not lose bytes to the rename: refuse when dst changed since backup.
+	// The same guard for the backup and copy window: refuse when dst changed
+	// since it was backed up.
 	now, statErr := os.Lstat(dst)
 	switch {
 	case existed && (statErr != nil || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime())):

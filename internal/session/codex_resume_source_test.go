@@ -370,6 +370,48 @@ func TestCodexResumeSource_ArchivedTargetCopyRefuses(t *testing.T) {
 	requireNoCodexRSLitter(t, f.acctA, f.acctB)
 }
 
+// A writer outside the session touches the target after the copies were
+// compared: those bytes are not in the superset, so nothing is replaced.
+func TestCodexReplaceRollout_RefusesTargetChangedAfterSelection(t *testing.T) {
+	selectInstall := func(t *testing.T, f *codexRSFixture) *codexResumeSourcePlan {
+		t.Helper()
+		cfg, err := LoadUserConfig()
+		require.NoError(t, err)
+		plan, err := selectCodexResumeSource(cfg, f.inst, codexRSID)
+		require.NoError(t, err)
+		require.Equal(t, codexResumeInstall, plan.Verdict)
+		return plan
+	}
+	t.Run("target grew", func(t *testing.T) {
+		f := newCodexRSFixture(t)
+		target := writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"))
+		writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("L2"), codexRSLine("L3"))
+		plan := selectInstall(t, f)
+		require.NotNil(t, plan.Target)
+
+		appendCodexRSLines(t, target, codexRSLine("A2"))
+		grown := codexRSState(t, target)
+		_, err := codexReplaceRollout(plan.Superset, plan.Target, plan.InstallPath)
+		require.ErrorContains(t, err, "changed after the copies were compared")
+		requireCodexRSUnchanged(t, target, grown)
+		requireNoCodexRSLitter(t, f.acctA, f.acctB)
+	})
+	t.Run("target appeared", func(t *testing.T) {
+		f := newCodexRSFixture(t)
+		writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("L2"))
+		plan := selectInstall(t, f)
+		require.Nil(t, plan.Target)
+
+		require.NoError(t, os.MkdirAll(filepath.Dir(plan.InstallPath), 0o755))
+		require.NoError(t, os.WriteFile(plan.InstallPath, []byte(codexRSLine("other")+"\n"), 0o644))
+		appeared := codexRSState(t, plan.InstallPath)
+		_, err := codexReplaceRollout(plan.Superset, plan.Target, plan.InstallPath)
+		require.ErrorContains(t, err, "appeared after the copies were compared")
+		requireCodexRSUnchanged(t, plan.InstallPath, appeared)
+		requireNoCodexRSLitter(t, f.acctA, f.acctB)
+	})
+}
+
 func TestCodexResumeSource_TwoLiveCopiesInOneHomeRefuse(t *testing.T) {
 	f := newCodexRSFixture(t)
 	writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"))
