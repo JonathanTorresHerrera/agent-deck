@@ -173,6 +173,9 @@ func storedToolStillMatches(stored, current string) bool {
 // startWithMessageUnderSwitchLock. During a switch, the in-memory record is
 // ahead of both the stored row and the transcript the hooks last reported, on
 // purpose, so a check here would refuse the switch's own start of its target.
+// Refusing diverged copies is safe there, because it compares only the copies
+// on disk: a switch start's reconcile refuses them, and when its pane may
+// still run, reconcileResumeSourceBeforeStart calls guardClaudeResumeSource.
 func (i *Instance) underSwitchLockPreflight(op string) error {
 	if op == switchLockOpRestartFresh {
 		return nil
