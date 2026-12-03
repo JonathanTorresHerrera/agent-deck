@@ -103,6 +103,10 @@ func TestLegacyErrorCodeMapping(t *testing.T) {
 
 		// A switch holding the session: retry later (EX_TEMPFAIL).
 		core.CodeSwitchInProgress: {ErrCodeSwitchInProgress, 75},
+
+		// The session started on another account than it was launched with:
+		// a code of its own, so a caller can tell it from a failed start.
+		core.CodeProcessAccountMismatch: {ErrCodeProcessAccountMismatch, 1},
 	}
 	for in, want := range cases {
 		code, exit := legacyErrorCode(in)

@@ -93,7 +93,7 @@ func TestSpawnRefusal_StartReconcileRefusalRecordsNoSpawn(t *testing.T) {
 		call func(*Instance, uint64) error
 	}{
 		{"Start", (*Instance).startSpawnLocked},
-		{"StartWithMessage", func(i *Instance, before uint64) error { return i.startWithMessageSpawnLocked("x", before) }},
+		{"StartWithMessage", func(i *Instance, before uint64) error { return i.startWithMessageSpawnLocked("x", before, true) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCRSFixture(t)
