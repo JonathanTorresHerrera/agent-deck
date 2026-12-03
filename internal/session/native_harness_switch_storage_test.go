@@ -436,12 +436,17 @@ func TestCommitNativeHarnessSwitch_PreservesConcurrentMonitorAndUnrelatedEdits(t
 }
 
 func TestCommitNativeHarnessSwitch_RefusesMeaningfulSourceConflicts(t *testing.T) {
-	for name, mutate := range map[string]func(*Instance){
-		"account":   func(inst *Instance) { inst.Account = "other" },
-		"tool":      func(inst *Instance) { inst.Tool = "shell" },
-		"command":   func(inst *Instance) { inst.Command = "claude --other" },
-		"path":      func(inst *Instance) { inst.ProjectPath = t.TempDir() },
-		"native ID": func(inst *Instance) { inst.ClaudeSessionID = "native-other" },
+	for name, mutate := range map[string]func(*testing.T, *Instance){
+		"account": func(t *testing.T, inst *Instance) {
+			// A full save moves a Claude account only with a proven
+			// record-only permission (account_change_permission.go).
+			require.NoError(t, AllowAccountChangeOnNextSave(inst, "other", ProofSameConfigDir))
+			inst.Account = "other"
+		},
+		"tool":      func(_ *testing.T, inst *Instance) { inst.Tool = "shell" },
+		"command":   func(_ *testing.T, inst *Instance) { inst.Command = "claude --other" },
+		"path":      func(t *testing.T, inst *Instance) { inst.ProjectPath = t.TempDir() },
+		"native ID": func(_ *testing.T, inst *Instance) { inst.ClaudeSessionID = "native-other" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			storage := newTestStorage(t)
@@ -451,7 +456,7 @@ func TestCommitNativeHarnessSwitch_RefusesMeaningfulSourceConflicts(t *testing.T
 			require.NoError(t, err)
 			concurrent, err := storage.Load()
 			require.NoError(t, err)
-			mutate(concurrent[0])
+			mutate(t, concurrent[0])
 			require.NoError(t, storage.Save(concurrent))
 
 			result := nativeHarnessCommitResult(switcher[0], "spare")

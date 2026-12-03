@@ -1158,15 +1158,18 @@ func commitNativeSwitchAccount(path string, j *switchJournal, inst *Instance, ac
 	if inst == nil || j == nil {
 		return false, fmt.Errorf("native switch commit is missing source identity")
 	}
-	inst.Account = account
-	if IsCodexCompatible(inst.Tool) {
-		inst.runtimeCodexHome = j.Target.CodexHome
-	}
 	j.State = switchCommitted
 	if err := harnessSwitchJournalWrite(path, j); err != nil {
 		returnCause := fmt.Errorf("persist native switch commit: %w", err)
 		_, rollbackErr := switchFailedAfterStop(path, j, inst, wasRunning, returnCause)
 		return false, rollbackErr
+	}
+	// The target goes into memory only now, right before storage commits it:
+	// a full save that runs in between (the TUI's) refuses an account its
+	// snapshot does not hold (savedAccountChange).
+	inst.Account = account
+	if IsCodexCompatible(inst.Tool) {
+		inst.runtimeCodexHome = j.Target.CodexHome
 	}
 	if storage == nil {
 		// The caller's own commit writes it to storage. The target starts

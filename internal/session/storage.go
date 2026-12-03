@@ -456,6 +456,7 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	UpdateClaudeSessionsWithDedup(instances)
 	updates := make([]statedb.InstanceSnapshot, len(instances))
 	clearIntents := make([]bool, len(instances))
+	var permitted []int // instances whose account change a permission allows
 	for i, inst := range instances {
 		if inst == nil {
 			return nil, fmt.Errorf("nil instance")
@@ -470,6 +471,13 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 			updates[i].Original = snapshot.original
 			updates[i].Stored = snapshot.stored
 		}
+		// A Claude or Codex account moves only with its conversation, which
+		// a full save can't carry (account_change_permission.go).
+		if ok, err := savedAccountChange(inst, updates[i]); err != nil {
+			return nil, err
+		} else if ok {
+			permitted = append(permitted, i)
+		}
 	}
 	groupBatch, err := s.prepareGroupSave(groupTree)
 	if err != nil {
@@ -478,6 +486,9 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	result, err := s.db.MergeRegistrySnapshots(updates, groupBatch.updates)
 	if err != nil {
 		return nil, fmt.Errorf("failed to save instances: %w", err)
+	}
+	for _, i := range permitted {
+		useAccountChangePermission(instances[i], updates[i].Desired.Account)
 	}
 	for i, inst := range instances {
 		// Only the submitted representation was saved. Reading the live model
