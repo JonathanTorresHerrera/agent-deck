@@ -10189,10 +10189,25 @@ func (i *Instance) reconcileResumeSourceBeforeStart() error {
 // that is not nil, as a variable so tests can answer for tmux. Production never
 // replaces it.
 var paneMayStillRunProbe = func(s *tmux.Session) bool {
-	if exists, err := s.ProbeExists(); err == nil && !exists {
+	return paneMayStillRunFrom(s.ProbeExists, s.ProbePaneDead)
+}
+
+// paneMayStillRunFrom decides paneMayStillRun from tmux's own answers: false
+// only when tmux says the session is gone, or that the pane its agent runs in
+// has exited. Any question tmux leaves unanswered counts as running, and the
+// pane isn't asked at all while the session's existence is unknown. The pane
+// cache is never consulted: it is kept by session name for up to 4 s, so its
+// "dead" can describe an earlier pane of a session with the same name.
+func paneMayStillRunFrom(probeExists, probePaneDead func() (bool, error)) bool {
+	exists, err := probeExists()
+	if err != nil {
+		return true
+	}
+	if !exists {
 		return false
 	}
-	return !s.IsPaneDead()
+	dead, err := probePaneDead()
+	return err != nil || !dead
 }
 
 // paneMayStillRun reports whether this session's tmux pane may still run a
