@@ -203,15 +203,39 @@ func TestPatch58_OldHealthSaysAsOf(t *testing.T) {
 }
 
 func TestPatch58_NarrowPaneTruncates(t *testing.T) {
-	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58Health("claude", "probe_failing", "true", true, p58Stale))})
-	out := ansi.Strip(p58Preview(t, "claude-5", "claude", 41))
-	for i, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		if cellWidth(l) > 41 {
-			t.Fatalf("line %d too wide (%d): %q", i, cellWidth(l), l)
+	p58Dir(t, map[string]string{
+		"claude-5": p58Record("claude-5", "claude", p58Health("claude", "probe_failing", "true", true, p58Stale)),
+		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Stale)),
+		"claude-2": p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Stale)),
+	})
+	for _, w := range []int{41, 45} {
+		prefix := map[string]string{
+			"claude-5": "Health:  usage check failing",
+			"claude-7": "Health:  login 27 days old",
+			"claude-2": "Usage:   signed out, run /login",
+		}
+		for seat, want := range prefix {
+			out := ansi.Strip(p58Preview(t, seat, "claude", w))
+			for i, l := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+				if cellWidth(l) > w {
+					t.Fatalf("%s width %d: line %d too wide (%d): %q", seat, w, i, cellWidth(l), l)
+				}
+			}
+			if l := p58Line(t, out, strings.SplitN(want, " ", 2)[0]); !strings.HasPrefix(l, want) || !strings.HasSuffix(l, "…") {
+				t.Fatalf("%s width %d: line %q", seat, w, l)
+			}
 		}
 	}
-	if h := p58Line(t, out, "Health:"); !strings.HasPrefix(h, "Health:  usage check failing") || !strings.HasSuffix(h, "…") {
-		t.Fatalf("narrow health line %q", h)
+}
+
+// The contract's signed-out text wins over "no reading since reset".
+func TestPatch58_SignedOutBeatsAllWindowsReset(t *testing.T) {
+	p58Dir(t, map[string]string{"claude-2": `{"seat":"claude-2","provider":"claude",
+	 "windows":[{"name":"seven_day","label":"week","used_pct":99,"resets_at":"2026-12-01T10:00:00Z","observed_at":"2026-11-28T15:13:59Z"}],
+	 "usage_observed_at":"2026-11-28T15:13:59Z","health":` + p58Health("claude", "signed_out", "false", false, p58Fresh) + `}`})
+	u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:")
+	if !strings.HasPrefix(u, "Usage:   signed out, run /login · last reading ") || strings.Contains(u, "no reading since") {
+		t.Fatalf("usage line %q", u)
 	}
 }
 
