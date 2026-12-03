@@ -412,6 +412,12 @@ func handleSessionStart(profile string, args []string) {
 		exitMessageNotSent(out, profile, inst.ID, inst.Title,
 			startMessageNotSentJSON(inst.ID, inst.Title, tmuxName, inst.ClaudeSessionID, messageErr), messageErr)
 	}
+	// Start returned nil, but its Claude process runs on another account: the
+	// session is running and saved, and nothing is undone.
+	if mismatch := inst.ProcessAccountMismatch(); mismatch != nil {
+		reportProcessAccountMismatch(out, "start", inst, mismatch)
+		os.Exit(1)
+	}
 
 	// --attach: drop the user into the freshly started session's pane. This
 	// suspends the CLI into tmux and blocks until the user detaches, so the
@@ -939,6 +945,14 @@ func handleSessionRestart(profile string, args []string) {
 	// Save updated state
 	if err := saveSessionData(storage, instances, groups); err != nil {
 		out.Error(fmt.Sprintf("failed to save session state: %v", err), ErrCodeInvalidOperation)
+		os.Exit(1)
+	}
+
+	// The restart succeeded, but its Claude process runs on another account:
+	// the session is running and saved, and nothing is undone.
+	if mismatch := inst.ProcessAccountMismatch(); mismatch != nil {
+		reportProcessAccountMismatch(out, "restart", inst, mismatch)
+		session.RecordSessionEvent(profile, inst.ID, health.KindRestart, nil)
 		os.Exit(1)
 	}
 
@@ -4256,8 +4270,9 @@ const (
 	// typed. The text may have been typed.
 	deliverySendFailed = "send_failed"
 	// deliveryComposerBlocked: no input sent because composer safety was not
-	// established, or (reason agent_pane_unconfirmed) the session's Claude
-	// pane could not be confirmed.
+	// established, (reason agent_pane_unconfirmed) the session's Claude pane
+	// could not be confirmed, or (reason process_account_mismatch) a start's
+	// new Claude process runs on another account than it was launched with.
 	deliveryComposerBlocked = "composer_blocked"
 	// deliveryTargetBusy: no input sent because another send still held the
 	// per-target lock after the bounded wait (messaging audit P2-2, #2104).

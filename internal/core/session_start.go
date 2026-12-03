@@ -62,11 +62,14 @@ func MessageNotSentText(id, title string, cause error) string {
 	return fmt.Sprintf("session '%s' (%s): started, message not sent: %v", title, id, cause)
 }
 
-// MessageStopped reports whether err stopped a message with nothing wrong with
-// its session: Claude's folder-trust prompt stopped it, or the session's Claude
-// pane could not be confirmed. A start that fails this way keeps its session.
+// MessageStopped reports whether err stopped a message but left its session
+// started: Claude's folder-trust prompt stopped it, the session's Claude pane
+// could not be confirmed, or the new Claude process runs on another account
+// than the one it was launched with (session.ErrProcessAccountMismatch). A
+// start that fails this way keeps its session.
 func MessageStopped(err error) bool {
-	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed)
+	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed) ||
+		errors.Is(err, session.ErrProcessAccountMismatch)
 }
 
 // MessageStopDelivery is the delivery and reason code that `session send`
@@ -81,8 +84,50 @@ func MessageStopDelivery(err error) (delivery, reasonCode string) {
 		return "send_failed", send.CodexDialogTrust
 	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
 		return "composer_blocked", send.AgentPaneUnconfirmed
+	case errors.Is(err, session.ErrProcessAccountMismatch):
+		return "composer_blocked", send.ProcessAccountMismatch
 	}
 	return "send_failed", ""
+}
+
+// ProcessAccountMismatch is the error data of a start or restart whose new
+// Claude process runs on another account than the one it was launched with.
+// The session is running and saved.
+type ProcessAccountMismatch struct {
+	ID      string                        `json:"id"`
+	Title   string                        `json:"title"`
+	Tmux    string                        `json:"tmux,omitempty"`
+	Verb    string                        `json:"verb"`
+	Verdict session.ProcessAccountVerdict `json:"process_account"`
+}
+
+// ProcessAccountMismatchText is what every surface says about a session that
+// verb (start or restart) left running on another account.
+func ProcessAccountMismatchText(verb, id, title string, cause error) string {
+	return fmt.Sprintf("session '%s' (%s) %sed, but %v", title, id, verb, cause)
+}
+
+// processAccountFailure returns the error for a session that verb (start or
+// restart) left running and saved on another account, or nil when the check
+// after its spawn found no mismatch.
+func processAccountFailure(verb string, inst *session.Instance) error {
+	mismatch := inst.ProcessAccountMismatch()
+	if mismatch == nil {
+		return nil
+	}
+	data := &ProcessAccountMismatch{ID: inst.ID, Title: inst.Title, Verb: verb}
+	if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
+		data.Tmux = tmuxSess.Name
+	}
+	if v := inst.ProcessAccount(); v != nil {
+		data.Verdict = *v
+	}
+	return &Error{
+		Code:    CodeProcessAccountMismatch,
+		Message: ProcessAccountMismatchText(verb, inst.ID, inst.Title, mismatch),
+		Data:    data,
+		Cause:   mismatch,
+	}
 }
 
 // failMessage returns the error for a session that started and was saved, but
@@ -196,6 +241,11 @@ func (deps Deps) sessionStartOnce(ctx context.Context, in SessionStartIn) (Sessi
 	out.ClaudeSessionID = inst.ClaudeSessionID
 	if messageErr != nil {
 		return SessionStartOut{}, failMessage(ctx, in.Profile, out, messageErr)
+	}
+	// Start returns nil when its Claude process runs on another account: the
+	// session is running and saved, and this reports it.
+	if err := processAccountFailure("start", inst); err != nil {
+		return SessionStartOut{}, err
 	}
 	out.Message = in.Message
 	return out, nil

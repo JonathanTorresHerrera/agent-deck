@@ -123,6 +123,11 @@ func (deps Deps) sessionRestartOnce(ctx context.Context, in SessionRestartIn) (S
 	AfterFunc(ctx, func() {
 		session.RecordSessionEvent(in.Profile, inst.ID, health.KindRestart, nil)
 	})
+	// The restart itself succeeded; its new Claude process may still run on
+	// another account (see processAccountFailure).
+	if err := processAccountFailure("restart", inst); err != nil {
+		return SessionRestartOut{}, err
+	}
 	return out, nil
 }
 

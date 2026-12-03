@@ -117,7 +117,7 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 		// would launch a twin.
 		data["started"] = true
 		data["message_sent"] = false
-		cause := fmt.Errorf("the session exists, but its launch message was stopped (by Claude's folder-trust prompt, or because its Claude pane could not be confirmed), and a retry does not send it. Check the session, answer the prompt if it is waiting, then use `agent-deck session send %s`", existing.ID)
+		cause := fmt.Errorf("the session exists, but its launch message was stopped (by Claude's folder-trust prompt, because its Claude pane could not be confirmed, or because its Claude process runs on another account than the one it was launched with), and a retry does not send it. Check the session, answer the prompt if it is waiting, then use `agent-deck session send %s`", existing.ID)
 		out.ErrorWithData(core.MessageNotSentText(existing.ID, existing.Title, cause), ErrCodeDeliveryFailed, data)
 		os.Exit(1)
 	}
