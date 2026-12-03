@@ -286,8 +286,9 @@ func resetSeatHealthScan() {
 
 // seatHealthSeats is every seat file in the folder that carries health,
 // listed at most once per seatHealthScanTTL (real time, not seatUsageNow).
-// The alias records "claude" and "codex" are left out: they carry their
-// owner's health, so counting them would name one login twice.
+// A record with default_of set is an alias of another seat's login and is
+// left out, so one login is named once. A seat that only happens to be named
+// "claude" or "codex" and has its own login is counted.
 func seatHealthSeats() []seatHealthSeat {
 	dir := seatUsageDir()
 	seatHealthScan.Lock()
@@ -309,14 +310,11 @@ func seatHealthSeats() []seatHealthSeat {
 			continue
 		}
 		seat := strings.TrimSuffix(name, ".json")
-		if seat == "claude" || seat == "codex" {
-			continue
-		}
 		// A seat file is a few KB; anything this big is not one (contract 6.M).
 		if info, err := e.Info(); err != nil || info.Size() > seatHealthMaxFile {
 			continue
 		}
-		if u := loadSeatUsage(seat); u != nil && u.Health != nil {
+		if u := loadSeatUsage(seat); u != nil && u.Health != nil && u.DefaultOf == "" {
 			seatHealthScan.seats = append(seatHealthScan.seats, seatHealthSeat{seat: seat, usage: u})
 		}
 	}

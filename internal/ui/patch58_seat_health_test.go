@@ -469,17 +469,39 @@ func TestPatch58_BadgeSeveralSeats(t *testing.T) {
 // The claude / codex alias records carry their owner's health: one login is
 // one seat in the badge.
 func TestPatch58_BadgeCountsAnAliasOnce(t *testing.T) {
+	// One login is named once: a record that says it is the default alias of another seat (default_of) is skipped,
+	// whatever its name. A seat named "codex" with its own login and no default_of is a seat like any other.
 	h := p58Health("claude", "signed_out", "false", false, p58Fresh)
 	cx := p58Health("codex", "signed_out", "false", false, p58Fresh)
+	alias := func(seat, provider, owner string, health string) string {
+		return strings.Replace(p58Record(seat, provider, health), `"seat":"`+seat+`",`, `"seat":"`+seat+`","default_of":"`+owner+`",`, 1)
+	}
+	seats := func(items []seatAttentionItem) []string {
+		var out []string
+		for _, it := range items {
+			out = append(out, it.seat)
+		}
+		return out
+	}
+
 	p58Dir(t, map[string]string{
 		"claude-1": p58Record("claude-1", "claude", h),
-		"claude":   strings.Replace(p58Record("claude", "claude", h), `"seat":"claude",`, `"seat":"claude","default_of":"claude-1",`, 1),
+		"claude":   alias("claude", "claude", "claude-1", h),
 		"codex-3":  p58Record("codex-3", "codex", cx),
 		"codex":    p58Record("codex", "codex", cx),
 	})
-	items := seatAttention()
-	if len(items) != 2 || items[0].seat != "claude-1" || items[1].seat != "codex-3" {
-		t.Fatalf("items %+v", items)
+	if got := strings.Join(seats(seatAttention()), ","); got != "claude-1,codex,codex-3" {
+		t.Fatalf("own codex seat: items %s, want claude-1,codex,codex-3", got)
+	}
+
+	p58Dir(t, map[string]string{
+		"claude-1": p58Record("claude-1", "claude", h),
+		"claude":   alias("claude", "claude", "claude-1", h),
+		"codex-3":  p58Record("codex-3", "codex", cx),
+		"codex":    alias("codex", "codex", "codex-3", cx),
+	})
+	if got := strings.Join(seats(seatAttention()), ","); got != "claude-1,codex-3" {
+		t.Fatalf("codex alias of codex-3: items %s, want claude-1,codex-3", got)
 	}
 }
 

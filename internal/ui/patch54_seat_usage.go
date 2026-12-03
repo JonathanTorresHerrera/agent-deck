@@ -48,7 +48,8 @@ type seatUsage struct {
 	CheckedAt       string            `json:"checked_at"`
 	Note            string            `json:"note"`
 	Credits         float64           `json:"credits"`
-	Health          *seatHealth       `json:"health"` // Patch 58
+	Health          *seatHealth       `json:"health"`     // Patch 58
+	DefaultOf       string            `json:"default_of"` // Patch 58: set on an alias record ("claude", "codex")
 }
 
 // seatUsageDir is overridable in tests.
