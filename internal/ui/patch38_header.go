@@ -67,7 +67,7 @@ func (h *Home) buildHeaderStatsWith(running, waiting, idle, stopped, errored int
 	addStat(session.StatusIdle, idle, "○", "idle", lipgloss.NewStyle().Foreground(ColorText))
 	// Issue #953: stopped sessions get their own segment so users can see
 	// at a glance how many sessions are intentionally off vs. errored.
-	addStat(session.StatusStopped, stopped, "■", "stopped", lipgloss.NewStyle().Foreground(ColorTextDim))
+	addStat(session.StatusStopped, stopped, modernStatusIcon("■"), "stopped", lipgloss.NewStyle().Foreground(ColorTextDim))
 	addStat(session.StatusError, errored, "✕", "error", lipgloss.NewStyle().Foreground(ColorRed))
 
 	var segs []string

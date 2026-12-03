@@ -51,7 +51,7 @@ func wrappedContinuation(item session.Item) string {
 	if last {
 		return "  "
 	}
-	return TreeConnectorStyle.Render("│") + " "
+	return TreeConnectorStyle.Render(treeGlyph("│")) + " "
 }
 
 // wrappedBaseIndent is the unselected indent (the selected sub-session row
@@ -65,7 +65,7 @@ func wrappedBaseIndent(item session.Item) string {
 		if item.ParentIsLastInGroup {
 			return groupIndent + "  "
 		}
-		return groupIndent + " " + TreeConnectorStyle.Render("│")
+		return groupIndent + " " + TreeConnectorStyle.Render(treeGlyph("│"))
 	}
 	return strings.Repeat(treeEmpty, item.Level-1)
 }

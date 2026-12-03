@@ -3915,6 +3915,12 @@ type DisplaySettings struct {
 	// badges on the second. Default: false (one line per session).
 	WrapRows bool `toml:"wrap_rows,omitempty"`
 
+	// ModernStyle (patch 57) restyles the main screen without moving anything:
+	// a full-width selection bar, receding stopped rows, no tree connector
+	// lines, muted pane titles on one rule, left-aligned section headings and
+	// labelled preview rows. Default: false (the historical look).
+	ModernStyle bool `toml:"modern_style,omitempty"`
+
 	// ShowAidaSuffix shows the literal " (Aida)" suffix that sessions launched
 	// by Aida via agent-deck-mcp carry on their title. Default: false (hidden
 	// in the SESSIONS list rows only; the stored title is never modified).

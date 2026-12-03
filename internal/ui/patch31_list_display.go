@@ -27,6 +27,7 @@ func (h *Home) applyListDisplaySettings(d session.DisplaySettings) {
 	h.showAidaSuffix = d.ShowAidaSuffix       // Patch 38 (responsive)
 	h.showProviderBadge = d.ShowProviderBadge // Patch 45
 	h.headerLegend = d.HeaderLegend           // Patch 56
+	setModernStyle(d.ModernStyle)             // Patch 57
 	if h.wrapRows != d.WrapRows {             // Patch 48: row heights changed
 		h.wrapRows = d.WrapRows
 		h.syncViewport()
