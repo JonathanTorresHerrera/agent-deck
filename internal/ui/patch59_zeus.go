@@ -1,6 +1,6 @@
 package ui
 
-// Patch 58 (Zeus presentation). Zeus is the local model (OpenCode under a
+// Patch 59 (Zeus presentation). Zeus is the local model (OpenCode under a
 // wrapper, a custom tool in config.toml), and the deck drew it as an
 // afterthought:
 //
