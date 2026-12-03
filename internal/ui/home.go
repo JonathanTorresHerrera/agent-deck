@@ -22856,7 +22856,7 @@ func (h *Home) renderSessionItem(
 		h.renderWrappedSessionRow(b, wrappedSessionRow{
 			item: item, selected: selected, listWidth: listWidth,
 			line1Prefix: strings.Repeat(" ", leftGutterWidth) + baseIndent + selectionPrefix +
-				treeStyle.Render(treeGlyph(treeConnector)) + windowChevron + status + " ",
+				treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)) + windowChevron + status + " ",
 			statusWidth: cellWidth(status),
 			title:       displayTitle,
 			titleStyle:  titleStyle,
@@ -22871,7 +22871,7 @@ func (h *Home) renderSessionItem(
 	// Include the stored slot in the existing badge/title cell budget. Normal
 	// titles need the same reservation as auto-names so the badge stays visible.
 	reserved := leftGutterWidth + cellWidth(baseIndent) + cellWidth(selectionPrefix) +
-		cellWidth(treeStyle.Render(treeGlyph(treeConnector))) + cellWidth(windowChevron) +
+		cellWidth(treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector))) + cellWidth(windowChevron) +
 		cellWidth(status) + 1 + cellWidth(tool) +
 		cellWidth(maestroBadge) + cellWidth(yoloBadge) + cellWidth(worktreeBadge) +
 		cellWidth(sandboxBadge) + cellWidth(archivedBadge) + cellWidth(multiRepoBadge) + cellWidth(sshBadge) +
@@ -22953,7 +22953,7 @@ func (h *Home) renderSessionItem(
 		strings.Repeat(" ", leftGutterWidth),
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeGlyph(treeConnector)),
+		treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)),
 		windowChevron,
 		status,
 		title,
@@ -24688,6 +24688,9 @@ func (h *Home) renderPreviewPane(width, height int) string {
 			if toolDef.Icon != "" {
 				toolName = toolDef.Icon + " " + toolName
 			}
+			if isZeusTool(selected.Tool) { // Patch 59: a local model has no seat
+				toolName, agentSeat = zeusSectionLabel(selected.Tool), ""
+			}
 			agentHdr = h.writePreviewSectionHeader(&b, previewSectionAgent, toolName+agentSeat, width-4) // Patch 38
 			renderSeatUsageLines(&b, selected, width-4)                                                  // Patch 54
 
@@ -24703,6 +24706,16 @@ func (h *Home) renderPreviewPane(width, height int) string {
 
 				b.WriteString(labelStyle.Render("Session: "))
 				b.WriteString(valueStyle.Render(genericID))
+				b.WriteString("\n")
+			} else if isZeusTool(selected.Tool) {
+				// Patch 59: Zeus has no session ID for the deck to bind, so
+				// "Not connected" was always shown, even while it worked.
+				statusText, statusStyle := connectionStatusLine(selected.IsArchived(), selectedStatus)
+				b.WriteString(labelStyle.Render("Status:  "))
+				b.WriteString(statusStyle.Render(statusText))
+				b.WriteString("\n")
+				b.WriteString(labelStyle.Render("Model:   "))
+				b.WriteString(lipgloss.NewStyle().Foreground(ColorText).Render(zeusModelLabel))
 				b.WriteString("\n")
 			} else {
 				statusStyle := lipgloss.NewStyle().Foreground(ColorText)
@@ -25121,6 +25134,11 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		currentContent := b.String()
 		headerLines := strings.Count(currentContent, "\n") + 1 // +1 for the current line
 		lines := strings.Split(preview, "\n")
+		// Patch 59: a full-screen TUI (OpenCode, so Zeus) centres its screen
+		// in a pane wider than this one; pull each block back to the left.
+		if isCenteredTUITool(selected.Tool) {
+			lines = reflowCenteredLines(lines)
+		}
 
 		// Strip trailing empty lines BEFORE truncation
 		// This ensures we show actual content, not empty trailing lines when space is limited
