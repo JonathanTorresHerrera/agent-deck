@@ -40,9 +40,10 @@ type HarnessSwitchOptions struct {
 	// predates the source's) is always archived automatically regardless of
 	// this flag.
 	ArchiveDestination bool
-	// ArchiveOnlyIfHeld narrows ArchiveDestination: a destination that is not
-	// provably stale is archived only when the staged source holds its last
-	// conversation record (claudeCopyHoldsLastRecord, the rule superset
+	// ArchiveOnlyIfHeld narrows both ArchiveDestination and the automatic
+	// archive of a stale destination: a destination that is not a strict
+	// prefix of the source is archived only when the staged source holds its
+	// last conversation record (claudeCopyHoldsLastRecord, the rule superset
 	// selection installs by), checked under the destination's install lock. A
 	// Codex rollout has no such record, so nothing is archived. `session set
 	// <id> account` sets it: no resume reads an archived copy.
@@ -1713,8 +1714,8 @@ func backupStaleSidecarFile(target string) (string, error) {
 // newer, or whose staleness cannot be determined, still refuses by default;
 // archiveDestination authorizes archiving it anyway (the CLI
 // --archive-destination flag / TUI "Archive destination copy and switch"
-// action); with archiveOnlyIfHeld, only when the stage holds the
-// destination's last conversation record.
+// action). With archiveOnlyIfHeld, any archive here, stale or authorized,
+// needs the stage to hold the destination's last conversation record.
 func installStagedArtifact(stage, destination, expectedHash string, archiveDestination, archiveOnlyIfHeld bool) (archivedPath string, err error) {
 	if expectedHash == "" {
 		return "", fmt.Errorf("staged source hash is required")
@@ -1793,8 +1794,10 @@ func installStagedArtifact(stage, destination, expectedHash string, archiveDesti
 			return "", fmt.Errorf("%w; preserving both files and refusing overwrite: %s", ErrSwitchDestinationDivergent, destination)
 		}
 		// Here, under the install lock and as late as the checks above: a
-		// copy that gained turns since the caller looked is not archived.
-		if !stale && archiveOnlyIfHeld && !claudeCopyHoldsLastRecord(stage, destination) {
+		// copy that gained turns since the caller looked is not archived, nor
+		// is a stale one (older newest event) that holds a turn the source
+		// lacks.
+		if archiveOnlyIfHeld && !claudeCopyHoldsLastRecord(stage, destination) {
 			return "", fmt.Errorf("%w; it may hold turns the source lacks, so it is not archived: %s", ErrSwitchDestinationDivergent, destination)
 		}
 		archivedPath, err = archiveStaleDestination(destination)

@@ -138,7 +138,9 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 	if !decision.proof.IsZero() {
 		return commitSetAccountRecordOnly(inst, account, decision, opts.Storage, lock, attempt)
 	}
-	if opts.ArchiveDestination {
+	// A Codex rollout is left to the install, which archives none under
+	// ArchiveOnlyIfHeld: a target home without one takes the plain install.
+	if opts.ArchiveDestination && IsClaudeCompatible(inst.Tool) {
 		if risk, divergent := setAccountArchiveRisk(cfg, inst, target); risk != "" {
 			lock.Release()
 			err := fmt.Errorf("refusing --archive-destination for session %s: %s, and no resume reads an archived copy; %s. Nothing was changed",

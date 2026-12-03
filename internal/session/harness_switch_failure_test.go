@@ -65,15 +65,24 @@ func TestHarnessSwitchFailure_ArchiveOnlyIfHeld(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		stage, dest string
+		explicit    bool // archiveDestination, the --archive-destination flag
 		onlyIfHeld  bool
 		archived    bool
 	}{
 		{"a destination with a turn the stage lacks is kept",
-			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), true, false},
+			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), true, true, false},
 		{"a destination whose last turn the stage holds is archived",
-			turn("u1", "03:00:00") + turn("u2", "03:01:00") + turn("u3", "03:02:00"), turn("u1", "03:00:00") + turn("u2", "03:30:00"), true, true},
+			turn("u1", "03:00:00") + turn("u2", "03:01:00") + turn("u3", "03:02:00"), turn("u1", "03:00:00") + turn("u2", "03:30:00"), true, true, true},
 		{"without it, an explicit archive takes either",
-			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), false, true},
+			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), true, false, true},
+		// A stale destination (its newest event predates the stage's) is
+		// archived unasked, but under the option only when the stage holds it.
+		{"a stale destination with a turn the stage lacks is kept",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), false, true, false},
+		{"a stale destination whose last turn the stage holds is archived",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00") + turn("u3", "03:30:00"), turn("u1", "03:00:00") + turn("u2", "03:10:00"), false, true, true},
+		{"without it, a stale destination is archived unasked",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -92,7 +101,7 @@ func TestHarnessSwitchFailure_ArchiveOnlyIfHeld(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			archived, err := installStagedArtifact(stage, destination, hash, true, tc.onlyIfHeld)
+			archived, err := installStagedArtifact(stage, destination, hash, tc.explicit, tc.onlyIfHeld)
 			got, readErr := os.ReadFile(destination)
 			if readErr != nil {
 				t.Fatal(readErr)

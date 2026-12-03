@@ -83,6 +83,39 @@ func newSetAccountFixture(t *testing.T, extra string) *setAccountFixture {
 	return f
 }
 
+// --archive-destination has nothing to refuse when the target's Codex home holds
+// no rollout of the conversation: the switch installs it there. A rollout the
+// target does hold is the install's to judge, and it archives none
+// (TestHarnessSwitchFailure_ArchiveOnlyIfHeld).
+func TestSessionSetAccount_CodexArchiveDestinationWithoutTargetRollout(t *testing.T) {
+	f := newSetAccountFixture(t, `[profiles.cx-a.codex]
+config_dir = "{home}/codex-a"
+
+[profiles.cx-b.codex]
+config_dir = "{home}/codex-b"
+`)
+	noPaneProcess(t)
+	now := time.Now()
+	cwd := t.TempDir()
+	const sid = "01a14c0c-85c6-7310-b63a-3e450ab5c59a"
+	source := switchRotationRollout(t, filepath.Join(f.home, "codex-a"), sid, cwd, now.Add(-time.Minute))
+	inst := &Instance{ID: "codex-move", Title: "codex-move", ProjectPath: cwd, GroupPath: "test", Tool: "codex", Command: "codex",
+		Account: "cx-a", CodexSessionID: sid, Status: StatusStopped, CreatedAt: now, LastStartedAt: now.Add(-time.Hour)}
+	require.NoError(t, f.storage.Save([]*Instance{inst}))
+
+	result, err := SetAccount(f.cfg, inst, "cx-b", SetAccountOptions{Storage: f.storage, ArchiveDestination: true})
+	require.NoError(t, err)
+	require.True(t, result.AccountCommitted)
+	require.False(t, result.RecordOnly)
+	require.Equal(t, "cx-b", recordOnlyStoredRow(t, f.storage, inst.ID).Account)
+	rel, err := filepath.Rel(filepath.Join(f.home, "codex-a"), source)
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(f.home, "codex-b", rel))
+	require.NoError(t, err, "the rollout is installed in the target's home")
+	require.Zero(t, f.stops, "session set never stops a session")
+	require.Zero(t, f.starts, "session set never starts a session")
+}
+
 // session saves and returns a stopped Claude session on account ("" blank).
 // A hookPath, when given, is recorded the way Claude's hook records it.
 func (f *setAccountFixture) session(t *testing.T, id, account, hookPath string) *Instance {
