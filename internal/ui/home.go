@@ -8630,9 +8630,21 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// Restart failed - clear resuming animation immediately so user can retry.
 			delete(h.resumingSessions, msg.sessionID)
-			if msg.fresh {
+			switch {
+			case errors.Is(msg.err, session.ErrSwitchInProgress):
+				// Refused before anything was stopped; the session is as it was.
+				h.setError(errors.New("account switch in progress, try again when it finishes"))
+			case errors.Is(msg.err, session.ErrStaleSessionRecord):
+				// Another process (normally an account switch) changed this
+				// session since this TUI loaded it. Reload, then let the user
+				// restart the stored session rather than this stale copy.
+				if h.storageWatcher != nil {
+					h.storageWatcher.TriggerReload()
+				}
+				h.setError(errors.New("session changed elsewhere (account switch?); reloading, press R again"))
+			case msg.fresh:
 				h.setError(fmt.Errorf("failed to restart session fresh: %w", msg.err))
-			} else {
+			default:
 				h.setError(fmt.Errorf("failed to restart session: %w", msg.err))
 			}
 		} else {

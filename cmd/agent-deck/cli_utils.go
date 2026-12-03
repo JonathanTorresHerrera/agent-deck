@@ -692,6 +692,10 @@ const (
 	// ErrCodeDeliveryFailed: `session send` typed the message but could not
 	// confirm submission (delivery=typed_not_submitted, issue #1413).
 	ErrCodeDeliveryFailed = "DELIVERY_FAILED"
+	// ErrCodeSwitchInProgress: `session start|restart` did nothing because an
+	// account switch held the session. Exit status 75 (EX_TEMPFAIL): retry
+	// when the switch finishes.
+	ErrCodeSwitchInProgress = "SWITCH_IN_PROGRESS"
 )
 
 // ResolveSession finds a session by flexible matching (title, ID prefix, or path)

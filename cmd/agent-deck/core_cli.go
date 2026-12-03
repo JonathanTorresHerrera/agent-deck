@@ -145,6 +145,8 @@ func legacyErrorCode(code string) (string, int) {
 		return ErrCodeNotFound, 1
 	case core.CodeMessageNotSent:
 		return ErrCodeDeliveryFailed, 1
+	case core.CodeSwitchInProgress:
+		return ErrCodeSwitchInProgress, 75 // EX_TEMPFAIL: try again later
 	default:
 		return ErrCodeInvalidOperation, 1
 	}
