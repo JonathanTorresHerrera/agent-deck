@@ -172,9 +172,13 @@ func TestAutoResolveClaudeResumePicker_CaptureErrorPropagates(t *testing.T) {
 
 func TestPickerMarkers_MatchEvenWithANSIWrapping(t *testing.T) {
 	// CapturePane returns ANSI-rich content (-e flag). The matcher must tolerate
-	// SGR sequences interleaved with the marker text.
+	// SGR sequences interleaved with the marker text. The whole picker is drawn,
+	// down to its footer, because only a picker at the bottom of the screen
+	// gets the Enter.
 	ansi := "\x1b[1m> 1. \x1b[0mResume from summary \x1b[2m(recommended)\x1b[0m\n" +
-		"  2. \x1b[1mResume full session\x1b[0m as-is\n"
+		"  2. \x1b[1mResume full session\x1b[0m as-is\n" +
+		"  3. Don't ask me again\n\n" +
+		"\x1b[2mEnter to confirm · Esc to cancel\x1b[0m\n"
 	cap := &fakePaneCapturer{frames: []string{ansi}}
 	send := &fakeEnterSender{}
 
