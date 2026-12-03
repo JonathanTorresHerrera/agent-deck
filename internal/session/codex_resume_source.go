@@ -108,7 +108,7 @@ const (
 type codexRolloutCopy struct {
 	Home     string // candidate CODEX_HOME holding the copy
 	Path     string // lexical path under Home
-	RealPath string // filepath.EvalSymlinks(Path): the dedupe key
+	RealPath string // filepath.EvalSymlinks(Path); a file is listed at most once live and once archived
 	Rel      string // Path relative to Home (sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl)
 	Archived bool   // found under archived_sessions
 	InTarget bool   // Home is the target home
@@ -460,7 +460,14 @@ func collectCodexRolloutCopies(cfg *UserConfig, inst *Instance, id string) (*cod
 	}
 	targetKey := resolveCanonical(target)
 	col := &codexRolloutCollection{TargetHome: target, Homes: codexResumeCandidateHomes(cfg, inst)}
-	seen := map[string]bool{}
+	// A file reached by several paths is listed once as a live copy and once
+	// as an archived one, so a symlink in one home's archived_sessions cannot
+	// hide the live copy it points to in a later home. The target home is
+	// searched first, so a location there is never dropped for one elsewhere.
+	// Two paths to one file are never compared byte for byte:
+	// codexRolloutContains checks RealPath first.
+	seen := map[string]bool{}   // every real path listed
+	listed := map[string]bool{} // "<archived>|<real path>" of every copy listed
 	for _, home := range col.Homes {
 		inTarget := resolveCanonical(home) == targetKey
 		live, archived, other, err := codexRolloutPathsInHome(id, home)
@@ -476,9 +483,11 @@ func collectCodexRolloutCopies(cfg *UserConfig, inst *Instance, id string) (*cod
 				if err != nil {
 					return nil, fmt.Errorf("inspect Codex rollout %s: %w", p, err)
 				}
-				if !ok || seen[realPath] {
+				key := fmt.Sprintf("%t|%s", group.archived, realPath)
+				if !ok || listed[key] {
 					continue
 				}
+				listed[key] = true
 				seen[realPath] = true
 				rel, relErr := filepath.Rel(home, p)
 				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

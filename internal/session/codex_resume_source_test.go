@@ -438,6 +438,61 @@ func TestCodexResumeSource_EqualArchivedCopyPrefersLive(t *testing.T) {
 	require.Equal(t, codexResumeTargetCurrent, plan.Verdict)
 }
 
+// A symlink in archived_sessions reaches the same file as a live rollout in a
+// later home. Collection keeps both locations, so the live copy is not hidden
+// behind the archived link.
+func TestCodexResumeSource_ArchivedSymlinkKeepsLiveLocation(t *testing.T) {
+	archiveLink := func(t *testing.T, home, live string) string {
+		t.Helper()
+		archive := filepath.Join(home, "archived_sessions")
+		require.NoError(t, os.MkdirAll(archive, 0o700))
+		link := filepath.Join(archive, filepath.Base(live))
+		if err := os.Symlink(live, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		return link
+	}
+	t.Run("link in another home", func(t *testing.T) {
+		f := newCodexRSFixture(t)
+		acctC := f.addAcctC(t)
+		target := writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"))
+		live := writeCodexCopy(t, acctC, f.cwd, codexRSLine("L1"), codexRSLine("L2"))
+		archiveLink(t, f.acctB, live)
+		liveState := codexRSState(t, live)
+
+		plan, err := f.inst.codexResumePlan(codexRSID)
+		require.NoError(t, err, "acct-b's archived link must not hide the live copy in acct-c")
+		require.Equal(t, codexResumeInstall, plan.Verdict)
+		require.Equal(t, live, plan.Superset.Path)
+		require.Equal(t, target, plan.InstallPath)
+
+		require.NoError(t, f.inst.reconcileCodexResumeSource())
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		require.Equal(t, liveState.body, string(got))
+		requireCodexRSUnchanged(t, live, liveState)
+	})
+	t.Run("link in the target home", func(t *testing.T) {
+		f := newCodexRSFixture(t)
+		live := writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("L2"))
+		link := archiveLink(t, f.acctA, live)
+		liveState := codexRSState(t, live)
+
+		// Codex could resume the archived link rather than a copy installed
+		// beside it, so this still refuses, but it names the live copy rather
+		// than reporting the conversation as only archived.
+		plan, err := f.inst.codexResumePlan(codexRSID)
+		require.ErrorContains(t, err, "is archived in CODEX_HOME=")
+		require.NotContains(t, err.Error(), "only in archived_sessions")
+		require.Contains(t, err.Error(), link)
+		require.Contains(t, err.Error(), live)
+		require.Equal(t, codexResumeRefused, plan.Verdict)
+		require.Error(t, f.inst.reconcileCodexResumeSource())
+		requireCodexRSUnchanged(t, live, liveState)
+		require.Empty(t, codexRolloutPathInHome(codexRSID, f.acctA), "nothing is installed beside the archived link")
+	})
+}
+
 // A writer outside the session touches the target after the copies were
 // compared: those bytes are not in the superset, so nothing is replaced.
 func TestCodexReplaceRollout_RefusesTargetChangedAfterSelection(t *testing.T) {
