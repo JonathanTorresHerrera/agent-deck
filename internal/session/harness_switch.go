@@ -934,10 +934,10 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	result := &HarnessSwitchResult{Preview: preview, OldTool: old.Tool, NewTool: inst.Tool, OldAccount: old.Account, NewAccount: inst.Account, Continuity: "transferred", Conversation: fmt.Sprintf("context handoff staged from %s (%d messages; truncated=%v)", info.TranscriptPath, info.IncludedCount, info.Truncated), SourceArtifactSHA256: beforeHash, Committed: true, LossDisclosure: append([]string(nil), preview.Fidelity.Exclusions...)}
 	if !opts.NoStart && wasRunning {
-		if err := inst.StartWithMessage(prompt); err != nil {
+		if err := inst.startWithMessageUnderSwitchLock(prompt); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, old, oldCommand)
-			rollbackErr := inst.Start()
+			rollbackErr := inst.startUnderSwitchLock()
 			j.State, j.Failure = switchFailed, fmt.Sprintf("Codex destination start failed: %v", err)
 			if rollbackErr != nil {
 				j.Failure += "; source rollback failed: " + rollbackErr.Error()
@@ -948,7 +948,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		if err := verifyNativeEvent(inst, preview.TargetHarness, preview.TargetAccount, previousDetectedAt); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, old, oldCommand)
-			rollbackErr := inst.Start()
+			rollbackErr := inst.startUnderSwitchLock()
 			j.State, j.Failure = switchFailed, err.Error()
 			if rollbackErr != nil {
 				j.Failure += "; source rollback failed: " + rollbackErr.Error()
@@ -985,7 +985,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 // lifecycle state, stop/start outcomes, and journal failures without creating
 // a tmux session.
 var (
-	nativeSwitchStart         = func(inst *Instance) error { return inst.Start() }
+	nativeSwitchStart         = func(inst *Instance) error { return inst.startUnderSwitchLock() }
 	nativeSwitchRunning       = func(inst *Instance) bool { return inst.Exists() }
 	nativeSwitchWaitIdle      = gracefulSwitchWaitIdle
 	nativeSwitchStop          = gracefulSwitchStop

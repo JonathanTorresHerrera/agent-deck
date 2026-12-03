@@ -5146,27 +5146,65 @@ func (i *Instance) ensureClaudeSessionIDFromDiskForRestart() {
 
 // Start starts the session in tmux.
 //
+// It first takes the session's switch source lock, waiting at most
+// spawnSwitchLockWait, and re-checks the stored record under it (see
+// instance_switch_lock.go). A switch still holding the session returns
+// ErrSwitchInProgress; a copy loaded before a switch made elsewhere returns
+// ErrStaleSessionRecord; a spawn made while it waited returns nil, as a
+// concurrent start does (#1040). Nothing is started in the first two cases.
+// startSpawnLocked is the body. Code that already holds the switch lock calls
+// startUnderSwitchLock instead.
+func (i *Instance) Start() error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpStart)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpStart); err != nil {
+		return err
+	}
+	return i.startSpawnLocked(before)
+}
+
+// startUnderSwitchLock is Start for a caller that already holds the session's
+// switch source lock: the switch executors and their rollbacks. It neither
+// takes that lock nor re-checks the stored record, because during a switch
+// the in-memory record is deliberately ahead of the stored one.
+func (i *Instance) startUnderSwitchLock() error {
+	before := spawnGenerationSnapshot(i.ID)
+	return i.startSpawnLocked(before)
+}
+
+// startSpawnLocked is Start's body. before is the spawn generation the caller
+// read before it waited for any lock.
+//
 // Issue #1040: gated by acquireInstanceSpawnLock plus a "spawned-while-
 // we-waited" stamp so concurrent `agent-deck session start <id>`
 // invocations after a Claude exit don't each fall through the "tmux
 // session does not exist" gate and spawn parallel sessions. The lock
 // and gate are inlined here (rather than wrapping the whole body in a
 // SpawnAttempt helper) to preserve the structural-grep contract that
-// checks Start()'s body for the #745 IsForkAwaitingStart guard.
-func (i *Instance) Start() error {
+// checks this body for the #745 IsForkAwaitingStart guard.
+func (i *Instance) startSpawnLocked(before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(false); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
 	}
 	defer release()
-	if spawnedSince(i.ID, beforeLock) {
+	if spawnedSince(i.ID, before) {
 		return nil
 	}
 	if i.tmuxSession == nil {
@@ -5527,23 +5565,55 @@ func (i *Instance) Start() error {
 // This approach is more reliable than embedding send logic in the tmux command
 // Works for Claude, Gemini, OpenCode, and other agents
 //
+// It takes the switch source lock and re-checks the stored record exactly as
+// Start does, and holds the lock until the message is delivered.
+// startWithMessageSpawnLocked is the body. Code that already holds the switch
+// lock calls startWithMessageUnderSwitchLock instead.
+func (i *Instance) StartWithMessage(message string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpStartWithMessage)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpStartWithMessage); err != nil {
+		return err
+	}
+	return i.startWithMessageSpawnLocked(message, before)
+}
+
+// startWithMessageUnderSwitchLock is StartWithMessage for a caller that
+// already holds the session's switch source lock (see startUnderSwitchLock).
+func (i *Instance) startWithMessageUnderSwitchLock(message string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	return i.startWithMessageSpawnLocked(message, before)
+}
+
+// startWithMessageSpawnLocked is StartWithMessage's body. before is the spawn
+// generation the caller read before it waited for any lock.
+//
 // Issue #1040: same per-instance spawn lock as Start() — a concurrent
 // `launch -m "..."` racing with a poller-triggered Start() must not
 // produce two parallel tmux sessions.
-func (i *Instance) StartWithMessage(message string) error {
+func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(false); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
 	}
 	defer release()
-	if spawnedSince(i.ID, beforeLock) {
+	if spawnedSince(i.ID, before) {
 		return nil
 	}
 	if i.tmuxSession == nil {
@@ -9933,14 +10003,38 @@ func (i *Instance) restartRecorded(env map[string]string) error {
 	return err
 }
 
+// restart takes the switch source lock and re-checks the stored record exactly
+// as Start does (see instance_switch_lock.go), then runs restartSpawnLocked
+// while it holds the lock. A spawn made while it waited returns nil unless env
+// asks for a one-shot environment (see restartSpawnLocked).
 func (i *Instance) restart(env map[string]string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpRestart)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) && len(env) == 0 {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpRestart); err != nil {
+		return err
+	}
+	return i.restartSpawnLocked(env, before)
+}
+
+// restartSpawnLocked is restart's body. before is the spawn generation the
+// caller read before it waited for any lock.
+func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(true); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
@@ -9949,7 +10043,7 @@ func (i *Instance) restart(env map[string]string) error {
 	// A one-shot environment request is explicit operator intent. If another
 	// spawn won while this call waited for the lock, restart that fresh process
 	// so the requested environment is not silently discarded.
-	if spawnedSince(i.ID, beforeLock) && len(env) == 0 {
+	if spawnedSince(i.ID, before) && len(env) == 0 {
 		return nil
 	}
 	// #1873: the case this issue reports IS a restart — a pane that died during
@@ -10608,7 +10702,26 @@ func (i *Instance) restart(env map[string]string) error {
 // RestartFresh restarts the current tool without resuming the existing tool session.
 // This recreates the tmux session and clears the stored tool session binding first,
 // so the next start gets a brand-new tool session ID.
+//
+// It takes the switch source lock and re-checks the stored record first, before
+// anything is killed or cleared, and holds the lock through the start. A
+// refusal (ErrSwitchInProgress, ErrStaleSessionRecord) leaves the session and
+// its status exactly as they were. Unlike Start, a spawn made while it waited
+// does not end it early: a fresh restart is an explicit request for a new
+// conversation, and the spawn it would skip is the one it is about to replace.
 func (i *Instance) RestartFresh() error {
+	release, err := i.lockAgainstSwitch(switchLockOpRestartFresh)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpRestartFresh); err != nil {
+		return err
+	}
+
 	if IsCodexCompatible(i.Tool) {
 		i.codexFreshStart = true
 		defer func() { i.codexFreshStart = false }()
@@ -10631,7 +10744,10 @@ func (i *Instance) RestartFresh() error {
 
 	i.recreateTmuxSession()
 
-	if err := i.Start(); err != nil {
+	// The switch lock is already held, so start through the lock-held
+	// variant: Start would wait for this call's own lock. It snapshots the
+	// spawn generation now, as Start did here before.
+	if err := i.startUnderSwitchLock(); err != nil {
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart session fresh: %w", err)
 	}
