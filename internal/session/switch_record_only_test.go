@@ -331,6 +331,39 @@ func TestSwitchRecordOnly_TheRecordAndTheLiveTranscriptDisagree(t *testing.T) {
 		require.Zero(t, f.stops)
 	})
 
+	// The hook path is left behind by a switch made before the path moved with
+	// the account. The record's copy holds everything it names, so the switch
+	// goes on and exports the record's copy.
+	t.Run("a hook path whose copy the record's copy holds does not refuse", func(t *testing.T) {
+		for _, tc := range []struct {
+			id    string
+			ahead bool
+		}{{"hook-behind-same", false}, {"hook-behind-ahead", true}} {
+			t.Run(tc.id, func(t *testing.T) {
+				f := newSwitchLeftoverFixture(t)
+				own := f.transcript(t, "personal", f.project)
+				work := f.transcript(t, "work", f.project)
+				if tc.ahead {
+					appendTurn(t, own, sessionTurn("written on personal after the switch"))
+				}
+				storage := newTestStorage(t)
+				inst := f.claude(tc.id, "personal")
+				inst.ClaudeTranscriptPath = work
+				require.NoError(t, storage.Save([]*Instance{inst}))
+				workBytes := mustReadSwitchFixture(t, work)
+
+				result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("spare"), NoStart: true, Storage: storage})
+				require.NoError(t, err)
+				require.True(t, result.TranscriptInstalled)
+				require.Equal(t, "spare", recordOnlyStoredRow(t, storage, inst.ID).Account)
+				if tc.ahead {
+					require.Contains(t, string(mustReadSwitchFixture(t, result.DestinationPath)), "written on personal after the switch", "the record's copy is the one that moved")
+				}
+				require.Equal(t, string(workBytes), string(mustReadSwitchFixture(t, work)), "the copy the hook named is untouched")
+			})
+		}
+	})
+
 	t.Run("a switch records where it put the conversation", func(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
 		work := f.transcript(t, "work", f.project)

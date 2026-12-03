@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -10,9 +11,9 @@ import (
 
 // ErrRecordAccountMismatch is returned when Claude's own hook shows that a
 // session writes its transcript under another configured account than the
-// one its record names. A start would resume, and a switch would copy, the
-// stale copy the record's account holds, so both refuse until the record is
-// fixed. Test for it with errors.Is.
+// one its record names, and the record's own copy does not hold that
+// transcript. A switch would copy the stale copy the record's account holds,
+// so it refuses until the record is fixed. Test for it with errors.Is.
 var ErrRecordAccountMismatch = errors.New("session record names another account than its transcript")
 
 // claudeTranscriptElsewhere reports the configured account, other than the
@@ -33,8 +34,9 @@ var ErrRecordAccountMismatch = errors.New("session record names another account 
 // another spelling, gone, outside every account) never trips it.
 //
 // The native switch checks it before it exports (provenClaudeSource), through
-// checkRecordAccountMatchesTranscript. Start, restart and StartWithMessage are
-// to call that too, under the switch lock and before they spawn.
+// checkRecordAccountMatchesTranscript. Start, restart and StartWithMessage do
+// not: their superset selection (claude_resume_source.go) installs the newest
+// copy into the record's account before the resume, or refuses diverged ones.
 //
 //	func claudeTranscriptElsewhere(cfg *UserConfig, inst *Instance) (account, path string, ok bool)
 func claudeTranscriptElsewhere(cfg *UserConfig, inst *Instance) (account, path string, ok bool) {
@@ -88,6 +90,13 @@ func checkRecordAccountMatchesTranscript(cfg *UserConfig, inst *Instance) error 
 	if !ok {
 		return nil
 	}
+	// The hook path is only where Claude last wrote. A switch made before the
+	// path moved with the account leaves it naming a copy that the record's own
+	// copy, the one the switch exports, may hold byte for byte. Nothing is lost
+	// then, so the switch goes on.
+	if recordCopyHoldsTranscript(inst, path) {
+		return nil
+	}
 	return fmt.Errorf("%w: the hook says this session writes %s under account %s, but the record says %s; fix the record first (`agent-deck session set %s account %s`, record-only when %s's copy holds everything)",
 		ErrRecordAccountMismatch, path, account, inst.Account, inst.ID, account, account)
 }
@@ -103,4 +112,30 @@ func realProjectsDir(configDir string) string {
 		return ""
 	}
 	return filepath.Clean(real)
+}
+
+// recordCopyHoldsTranscript reports whether the copy in inst's record account
+// (locateExactClaudeSource, what a native switch exports) has the same bytes
+// as the transcript at path, or holds them as a strict prefix. Any error, a
+// missing copy, or anything but two regular files is false.
+func recordCopyHoldsTranscript(inst *Instance, path string) bool {
+	own, err := locateExactClaudeSource(inst)
+	if err != nil {
+		return false
+	}
+	ownInfo, err := os.Lstat(own)
+	if err != nil || !ownInfo.Mode().IsRegular() {
+		return false
+	}
+	pathInfo, err := os.Lstat(path)
+	if err != nil || !pathInfo.Mode().IsRegular() {
+		return false
+	}
+	if ownInfo.Size() == pathInfo.Size() {
+		a, errA := sha256File(own)
+		b, errB := sha256File(path)
+		return errA == nil && errB == nil && a == b
+	}
+	held, err := strictBytePrefix(path, own)
+	return err == nil && held
 }
