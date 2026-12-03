@@ -180,6 +180,124 @@ func TestPatch58_LoginWarningWithUnknownAge(t *testing.T) {
 	}
 }
 
+// p58LoginHealth is fresh health with alert and the given login object.
+func p58LoginHealth(alert, login string) string {
+	probe := `{"state":"ok","failures":0,"detail":""}`
+	if alert == "probe_failing" {
+		probe = `{"state":"failing","failing_since":"2026-12-03T06:10:00Z","failures":9,"detail":"timeout"}`
+	}
+	return `{"provider":"claude","enabled":true,"signed_in":true,"probe":` + probe + `,"login":` + login +
+		`,"alert":"` + alert + `","alert_since":null,"generated_at":"` + p58Fresh + `"}`
+}
+
+const (
+	p58EndsAhead = `{"at":"2026-11-05T10:00:00Z","source":"login-command","age_days":27.9,"ends_at":"2026-12-05T21:05:00Z","days_left":2.5,"warn":true}`
+	p58Ended     = `{"at":"2026-11-05T10:00:00Z","source":"login-command","age_days":27.9,"ends_at":"2026-12-03T08:00:00Z","days_left":-0.0,"warn":true}`
+)
+
+var (
+	p58EndAhead = time.Date(2026, 12, 5, 21, 5, 0, 0, time.UTC)
+	p58EndPast  = time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)
+)
+
+// Contract 5.D: a known end still ahead, at full width and in a 41-cell pane.
+func TestPatch58_LoginEndsAhead(t *testing.T) {
+	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", p58EndsAhead))})
+	u := loadSeatUsage("claude-5")
+	text, tone := seatHealthNote(u, p58Now)
+	want := "login ends " + seatClock(p58EndAhead, p58Now) + ", run /login before then"
+	if text != want || tone != seatToneWarn {
+		t.Fatalf("note %q tone %v, want %q warning", text, tone, want)
+	}
+	if h := p58Line(t, p58Preview(t, "claude-5", "claude", 120), "Health:"); h != "Health:  "+want {
+		t.Fatalf("health line %q", h)
+	}
+	out := ansi.Strip(p58Preview(t, "claude-5", "claude", 41))
+	h := p58Line(t, out, "Health:")
+	if !strings.HasPrefix(h, "Health:  login ends ") || !strings.HasSuffix(h, "…") || cellWidth(h) > 41 {
+		t.Fatalf("narrow health line %q", h)
+	}
+}
+
+// Contract 5.D: the end reached by the deck's own clock (exactly now counts).
+func TestPatch58_LoginEnded(t *testing.T) {
+	for _, login := range []string{p58Ended, strings.Replace(p58Ended, "2026-12-03T08:00:00Z", "2026-12-03T08:30:00Z", 1)} {
+		p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", login))})
+		end, _ := parseSeatTime(strings.Split(strings.Split(login, `"ends_at":"`)[1], `"`)[0])
+		text, tone := seatHealthNote(loadSeatUsage("claude-5"), p58Now)
+		want := "login ended " + seatClock(end, p58Now) + ", run /login"
+		if text != want || tone != seatToneError {
+			t.Fatalf("note %q tone %v, want %q error", text, tone, want)
+		}
+		if h := p58Line(t, p58Preview(t, "claude-5", "claude", 120), "Health:"); h != "Health:  "+want {
+			t.Fatalf("health line %q", h)
+		}
+		out := ansi.Strip(p58Preview(t, "claude-5", "claude", 41))
+		if h := p58Line(t, out, "Health:"); !strings.HasPrefix(h, "Health:  login ended ") || cellWidth(h) > 41 {
+			t.Fatalf("narrow health line %q", h)
+		}
+	}
+}
+
+// An end more than six days off is a date, via seatClock.
+func TestPatch58_LoginEndsFarAheadIsADate(t *testing.T) {
+	login := strings.Replace(p58EndsAhead, "2026-12-05T21:05:00Z", "2026-12-12T21:05:00Z", 1)
+	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", login))})
+	text, _ := seatHealthNote(loadSeatUsage("claude-5"), p58Now)
+	end := time.Date(2026, 12, 12, 21, 5, 0, 0, time.UTC)
+	if want := "login ends " + end.Local().Format("Jan 2 15:04") + ", run /login before then"; text != want {
+		t.Fatalf("note %q, want %q", text, want)
+	}
+}
+
+// ends_at / days_left of the wrong type drop only themselves: the age wording
+// and the rest of the health text still draw.
+func TestPatch58_LoginEndsAtWrongType(t *testing.T) {
+	login := `{"at":"2026-11-05T10:00:00Z","age_days":27.9,"ends_at":1765000000000,"days_left":"soon","warn":true}`
+	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("probe_failing", login))})
+	for _, w := range []int{120, 41} {
+		out := ansi.Strip(p58Preview(t, "claude-5", "claude", w))
+		h := p58Line(t, out, "Health:")
+		if w == 120 && h != "Health:  usage check failing since "+seatClock(time.Date(2026, 12, 3, 6, 10, 0, 0, time.UTC), p58Now)+" · login 27 days old, run /login soon" {
+			t.Fatalf("health line %q", h)
+		}
+		if !strings.HasPrefix(h, "Health:  usage check failing") || p58Line(t, out, "Account:") == "" {
+			t.Fatalf("width %d:\n%s", w, out)
+		}
+	}
+}
+
+func TestPatch58_BadgeLoginEnd(t *testing.T) {
+	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", p58EndsAhead))})
+	c, tone := seatBadgeCandidates(seatAttention())
+	if want := "! claude-5 login ends " + seatClock(p58EndAhead, p58Now); len(c) != 2 || c[0] != want || c[1] != "! claude-5" || tone != seatToneWarn {
+		t.Fatalf("badge %q tone %v, want %q warning", c, tone, want)
+	}
+	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", p58Ended))})
+	c, tone = seatBadgeCandidates(seatAttention())
+	if want := "! claude-5 login ended " + seatClock(p58EndPast, p58Now); len(c) != 2 || c[0] != want || tone != seatToneError {
+		t.Fatalf("badge %q tone %v, want %q error", c, tone, want)
+	}
+	// Several: an ended login makes the badge an error and sorts with errors.
+	p58Dir(t, map[string]string{
+		"claude-1": p58Record("claude-1", "claude", p58LoginHealth("ok", p58EndsAhead)),
+		"claude-5": p58Record("claude-5", "claude", p58LoginHealth("ok", p58Ended)),
+		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Fresh)),
+	})
+	c, tone = seatBadgeCandidates(seatAttention())
+	if tone != seatToneError || len(c) == 0 || c[0] != "! 3 seats: claude-5, claude-1, claude-7" {
+		t.Fatalf("badge %q tone %v", c, tone)
+	}
+	// Several, none ended: a warning.
+	p58Dir(t, map[string]string{
+		"claude-1": p58Record("claude-1", "claude", p58LoginHealth("ok", p58EndsAhead)),
+		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Fresh)),
+	})
+	if c, tone = seatBadgeCandidates(seatAttention()); tone != seatToneWarn || len(c) == 0 || c[0] != "! 2 seats: claude-1, claude-7" {
+		t.Fatalf("badge %q tone %v", c, tone)
+	}
+}
+
 func TestPatch58_ProbeFailingAndLoginWarningShareOneLine(t *testing.T) {
 	p58Dir(t, map[string]string{"claude-5": p58Record("claude-5", "claude", p58Health("claude", "probe_failing", "true", true, p58Fresh))})
 	h := p58Line(t, p58Preview(t, "claude-5", "claude", 200), "Health:")
@@ -272,8 +390,18 @@ func TestPatch58_ToneErrorVersusWarning(t *testing.T) {
 		{seatHealth{Alert: "probe_failing", Login: &seatHealthLogin{Warn: true}}, seatToneError},
 		{seatHealth{Alert: "something_new"}, seatToneNone},
 	}
+	ahead := &seatHealthLogin{Warn: true, EndsAt: "2026-12-05T21:05:00Z"}
+	ended := &seatHealthLogin{Warn: true, EndsAt: "2026-12-03T08:00:00Z"}
+	cases = append(cases, []struct {
+		h    seatHealth
+		want seatTone
+	}{
+		{seatHealth{Alert: "ok", Login: ahead}, seatToneWarn},
+		{seatHealth{Alert: "ok", Login: ended}, seatToneError},
+		{seatHealth{Alert: "ok", Login: &seatHealthLogin{Warn: false, EndsAt: "2026-12-03T08:00:00Z"}}, seatToneNone},
+	}...)
 	for i, c := range cases {
-		if got := c.h.tone(); got != c.want {
+		if got := c.h.tone(p58Now); got != c.want {
 			t.Fatalf("case %d: tone %v, want %v", i, got, c.want)
 		}
 	}
@@ -495,9 +623,11 @@ func TestPatch58_Examples(t *testing.T) {
 		"claude-5": p58Record("claude-5", "claude", p58Health("claude", "probe_failing", "true", true, p58Stale)),
 		"codex-3":  p58Record("codex-3", "codex", p58Health("codex", "signed_out", "false", false, p58Stale)),
 		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Fresh)),
+		"claude-8": p58Record("claude-8", "claude", p58LoginHealth("ok", p58EndsAhead)),
+		"claude-9": p58Record("claude-9", "claude", p58LoginHealth("ok", p58Ended)),
 	})
 	for _, w := range []int{100, 41} {
-		for _, s := range []string{"claude-2", "claude-5", "codex-3", "claude-7"} {
+		for _, s := range []string{"claude-2", "claude-5", "codex-3", "claude-7", "claude-8", "claude-9"} {
 			t.Logf("preview %s width %d:\n%s", s, w, ansi.Strip(p58Preview(t, s, "claude", w)))
 		}
 	}
@@ -536,4 +666,11 @@ func TestPatch58_HeaderBadgeKeepsChipHitboxes(t *testing.T) {
 			t.Fatalf("chip %d moved: %+v -> %+v", i, a[i], b[i])
 		}
 	}
+}
+
+// The seat health lines are drawn by the local preview for a local session,
+// from this machine's seat-usage files. A remote row is drawn by
+// renderRemotePreview, and the header badge is global, not a row action.
+func TestPatch58_RemoteSessionNotApplicable(t *testing.T) {
+	t.Skip("RemoteSession N/A: the seat health lines are drawn only by renderPreviewPane for a local *session.Instance from this machine's seat-usage files; a remote row is drawn by renderRemotePreview and its Account names a slot on the remote host whose health is not on this machine; the header badge is global, not a row action")
 }

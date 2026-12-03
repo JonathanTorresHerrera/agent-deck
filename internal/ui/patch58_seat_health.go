@@ -56,10 +56,12 @@ type seatHealthProbe struct {
 }
 
 type seatHealthLogin struct {
-	At      string   `json:"at"`
-	Source  string   `json:"source"`
-	AgeDays *float64 `json:"age_days"`
-	Warn    bool     `json:"warn"`
+	At       string   `json:"at"`
+	Source   string   `json:"source"`
+	AgeDays  *float64 `json:"age_days"`
+	EndsAt   string   `json:"ends_at"`
+	DaysLeft *float64 `json:"days_left"`
+	Warn     bool     `json:"warn"`
 }
 
 // UnmarshalJSON keeps whatever fields decode and drops the rest: a wrong type
@@ -89,7 +91,7 @@ const (
 // tone is what the seat's health asks of the user: an error for a signed-out
 // seat or a failing usage check, a warning for a login near the end of its
 // life, nothing otherwise (unknown alert values included).
-func (h *seatHealth) tone() seatTone {
+func (h *seatHealth) tone(now time.Time) seatTone {
 	if h == nil {
 		return seatToneNone
 	}
@@ -98,9 +100,36 @@ func (h *seatHealth) tone() seatTone {
 		return seatToneError
 	}
 	if h.loginWarn() {
+		if _, ended, known := h.loginEnd(now); known && ended {
+			return seatToneError
+		}
 		return seatToneWarn
 	}
 	return seatToneNone
+}
+
+// loginEnd is when the claude.ai login ends (contract 5.B login.ends_at),
+// whether that is already reached by the deck's own clock, and whether it is
+// known. Jev's days_left is not used: it is measured from generated_at, which
+// may be hours old.
+func (h *seatHealth) loginEnd(now time.Time) (end time.Time, ended, known bool) {
+	if h.Login == nil {
+		return time.Time{}, false, false
+	}
+	end, known = parseSeatTime(h.Login.EndsAt)
+	return end, known && !end.After(now), known
+}
+
+// loginReason is the login warning without the advice: "ends <clock>",
+// "ended <clock>", or the age wording when the end is unknown.
+func (h *seatHealth) loginReason(now time.Time) string {
+	if end, ended, known := h.loginEnd(now); known {
+		if ended {
+			return "ended " + seatClock(end, now)
+		}
+		return "ends " + seatClock(end, now)
+	}
+	return h.loginAge()
 }
 
 func (h *seatHealth) loginWarn() bool { return h.Login != nil && h.Login.Warn }
@@ -155,10 +184,10 @@ func seatHealthUsage(u *seatUsage, now time.Time, usage string, style lipgloss.S
 
 // seatHealthNote is the text of the preview's "Health:" line: a failing usage
 // check and a login warning, or "" when there is nothing to say.
-func seatHealthNote(u *seatUsage, now time.Time) string {
+func seatHealthNote(u *seatUsage, now time.Time) (string, seatTone) {
 	h := u.Health
 	if h == nil {
-		return ""
+		return "", seatToneNone
 	}
 	var parts []string
 	if h.Alert == "probe_failing" {
@@ -170,21 +199,36 @@ func seatHealthNote(u *seatUsage, now time.Time) string {
 		}
 		parts = append(parts, p)
 	}
+	tone := seatToneWarn
 	if h.loginWarn() {
-		parts = append(parts, "login "+h.loginAge()+", run "+seatLoginCommand(u)+" soon")
+		cmd := seatLoginCommand(u)
+		advice := ", run " + cmd + " soon"
+		if _, ended, known := h.loginEnd(now); known && ended {
+			advice, tone = ", run "+cmd, seatToneError
+		} else if known {
+			advice = ", run " + cmd + " before then"
+		}
+		parts = append(parts, "login "+h.loginReason(now)+advice)
 	}
 	if len(parts) == 0 {
-		return ""
+		return "", seatToneNone
 	}
-	return strings.Join(parts, " · ") + h.asOf(now)
+	return strings.Join(parts, " · ") + h.asOf(now), tone
 }
 
 // renderSeatHealthLine writes the "Health:" line through patch 54's line
-// helper, in the warning colour.
+// helper: the error colour once the login has ended, the warning colour
+// otherwise.
 func renderSeatHealthLine(u *seatUsage, now time.Time, line func(label, value string, style lipgloss.Style)) {
-	if note := seatHealthNote(u, now); note != "" {
-		line("Health:  ", note, lipgloss.NewStyle().Foreground(ColorYellow))
+	note, tone := seatHealthNote(u, now)
+	if note == "" {
+		return
 	}
+	color := ColorYellow
+	if tone == seatToneError {
+		color = ColorRed
+	}
+	line("Health:  ", note, lipgloss.NewStyle().Foreground(color))
 }
 
 // --- header badge -------------------------------------------------------------
@@ -259,11 +303,11 @@ func seatAttention() []seatAttentionItem {
 	var items []seatAttentionItem
 	for _, s := range seatHealthSeats() {
 		h := s.usage.Health
-		tone := h.tone()
+		tone := h.tone(now)
 		if tone == seatToneNone || !h.fresh(now) {
 			continue
 		}
-		reason := "login " + h.loginAge()
+		reason := "login " + h.loginReason(now)
 		switch h.Alert {
 		case "signed_out":
 			reason = "signed out"
