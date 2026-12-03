@@ -48,6 +48,8 @@ type seatUsage struct {
 	CheckedAt       string            `json:"checked_at"`
 	Note            string            `json:"note"`
 	Credits         float64           `json:"credits"`
+	Health          *seatHealth       `json:"health"`     // Patch 58
+	DefaultOf       string            `json:"default_of"` // Patch 58: set on an alias record ("claude", "codex")
 }
 
 // seatUsageDir is overridable in tests.
@@ -141,7 +143,15 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 
 	parts := make([]string, 0, len(u.Windows)+2)
 	newest := seatNewestReading(u)
-	for _, w := range u.Windows {
+	windows := u.Windows
+	if resets := seatAllWindowsReset(u, now); resets != nil {
+		// Every window is past its reset: say it once, key words first. One
+		// "<label> reset <clock>, no reading since" per window left only the
+		// first in a 45-80 cell pane.
+		parts = append(parts, "no reading since reset ("+strings.Join(resets, " · ")+")")
+		windows = nil
+	}
+	for _, w := range windows {
 		reset, hasReset, passed := seatWindowReset(w, now)
 		if passed {
 			// The reading is from before this reset: what is left now is not known.
@@ -165,7 +175,7 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 	if u.Credits > 0 {
 		parts = append(parts, fmt.Sprintf("credits %.0f", u.Credits))
 	}
-	if u.Note != "" {
+	if u.Note != "" && !seatNoteStale(u, now) {
 		parts = append(parts, u.Note)
 	}
 	usage := strings.Join(parts, " · ")
@@ -173,10 +183,12 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 		usage = "no usage reading yet"
 	}
 	style := valueStyle
-	if seatUsageExhausted(u) {
+	if seatUsageExhausted(u, now) {
 		style = lipgloss.NewStyle().Foreground(ColorYellow)
 	}
+	usage, style = seatHealthUsage(u, now, usage, style) // Patch 58
 	line("Usage:   ", usage, style)
+	renderSeatHealthLine(u, now, line) // Patch 58
 
 	checked := ""
 	if t, ok := parseSeatTime(u.UsageObservedAt); ok {
@@ -193,17 +205,42 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 	}
 }
 
-func seatUsageExhausted(u *seatUsage) bool {
-	if u.Note != "" {
+func seatUsageExhausted(u *seatUsage, now time.Time) bool {
+	if u.Note != "" && !seatNoteStale(u, now) {
 		return true
 	}
-	now := seatUsageNow()
 	for _, w := range u.Windows {
 		if _, _, passed := seatWindowReset(w, now); w.UsedPct >= 100 && !passed {
 			return true
 		}
 	}
 	return false
+}
+
+// seatNoteStale: the note (Codex's rate_limit_reached_type, copied from the
+// newest session log) predates the reset of every window, so it no longer
+// holds. A window with no known reset keeps the note: it may be the one the
+// limit was reached on.
+func seatNoteStale(u *seatUsage, now time.Time) bool {
+	return seatAllWindowsReset(u, now) != nil
+}
+
+// seatAllWindowsReset is "<label> <reset clock>" per window when the seat has
+// windows and every one is past its reset, else nil. A window with no known
+// reset is never past it.
+func seatAllWindowsReset(u *seatUsage, now time.Time) []string {
+	if len(u.Windows) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(u.Windows))
+	for _, w := range u.Windows {
+		reset, _, passed := seatWindowReset(w, now)
+		if !passed {
+			return nil
+		}
+		out = append(out, w.Label+" "+seatClock(reset, now))
+	}
+	return out
 }
 
 // seatWindowLag is how much older than the seat's newest reading a window's
@@ -253,14 +290,21 @@ func parseSeatTime(s string) (time.Time, bool) {
 	return t, true
 }
 
-// seatClock is a local clock time, with the weekday when not today.
+// seatClock is a local clock time, with the weekday when not today, and with
+// the date when more than seatClockWeekdayRange away (a weekday alone would
+// read as the wrong week).
 func seatClock(t, now time.Time) string {
 	t, now = t.Local(), now.Local()
 	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
 		return t.Format("15:04")
 	}
+	if d := t.Sub(now); d > seatClockWeekdayRange || d < -seatClockWeekdayRange {
+		return t.Format("Jan 2 15:04")
+	}
 	return t.Format("Mon 15:04")
 }
+
+const seatClockWeekdayRange = 6 * 24 * time.Hour
 
 func seatAgo(d time.Duration) string {
 	switch {
