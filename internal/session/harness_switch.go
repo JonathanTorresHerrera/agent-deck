@@ -214,13 +214,21 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// A committed native journal has completed its lifecycle work but still
 	// requires either the scoped storage CAS (from its source identity) or an
 	// acknowledgement after that CAS was durably observed on its target. Neither
-	// path may replay lifecycle work.
+	// path may replay lifecycle work. The CAS moves only the record, so it runs
+	// only once the copy is proven to hold the whole conversation
+	// (recordRepairAllowed). A committed journal is unfinished: one that can't
+	// be proven is refused and kept, never run over by a new switch.
 	if journal != nil && journal.State == switchCommitted && sourceRecoveryIdentityMatches(journal.Source, inst) && journalMatchesRequest(journal, inst, preview, opts) {
-		return resultFromCommittedJournal(preview, journal, journalPath, false), nil
+		noteSwitchJournal(opts, journalPath)
+		if ok, why, gateErr := recordRepairAllowed(journal, inst, preview); gateErr != nil || !ok {
+			return nil, recordRepairRefused(journalPath, why, gateErr)
+		}
+		return recordRepairResult(opts, resultFromCommittedJournal(preview, journal, journalPath, false), journal, inst, preview), nil
 	}
 	if acknowledged, acknowledgedPath, findErr := committedNativeJournalForAcknowledgement(inst.ID, inst); findErr != nil {
 		return nil, findErr
 	} else if acknowledged != nil {
+		noteSwitchJournal(opts, acknowledgedPath)
 		return resultFromCommittedJournal(preview, acknowledged, acknowledgedPath, true), nil
 	}
 	// A completed journal stands in for its request only while nothing has
@@ -235,6 +243,13 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// read, or that is gone from an account that can't be searched, shows
 	// neither, and a new switch would save its journal over this one, so the
 	// request is refused.
+	//
+	// A journal that would still stand in must also prove that its copy holds
+	// the whole conversation and that a running session runs on it
+	// (recordRepairAllowed). One that can't is history like a changed one, and
+	// the request runs as a new switch. One whose proof can't be read is
+	// refused and kept, as an unreadable source is.
+	var repairApproved *switchJournal
 	if journal != nil && journal.State == switchCompleted {
 		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
 		if findErr != nil {
@@ -246,7 +261,19 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				return nil, unreadableSwitchSource(journalPath, findErr)
 			}
 		}
-		if later != "" || changed {
+		unproven := ""
+		if later == "" && !changed && journalMatchesRequest(journal, inst, preview, opts) {
+			ok, why, gateErr := recordRepairAllowed(journal, inst, preview)
+			if gateErr != nil {
+				return nil, recordRepairRefused(journalPath, "", gateErr)
+			}
+			if ok {
+				repairApproved = journal
+			} else {
+				unproven = why
+			}
+		}
+		if later != "" || changed || unproven != "" {
 			// A switch that is still unfinished may yet fail, and a failed one
 			// moved nothing. Refuse as any new switch would, and keep this
 			// journal where it is until that one is resolved.
@@ -259,6 +286,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				if changed {
 					return nil, fmt.Errorf("refusing switch: the source %s changed or is gone since the completed switch at %s, and keeping that one as history failed: %w", journal.SourcePath, journalPath, archiveErr)
 				}
+				if unproven != "" {
+					return nil, fmt.Errorf("refusing switch: the completed switch at %s can't stand in (%s), and keeping it as history failed: %w", journalPath, unproven, archiveErr)
+				}
 				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
 			}
 			journal = nil
@@ -270,10 +300,19 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// CAS repair. A failed version-3 descendant from the old discovery bug is
 	// also preserved, but cannot hide the earlier completed mutation.
 	if journal == nil || (journal.Version >= switchJournalVersion && journal.State == switchFailed) {
-		if completed, _, findErr := completedSwitchJournalForRecovery(inst.ID, journalPath, inst, preview, opts); findErr != nil {
+		if completed, completedPath, findErr := completedSwitchJournalForRecovery(inst.ID, journalPath, inst, preview, opts); findErr != nil {
 			return nil, findErr
 		} else if completed != nil {
-			return resultFromCompletedJournal(preview, completed), nil
+			// It stands in only once its copy is proven. Otherwise it stays
+			// where it is, as history, and a new switch runs.
+			ok, _, gateErr := recordRepairAllowed(completed, inst, preview)
+			if gateErr != nil {
+				return nil, recordRepairRefused(completedPath, "", gateErr)
+			}
+			if ok {
+				noteSwitchJournal(opts, completedPath)
+				return recordRepairResult(opts, resultFromCompletedJournal(preview, completed), completed, inst, preview), nil
+			}
 		}
 	}
 	// This request's own failed or inert journal must not hide another
@@ -322,6 +361,14 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				// It can't show that the session didn't, so it isn't used, as in
 				// the version-2 scan. The new switch reads its source first.
 			case journalMatchesRequest(legacy, inst, preview, opts):
+				if legacy.State == switchCompleted {
+					// Nor is one whose copy isn't proven to hold the whole
+					// conversation, or whose proof can't be read.
+					if ok, _, gateErr := recordRepairAllowed(legacy, inst, preview); gateErr != nil || !ok {
+						break
+					}
+					repairApproved = legacy
+				}
 				journal, journalPath = legacy, legacyPath
 			case legacy.State != switchCompleted && legacy.State != switchFailed:
 				return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", legacyPath)
@@ -332,7 +379,13 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, fmt.Errorf("refusing recovery: %s", journalRequestMismatchReason(journal, inst, preview, opts))
 	}
 	if journal != nil && journal.State == switchCompleted {
-		return resultFromCompletedJournal(preview, journal), nil
+		// Every journal that gets here was proven above. One that wasn't
+		// (a path this function doesn't know yet) is refused, not trusted.
+		if journal != repairApproved {
+			return nil, recordRepairRefused(journalPath, "the completed switch was not checked against its copy", nil)
+		}
+		noteSwitchJournal(opts, journalPath)
+		return recordRepairResult(opts, resultFromCompletedJournal(preview, journal), journal, inst, preview), nil
 	}
 	if journal != nil && journal.State == switchFailed {
 		// A failed journal is a tombstone, not permission to replay an old
@@ -424,6 +477,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		return nil, err
 	}
+	noteSwitchJournal(opts, journalPath)
 	if sourcePath != "" {
 		// A running session may have written to its transcript, or replaced
 		// it, while the journal was saved. Another size, file or modified time

@@ -82,7 +82,8 @@ config_dir = "~/.claude-spare"
 // the bound storage mutation and must not restart, stop, or freshly export the
 // old source. One that did record its source, and finds it gone, stands in the
 // same way while the source is nowhere in its account, and is history once the
-// source is found elsewhere (switch_replay_hash_test.go).
+// source is found elsewhere (switch_replay_hash_test.go). The session runs, so
+// it stands in only because its pane shows it runs on the target.
 func TestSwitchAccountCompletedJournalRepairsOnlyStorageBeforeFreshExport(t *testing.T) {
 	home := withTempAgentDeckHome(t, `
 [profiles.personal.claude]
@@ -107,13 +108,15 @@ config_dir = "~/.claude-spare"
 		nativeSwitchRunning, nativeSwitchStop, nativeSwitchStart = originalRunning, originalStop, originalStart
 	})
 	var lifecycleCalls int
-	nativeSwitchRunning = func(*Instance) bool { lifecycleCalls++; return true }
+	nativeSwitchRunning = func(*Instance) bool { return true } // read, never acted on
 	nativeSwitchStop = func(*Instance) error { lifecycleCalls++; return nil }
 	nativeSwitchStart = func(*Instance) error { lifecycleCalls++; return nil }
+	paneRunsOn(t, filepath.Join(home, ".claude-spare"))
 
 	result, err := ExecuteHarnessSwitch(cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "spare"}})
 	require.NoError(t, err)
 	require.True(t, result.Committed)
+	require.True(t, result.RecordOnly)
 	require.Equal(t, 0, lifecycleCalls, "completed recovery must not replay lifecycle")
 	require.Equal(t, "personal", inst.Account, "storage repair owns the account mutation")
 
@@ -170,13 +173,15 @@ config_dir = "~/.claude-spare"
 		nativeSwitchRunning, nativeSwitchStop, nativeSwitchStart = originalRunning, originalStop, originalStart
 	})
 	var lifecycleCalls int
-	nativeSwitchRunning = func(*Instance) bool { lifecycleCalls++; return true }
+	nativeSwitchRunning = func(*Instance) bool { return true } // read, never acted on
 	nativeSwitchStop = func(*Instance) error { lifecycleCalls++; return nil }
 	nativeSwitchStart = func(*Instance) error { lifecycleCalls++; return nil }
+	paneRunsOn(t, filepath.Join(home, ".claude-spare"))
 
 	result, err := ExecuteHarnessSwitch(cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "spare"}})
 	require.NoError(t, err)
 	require.True(t, result.Committed)
+	require.True(t, result.RecordOnly)
 	require.Zero(t, lifecycleCalls, "completed v2 recovery must not export, stop, or restart")
 	require.Equal(t, "claude", result.nativeSource.StorageTool, "only the documented legacy storage tool is inferred in memory")
 	after, err := os.ReadFile(legacyPath)
