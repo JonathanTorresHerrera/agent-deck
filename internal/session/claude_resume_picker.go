@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"time"
 
@@ -27,34 +26,56 @@ type autoResumeOptions struct {
 	Timeout      time.Duration
 }
 
-// ansiSGR strips Select Graphic Rendition escape sequences (\x1b[...m) so
-// marker matching is not derailed by colour codes that the -e capture flag
-// preserves.
-var ansiSGR = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+// claudeResumePickerOptions are how the picker's three options begin, in
+// order. Claude has worded their ends differently over time, for example
+// "(recommended)" or "(instant, recommended)", and "Don't ask me again" or
+// "Don't ask again".
+var claudeResumePickerOptions = [...]string{"1. Resume from summary", "2. Resume full session", "3. Don't ask"}
 
-// resumePickerMarkers are substrings that appear together only on Claude's
-// "Resume from summary / Resume full session" picker. Both must be present
-// to count as a match — that rules out a chat message that happens to mention
-// one phrase in isolation.
-var resumePickerMarkers = []string{
-	"Resume from summary",
-	"Resume full session",
-}
-
-// looksLikeClaudeResumePicker reports whether the pane text shows the picker.
+// looksLikeClaudeResumePicker reports whether the pane shows Claude's resume
+// picker waiting for an answer, with its first option, "Resume from summary",
+// selected, so that Enter chooses it.
+//
+// The picker has the keyboard only while it is the last thing on screen, so
+// from the bottom up the screen must end with its footer, then its three
+// options in order with the first one marked. Its text higher up, with an
+// input box, a status line or another dialog below it, gets no Enter: the key
+// would answer whatever is below, such as Claude's folder-trust prompt. The
+// title above the options isn't read, because Claude has changed it.
 func looksLikeClaudeResumePicker(pane string) bool {
-	clean := ansiSGR.ReplaceAllString(pane, "")
-	for _, m := range resumePickerMarkers {
-		if !strings.Contains(clean, m) {
+	var lines []string
+	for _, line := range strings.Split(tmux.StripANSI(pane), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	first := len(lines) - 1 - len(claudeResumePickerOptions)
+	if first < 0 || lines[len(lines)-1] != "Enter to confirm · Esc to cancel" {
+		return false
+	}
+	for i, option := range claudeResumePickerOptions {
+		line := lines[first+i]
+		if i == 0 {
+			rest, marked := strings.CutPrefix(line, "❯ ")
+			if !marked {
+				rest, marked = strings.CutPrefix(line, "> ")
+			}
+			if !marked {
+				return false
+			}
+			line = strings.TrimSpace(rest)
+		}
+		if !strings.HasPrefix(line, option) {
 			return false
 		}
 	}
 	return true
 }
 
-// autoResolveClaudeResumePicker polls the pane until the picker is visible or
-// the timeout elapses. When seen, it sends Enter exactly once (the default
-// option, "Resume from summary", is preselected) and returns resolved=true.
+// autoResolveClaudeResumePicker polls the pane until the picker is waiting
+// with "Resume from summary" selected (see looksLikeClaudeResumePicker) or the
+// timeout elapses. When it is, it sends Enter exactly once and returns
+// resolved=true.
 //
 // It presses nothing while Claude's folder-trust prompt is waiting on the
 // screen it read: old picker text can still be on screen above that prompt,
