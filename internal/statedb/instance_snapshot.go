@@ -53,13 +53,26 @@ func CloneInstanceRow(row *InstanceRow) *InstanceRow {
 // changes only the account, tool, and native session-ID fields. It never writes
 // status or unrelated metadata from a stale process snapshot.
 func (s *StateDB) CommitNativeHarnessSwitch(source, target NativeHarnessSwitchIdentity) (*InstanceRow, error) {
+	return s.CommitNativeHarnessSwitchWithToolData(source, target, nil)
+}
+
+// CommitNativeHarnessSwitchWithToolData is CommitNativeHarnessSwitch that also
+// sets the given tool_data keys in the same transaction, such as the
+// transcript path that moves with the account. An empty value deletes its key.
+// The native session-ID keys belong to the identity and are refused here.
+func (s *StateDB) CommitNativeHarnessSwitchWithToolData(source, target NativeHarnessSwitchIdentity, extras map[string]string) (*InstanceRow, error) {
 	if source.ID == "" || target.ID != source.ID || target.Tool == "" {
 		return nil, fmt.Errorf("invalid native harness switch identity")
+	}
+	for key := range extras {
+		if key == "" || key == "claude_session_id" || key == "codex_session_id" {
+			return nil, fmt.Errorf("native harness switch cannot set tool_data key %q", key)
+		}
 	}
 	var committed *InstanceRow
 	err := withBusyRetry(func() error {
 		var err error
-		committed, err = s.commitNativeHarnessSwitchOnce(source, target)
+		committed, err = s.commitNativeHarnessSwitchOnce(source, target, extras)
 		return err
 	})
 	if err != nil {
@@ -129,7 +142,7 @@ func (s *StateDB) confirmNativeHarnessSwitchTargetOnce(target NativeHarnessSwitc
 	return current, nil
 }
 
-func (s *StateDB) commitNativeHarnessSwitchOnce(source, target NativeHarnessSwitchIdentity) (*InstanceRow, error) {
+func (s *StateDB) commitNativeHarnessSwitchOnce(source, target NativeHarnessSwitchIdentity, extras map[string]string) (*InstanceRow, error) {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -178,6 +191,15 @@ func (s *StateDB) commitNativeHarnessSwitchOnce(source, target NativeHarnessSwit
 	fields["codex_session_id"], err = json.Marshal(target.CodexSessionID)
 	if err != nil {
 		return nil, err
+	}
+	for key, value := range extras {
+		if value == "" {
+			delete(fields, key)
+			continue
+		}
+		if fields[key], err = json.Marshal(value); err != nil {
+			return nil, err
+		}
 	}
 	merged.ToolData, err = json.Marshal(fields)
 	if err != nil {

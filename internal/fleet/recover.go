@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -263,6 +264,35 @@ func (r *Recoverer) Recover(as Assessment) Summary {
 		sum.Attempted++
 
 		if err := r.restart(c.Instance); err != nil {
+			// The session's switch lock refused the restart before anything was
+			// stopped or started: an account switch, or another start or restart,
+			// holds it. That says nothing about tmux, spawn or credential health,
+			// so it neither feeds the failure brake nor reaches the auth gate, and
+			// like a session that came back on its own it does not consume an
+			// attempt: no boot happened.
+			if errors.Is(err, session.ErrSwitchInProgress) {
+				attempts--
+				sum.Attempted--
+				res.Outcome = OutcomeSkipped
+				res.Reason = "busy: an account switch, or another start or restart, holds this session"
+				sum.Skipped++
+				sum.Results = append(sum.Results, res)
+				r.logf("fleet_recover_skipped_switch_in_progress", c)
+				continue
+			}
+			// The same holds when an account switch committed after the
+			// assessment loaded this session: the restart refuses the stale
+			// copy before anything is stopped or started.
+			if errors.Is(err, session.ErrStaleSessionRecord) {
+				attempts--
+				sum.Attempted--
+				res.Outcome = OutcomeSkipped
+				res.Reason = "changed since the assessment (an account switch committed); run recover again"
+				sum.Skipped++
+				sum.Results = append(sum.Results, res)
+				r.logf("fleet_recover_skipped_stale_record", c)
+				continue
+			}
 			res.Outcome = OutcomeFailed
 			res.Err = err
 			sum.Failed++

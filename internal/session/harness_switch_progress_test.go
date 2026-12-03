@@ -21,7 +21,7 @@ func TestHarnessSwitchFailureCarriesDurableCopyableProgress(t *testing.T) {
 	var failure *HarnessSwitchFailure
 	require.True(t, errors.As(err, &failure))
 	p := failure.Progress
-	require.Len(t, p.Steps, 6)
+	require.Len(t, p.Steps, 10)
 	require.Equal(t, "failed", p.Status)
 	require.Equal(t, "resolve_session_id", p.FailedStep)
 	require.NotEmpty(t, p.OperationID)
@@ -49,6 +49,18 @@ func TestResumedCodexVerificationRequiresTargetHomeProcessEvidence(t *testing.T)
 	require.False(t, observeNativeCodexResume(inst, sid, home), "a matching ID open in another account home is not target evidence")
 }
 
+// progressStep returns the step with this ID, wherever the list puts it.
+func progressStep(t *testing.T, p *HarnessSwitchProgress, id string) HarnessSwitchStep {
+	t.Helper()
+	for _, step := range p.Steps {
+		if step.ID == id {
+			return step
+		}
+	}
+	t.Fatalf("progress has no step %q", id)
+	return HarnessSwitchStep{}
+}
+
 func TestMCPProgressTracksPhasesBeforeAndAfterDeckLifecycle(t *testing.T) {
 	withTempHome(t)
 	inst := &Instance{ID: "mcp-progress", Title: "fixture", Tool: "codex", Command: "codex", ProjectPath: t.TempDir()}
@@ -57,7 +69,7 @@ func TestMCPProgressTracksPhasesBeforeAndAfterDeckLifecycle(t *testing.T) {
 	require.Equal(t, "running", p.Status)
 	p, err = RecordHarnessSwitchProgress(inst, "mcp-operation", "codex-4", "stopping", "running", "")
 	require.NoError(t, err)
-	require.Equal(t, "completed", p.Steps[0].Status)
+	require.Equal(t, "completed", progressStep(t, p, "waiting_for_idle").Status)
 	inst.Account = "codex-4"
 	p, err = RecordHarnessSwitchProgress(inst, "mcp-operation", "codex-4", "verifying", "success", "")
 	require.NoError(t, err)

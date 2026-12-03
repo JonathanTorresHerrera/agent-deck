@@ -46,6 +46,8 @@ func providerDisplayName(key string) string {
 		return "OpenCode"
 	case "cursor":
 		return "Cursor"
+	case "zeus", "zeus-yolo": // Patch 59
+		return "Zeus"
 	}
 	return key
 }
@@ -76,6 +78,8 @@ func providerBadgeLetter(key string) string {
 		return "⨯" // U+2A2F vector or cross product; X-shaped, but not the letter X
 	case "shell":
 		return "$" // U+0024
+	case "zeus", "zeus-yolo":
+		return "Z" // Patch 59: a capital, not the dim lowercase default
 	}
 	r := []rune(key)
 	if len(r) == 0 {
@@ -89,6 +93,9 @@ func providerBadgeLetter(key string) string {
 func providerBadgeColor(key string) lipgloss.Color {
 	if key == "grok" {
 		return ColorText
+	}
+	if isZeusTool(key) { // Patch 59
+		return ColorYellow
 	}
 	return ToolColor(key)
 }

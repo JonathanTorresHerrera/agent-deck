@@ -5146,27 +5146,65 @@ func (i *Instance) ensureClaudeSessionIDFromDiskForRestart() {
 
 // Start starts the session in tmux.
 //
+// It first takes the session's switch source lock, waiting at most
+// spawnSwitchLockWait, and re-checks the stored record under it (see
+// instance_switch_lock.go). A switch still holding the session returns
+// ErrSwitchInProgress; a copy loaded before a switch made elsewhere returns
+// ErrStaleSessionRecord; a spawn made while it waited returns nil, as a
+// concurrent start does (#1040). Nothing is started in the first two cases.
+// startSpawnLocked is the body. Code that already holds the switch lock calls
+// startUnderSwitchLock instead.
+func (i *Instance) Start() error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpStart)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpStart); err != nil {
+		return err
+	}
+	return i.startSpawnLocked(before)
+}
+
+// startUnderSwitchLock is Start for a caller that already holds the session's
+// switch source lock: the switch executors and their rollbacks. It neither
+// takes that lock nor re-checks the stored record, because during a switch
+// the in-memory record is deliberately ahead of the stored one.
+func (i *Instance) startUnderSwitchLock() error {
+	before := spawnGenerationSnapshot(i.ID)
+	return i.startSpawnLocked(before)
+}
+
+// startSpawnLocked is Start's body. before is the spawn generation the caller
+// read before it waited for any lock.
+//
 // Issue #1040: gated by acquireInstanceSpawnLock plus a "spawned-while-
 // we-waited" stamp so concurrent `agent-deck session start <id>`
 // invocations after a Claude exit don't each fall through the "tmux
 // session does not exist" gate and spawn parallel sessions. The lock
 // and gate are inlined here (rather than wrapping the whole body in a
 // SpawnAttempt helper) to preserve the structural-grep contract that
-// checks Start()'s body for the #745 IsForkAwaitingStart guard.
-func (i *Instance) Start() error {
+// checks this body for the #745 IsForkAwaitingStart guard.
+func (i *Instance) startSpawnLocked(before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(false); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
 	}
 	defer release()
-	if spawnedSince(i.ID, beforeLock) {
+	if spawnedSince(i.ID, before) {
 		return nil
 	}
 	if i.tmuxSession == nil {
@@ -5183,15 +5221,21 @@ func (i *Instance) Start() error {
 
 	// #1873: refuse to spawn while this instance still owns a process tree from
 	// an earlier spawn. Runs before anything is mutated or launched, so a
-	// refusal leaves the session exactly as it was and signals nothing — and
-	// before recordInstanceSpawn is deferred, so a refusal does not stamp a
-	// spawn that never happened. That stamp is what a concurrent caller reads
-	// to decide it can return "already started"; a refusal must not hand it
-	// that answer.
+	// refusal leaves the session exactly as it was and signals nothing.
 	if err := i.guardOwnedProcessesBeforeSpawn("start"); err != nil {
 		return err
 	}
-	defer recordInstanceSpawn(i.ID)
+	// The spawn stamp is what a concurrent caller reads to decide it can return
+	// "already started", so it is recorded only once tmux has started the
+	// process. A refusal or failure before that (the resume-source reconcile,
+	// prepareCommand, the tmux start) started nothing and must not hand that
+	// caller that answer.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 
 	// Starting a session is an access: keeps the "last opened" timestamp (⏱
 	// in the preview header) truthful across restarts, and anchors the
@@ -5254,6 +5298,11 @@ func (i *Instance) Start() error {
 		// else-branch fires as today (fresh session).
 		i.ensureClaudeSessionIDFromDisk()
 		if i.ClaudeSessionID != "" {
+			// WO-DECK-RESUME-STALE-01: install the newest copy of the
+			// conversation before the resume decides. Divergent copies refuse.
+			if err := i.reconcileResumeSourceBeforeStart(); err != nil {
+				return err
+			}
 			command = i.buildClaudeResumeCommand()
 		} else {
 			sessionLog.Info("resume: none reason=fresh_session",
@@ -5299,6 +5348,11 @@ func (i *Instance) Start() error {
 				slog.String("path", i.ProjectPath),
 				slog.String("reason", "fork_awaiting_start"))
 			break
+		}
+		// WO-DECK-RESUME-STALE-01: before buildCodexCommand's resume check, so a
+		// copy missing from the target home is installed rather than dropped.
+		if err := i.reconcileResumeSourceBeforeStart(); err != nil {
+			return err
 		}
 		command = i.buildCodexCommand(i.Command)
 		// Record start time for session ID detection (Unix millis)
@@ -5395,6 +5449,7 @@ func (i *Instance) Start() error {
 		i.recordTmuxStartFailure(command, err)
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
+	spawned = true
 
 	// gen AND the wake channel are both produced here, in the caller, so no
 	// bump can slip into the gap before the watcher subscribes (see
@@ -5527,23 +5582,55 @@ func (i *Instance) Start() error {
 // This approach is more reliable than embedding send logic in the tmux command
 // Works for Claude, Gemini, OpenCode, and other agents
 //
+// It takes the switch source lock and re-checks the stored record exactly as
+// Start does, and holds the lock until the message is delivered.
+// startWithMessageSpawnLocked is the body. Code that already holds the switch
+// lock calls startWithMessageUnderSwitchLock instead.
+func (i *Instance) StartWithMessage(message string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpStartWithMessage)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpStartWithMessage); err != nil {
+		return err
+	}
+	return i.startWithMessageSpawnLocked(message, before)
+}
+
+// startWithMessageUnderSwitchLock is StartWithMessage for a caller that
+// already holds the session's switch source lock (see startUnderSwitchLock).
+func (i *Instance) startWithMessageUnderSwitchLock(message string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	return i.startWithMessageSpawnLocked(message, before)
+}
+
+// startWithMessageSpawnLocked is StartWithMessage's body. before is the spawn
+// generation the caller read before it waited for any lock.
+//
 // Issue #1040: same per-instance spawn lock as Start() — a concurrent
 // `launch -m "..."` racing with a poller-triggered Start() must not
 // produce two parallel tmux sessions.
-func (i *Instance) StartWithMessage(message string) error {
+func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(false); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
 	}
 	defer release()
-	if spawnedSince(i.ID, beforeLock) {
+	if spawnedSince(i.ID, before) {
 		return nil
 	}
 	if i.tmuxSession == nil {
@@ -5573,12 +5660,19 @@ func (i *Instance) StartWithMessage(message string) error {
 		}
 	}
 
-	// #1873: same fail-closed ownership gate as Start(), in the same position
-	// relative to the spawn stamp. A second spawn path is still a second tree.
+	// #1873: same fail-closed ownership gate as Start(). A second spawn path is
+	// still a second tree.
 	if err := i.guardOwnedProcessesBeforeSpawn("start"); err != nil {
 		return err
 	}
-	defer recordInstanceSpawn(i.ID)
+	// As in Start(): the spawn stamp is recorded only once tmux has started the
+	// process, so a refusal or failure before that stamps nothing.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 
 	// Starting a session is an access — see Start().
 	i.MarkAccessed()
@@ -5641,6 +5735,10 @@ func (i *Instance) StartWithMessage(message string) error {
 		// path resumes custom-command sessions uniformly.
 		i.ensureClaudeSessionIDFromDisk()
 		if i.ClaudeSessionID != "" {
+			// WO-DECK-RESUME-STALE-01: same reconcile step as Start().
+			if err := i.reconcileResumeSourceBeforeStart(); err != nil {
+				return err
+			}
 			command = i.buildClaudeResumeCommand()
 		} else {
 			sessionLog.Info("resume: none reason=fresh_session",
@@ -5676,6 +5774,10 @@ func (i *Instance) StartWithMessage(message string) error {
 				slog.String("path", i.ProjectPath),
 				slog.String("reason", "fork_awaiting_start"))
 			break
+		}
+		// WO-DECK-RESUME-STALE-01: same reconcile step as Start().
+		if err := i.reconcileResumeSourceBeforeStart(); err != nil {
+			return err
 		}
 		command, promptEmbeddedInCommand = i.buildCodexCommandWithPrompt(i.Command, message)
 		i.CodexStartedAt = time.Now().UnixMilli()
@@ -5776,6 +5878,7 @@ func (i *Instance) StartWithMessage(message string) error {
 		i.recordTmuxStartFailure(diagnosticCommand, err)
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
+	spawned = true
 
 	// One generation for this spawn, shared by the ownership claim and the
 	// fast-death watcher (sister path to Start()).
@@ -8664,8 +8767,15 @@ func conversationIsResumable(inst *Instance, sessionID string) bool {
 // is never replaced: the import strips records, so a copy in another dir can
 // be LARGER than the primary without being newer, and Claude appends to the
 // primary from the moment it resumes. Only a missing primary or a stub (no
-// "sessionId" line) is filled in, from the largest exact-id file elsewhere
-// that does carry conversation data. Nothing is written otherwise.
+// "sessionId" line) is filled in. Nothing is written otherwise.
+//
+// WO-DECK-RESUME-STALE-01: the copy filled in is the one selection picks, the
+// copy that contains every other copy's last record (the superset), never the
+// largest: a stale copy padded with suppressed records can be larger than the
+// current one. Diverged copies import nothing; the spawn's reconcile step
+// refuses them. When the copies cannot be compared (Undecidable, including
+// copies without record uuids, or a selection error), the largest exact-id
+// file elsewhere that carries conversation data is imported, as before.
 func importConversationForResume(inst *Instance, sessionID string) {
 	if inst == nil || sessionID == "" || !inst.TranscriptIsResolvableLocally() {
 		return
@@ -8678,6 +8788,54 @@ func importConversationForResume(inst *Instance, sessionID string) {
 	if sessionHasConversationData(inst, sessionID) {
 		return // primary (or a same-dir cross-project hit) is authoritative
 	}
+	plan, err := inst.claudeResumePlan(sessionID)
+	if err != nil {
+		inst.logClaudeResumeUndecidable(sessionID, err.Error())
+		importLargestConversationCopy(inst, sessionID)
+		return
+	}
+	switch plan.Verdict {
+	case resumeSourceDivergent:
+		sessionLog.Warn("session_data_import_refused_divergent",
+			slog.String("instance_id", logging.SanitizeValue(inst.ID)),
+			slog.String("session_id", logging.SanitizeValue(sessionID)),
+			slog.Int("copies", len(plan.Copies)))
+	case resumeSourceInstall:
+		src := plan.Superset
+		if src == nil {
+			return // an Install plan always names its superset
+		}
+		// The install changes the copies the memoized plan describes.
+		defer claudeResumeMemoForget(inst.ID, sessionID)
+		backup, err := installClaudeResumeSource(inst, plan)
+		if err != nil {
+			sessionLog.Warn("session_data_import_failed",
+				slog.String("session_id", logging.SanitizeValue(sessionID)),
+				slog.String("source_config_dir", logging.SanitizeValue(src.ConfigDir)),
+				slog.String("target_config_dir", logging.SanitizeValue(plan.TargetDir)),
+				slog.String("error", logging.SanitizeValue(err.Error())))
+			return
+		}
+		sessionLog.Info("session_data_imported_from_other_config_dir",
+			slog.String("session_id", logging.SanitizeValue(sessionID)),
+			slog.String("source_config_dir", logging.SanitizeValue(src.ConfigDir)),
+			slog.String("target_config_dir", logging.SanitizeValue(plan.TargetDir)),
+			slog.String("target", logging.SanitizeValue(plan.InstallPath)),
+			slog.String("backup", logging.SanitizeValue(backup)),
+			slog.Int64("source_bytes", src.Size))
+	case resumeSourceUndecidable:
+		inst.logClaudeResumeUndecidable(sessionID, plan.Reason)
+		importLargestConversationCopy(inst, sessionID)
+	}
+	// NoCopies, NoData and TargetCurrent: there is nothing to import.
+}
+
+// importLargestConversationCopy is the import used before selection existed,
+// kept for copies selection cannot compare: it copies the largest exact-id
+// transcript that carries conversation data from any other config dir into
+// the instance's own. Its caller has checked the bound id and that the
+// primary holds no conversation data.
+func importLargestConversationCopy(inst *Instance, sessionID string) {
 	configDir := GetClaudeConfigDirForInstance(inst)
 	if configDir == "" {
 		configDir = GetClaudeConfigDir()
@@ -9933,14 +10091,162 @@ func (i *Instance) restartRecorded(env map[string]string) error {
 	return err
 }
 
+// restart takes the switch source lock and re-checks the stored record exactly
+// as Start does (see instance_switch_lock.go), then runs restartSpawnLocked
+// while it holds the lock. A spawn made while it waited returns nil unless env
+// asks for a one-shot environment (see restartSpawnLocked).
 func (i *Instance) restart(env map[string]string) error {
+	before := spawnGenerationSnapshot(i.ID)
+	release, err := i.lockAgainstSwitch(switchLockOpRestart)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if spawnedSince(i.ID, before) && len(env) == 0 {
+		return nil
+	}
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpRestart); err != nil {
+		return err
+	}
+	return i.restartSpawnLocked(env, before)
+}
+
+// restartMustRecreateForResumeInstall reports whether the conversation this
+// spawn resumes has a newer copy, in another account or Codex home, that must
+// be installed before the resume (WO-DECK-RESUME-STALE-01). Restart's respawn
+// fast paths build the command while the old process still runs, so when this
+// is true restart skips them and takes the recreate path, which kills the
+// session and waits, installs, and spawns. Both pending checks are memoized
+// selections, and neither writes.
+func (i *Instance) restartMustRecreateForResumeInstall() bool {
+	switch {
+	case IsClaudeCompatible(i.Tool):
+		return strings.TrimSpace(i.ClaudeSessionID) != "" && i.claudeResumeInstallPending()
+	case IsCodexCompatible(i.Tool):
+		return strings.TrimSpace(i.CodexSessionID) != "" && i.codexResumeInstallPending()
+	}
+	return false
+}
+
+// reconcileResumeSourceForSpawn is the spawn bodies' reconcile step
+// (WO-DECK-RESUME-STALE-01). It installs the newest copy of the conversation
+// into the file the resume reads, before the command builders decide between
+// resume and fresh. The caller holds the instance spawn lock and has confirmed
+// that no process of this session is alive. The Claude id is the one
+// buildClaudeResumeCommand resumes. The reconcile functions record refusals
+// (diverged copies) and install failures; their errors are returned unchanged.
+func (i *Instance) reconcileResumeSourceForSpawn() error {
+	switch {
+	case IsClaudeCompatible(i.Tool):
+		if strings.TrimSpace(i.ClaudeSessionID) == "" {
+			return nil
+		}
+		return i.reconcileClaudeResumeSource(i.ClaudeSessionID)
+	case IsCodexCompatible(i.Tool):
+		return i.reconcileCodexResumeSource()
+	}
+	return nil
+}
+
+// reconcileResumeSourceBeforeStart is reconcileResumeSourceForSpawn for the
+// start bodies, which kill nothing. Their gate, guardOwnedProcessesBeforeSpawn,
+// refuses owned processes outside the session's pane but admits a live pane,
+// so a pane that may still run is ruled out here before anything is written.
+// With such a pane, diverged Claude copies or a pending install refuse the
+// start; without one the start goes on exactly as before. Switch starts reach
+// this after KillAndWait.
+func (i *Instance) reconcileResumeSourceBeforeStart() error {
+	claude := IsClaudeCompatible(i.Tool) && strings.TrimSpace(i.ClaudeSessionID) != ""
+	codex := IsCodexCompatible(i.Tool) && strings.TrimSpace(i.CodexSessionID) != ""
+	if !claude && !codex {
+		return nil
+	}
+	if i.paneMayStillRun() {
+		// Nothing is reconciled on this branch, so the copies are checked
+		// again first: an orphaned backup restored since the preflight guard
+		// can leave them diverged, and the pending check looks only for an
+		// install.
+		if err := i.guardClaudeResumeSource(); err != nil {
+			return err
+		}
+		if i.restartMustRecreateForResumeInstall() {
+			err := fmt.Errorf("start of session %s needs to replace its conversation copy with a newer one, but its pane may still be running; stop the session, then start it", i.ID)
+			i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
+			return err
+		}
+		sessionLog.Info("resume_source_reconcile_skipped_live_pane",
+			slog.String("instance_id", logging.SanitizeValue(i.ID)),
+			slog.String("tool", logging.SanitizeValue(i.Tool)))
+		return nil
+	}
+	return i.reconcileResumeSourceForSpawn()
+}
+
+// paneMayStillRunProbe is the tmux probe paneMayStillRun runs for a session
+// that is not nil, as a variable so tests can answer for tmux. Production never
+// replaces it.
+var paneMayStillRunProbe = func(s *tmux.Session) bool {
+	return paneMayStillRunFrom(s.ProbeExists, s.ProbePaneDead)
+}
+
+// paneMayStillRunFrom decides paneMayStillRun from tmux's own answers: false
+// only when tmux says the session is gone, or that the pane its agent runs in
+// has exited. Any question tmux leaves unanswered counts as running, and the
+// pane isn't asked at all while the session's existence is unknown. The pane
+// cache is never consulted: it is kept by session name for up to 4 s, so its
+// "dead" can describe an earlier pane of a session with the same name.
+func paneMayStillRunFrom(probeExists, probePaneDead func() (bool, error)) bool {
+	exists, err := probeExists()
+	if err != nil {
+		return true
+	}
+	if !exists {
+		return false
+	}
+	dead, err := probePaneDead()
+	return err != nil || !dead
+}
+
+// paneMayStillRun reports whether this session's tmux pane may still run a
+// process: true unless the session is provably gone or its pane is dead. An
+// indeterminate probe counts as running.
+func (i *Instance) paneMayStillRun() bool {
+	if i.tmuxSession == nil {
+		return false
+	}
+	return paneMayStillRunProbe(i.tmuxSession)
+}
+
+// resumeSourceFailureLabel names the resume in a prepare-failure record, the
+// way the reconcile functions name it.
+func (i *Instance) resumeSourceFailureLabel() string {
+	if IsCodexCompatible(i.Tool) {
+		return "codex resume " + i.CodexSessionID
+	}
+	return "claude --resume " + i.ClaudeSessionID
+}
+
+func (i *Instance) logRestartResumeSourceRecreate() {
+	sessionLog.Info("restart_resume_source_install_requires_recreate",
+		slog.String("instance_id", logging.SanitizeValue(i.ID)),
+		slog.String("tool", logging.SanitizeValue(i.Tool)))
+}
+
+// restartSpawnLocked is restart's body. before is the spawn generation the
+// caller read before it waited for any lock.
+func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
 	if err := i.guardCodexRecovery(true); err != nil {
 		return err
 	}
-	beforeLock := spawnGenerationSnapshot(i.ID)
+	// The Codex id the guard compared across homes. Restart may still find
+	// one further down (disk probe, pane env); that one is checked there.
+	guardedCodexID := strings.TrimSpace(i.CodexSessionID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
@@ -9949,7 +10255,7 @@ func (i *Instance) restart(env map[string]string) error {
 	// A one-shot environment request is explicit operator intent. If another
 	// spawn won while this call waited for the lock, restart that fresh process
 	// so the requested environment is not silently discarded.
-	if spawnedSince(i.ID, beforeLock) && len(env) == 0 {
+	if spawnedSince(i.ID, before) && len(env) == 0 {
 		return nil
 	}
 	// #1873: the case this issue reports IS a restart — a pane that died during
@@ -9969,10 +10275,16 @@ func (i *Instance) restart(env map[string]string) error {
 			return err
 		}
 	}
-	// Deferred only once the gate has passed: a refused restart started nothing,
-	// so it must not leave a spawn stamp that makes a concurrent caller believe
-	// a replacement is already running.
-	defer recordInstanceSpawn(i.ID)
+	// The spawn stamp makes a concurrent caller believe a replacement is already
+	// running, so it is recorded only once a process has started: a respawned
+	// pane or a recreated session. A restart refused or failed before that (the
+	// resume-source checks, KillAndWait, prepareCommand, tmux) started nothing.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 	// Registered AFTER the gate and BEFORE the tmux work, so it runs on every
 	// exit of this function — including each per-tool respawn-pane fast path —
 	// while the spawn lock is still held (deferred release() was registered
@@ -10046,22 +10358,45 @@ func (i *Instance) restart(env map[string]string) error {
 		i.ensureClaudeSessionIDFromDiskForRestart()
 	}
 
-	// If Claude session with known ID AND tmux session exists, use respawn-pane.
-	if IsClaudeCompatible(i.Tool) && i.ClaudeSessionID != "" && i.tmuxSession != nil && i.tmuxSession.Exists() {
-		// A known-ID restart resumes straight to `claude --resume <uuid>`
-		// without passing through the Start-path prelude. If the live
-		// <id>.jsonl was lost to the #1533 account-switch bug but an
-		// orphaned <id>.jsonl.bak-<epoch> remains, restore it here so the
-		// resume finds its history instead of starting empty.
-		if i.Tool == "claude" {
-			if restored, rErr := RestoreOrphanedConversationBackup(i, GetClaudeConfigDirForInstance(i)); rErr == nil && restored != "" {
-				sessionLog.Info("resume: restored orphaned conversation backup id="+i.ClaudeSessionID+" reason=orphan_bak_restore_restart",
-					slog.String("instance_id", i.ID),
-					slog.String("claude_session_id", i.ClaudeSessionID),
-					slog.String("path", restored),
-					slog.String("reason", "orphan_bak_restore_restart"))
+	// A known-ID restart resumes straight to `claude --resume <uuid>` without
+	// passing through the Start-path prelude. If the live <id>.jsonl was lost
+	// to the #1533 account-switch bug but an orphaned <id>.jsonl.bak-<epoch>
+	// remains, restore it here so the resume finds its history instead of
+	// starting empty. It runs before the resume-source check below, on the
+	// respawn and the recreate path alike, so selection sees the restored file.
+	if i.Tool == "claude" && i.ClaudeSessionID != "" {
+		if restored, rErr := RestoreOrphanedConversationBackup(i, GetClaudeConfigDirForInstance(i)); rErr == nil && restored != "" {
+			sessionLog.Info("resume: restored orphaned conversation backup id="+i.ClaudeSessionID+" reason=orphan_bak_restore_restart",
+				slog.String("instance_id", i.ID),
+				slog.String("claude_session_id", i.ClaudeSessionID),
+				slog.String("path", restored),
+				slog.String("reason", "orphan_bak_restore_restart"))
+			// The preflight guard saw no copy at the restored path, so the
+			// copies may have diverged since. Check them again: the pending
+			// check below looks only for an install, and a respawn fast path
+			// resumes without a reconcile.
+			if err := i.guardClaudeResumeSource(); err != nil {
+				return err
 			}
 		}
+	}
+
+	// WO-DECK-RESUME-STALE-01: a newer copy of the conversation in another
+	// account must be installed before the resume, and the respawn fast paths
+	// below would install it while the old process still runs. When one is
+	// pending, every fast path is skipped and the recreate path at the end
+	// kills, installs and spawns. The Claude id is settled here; the Codex id
+	// is settled further down, where forceRecreate is computed for Codex.
+	forceRecreate := false
+	if IsClaudeCompatible(i.Tool) {
+		forceRecreate = i.restartMustRecreateForResumeInstall()
+		if forceRecreate {
+			i.logRestartResumeSourceRecreate()
+		}
+	}
+
+	// If Claude session with known ID AND tmux session exists, use respawn-pane.
+	if IsClaudeCompatible(i.Tool) && i.ClaudeSessionID != "" && !forceRecreate && i.tmuxSession != nil && i.tmuxSession.Exists() {
 		prepInput := i.buildClaudeResumeCommand()
 		resumeCmd, containerName, err := i.prepareCommand(prepInput)
 		if err != nil {
@@ -10092,6 +10427,7 @@ func (i *Instance) restart(env map[string]string) error {
 			mcpLog.Debug("respawn_pane_claude_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Claude session: %w", err)
 		}
+		spawned = true
 
 		mcpLog.Debug("respawn_pane_claude_succeeded")
 
@@ -10145,6 +10481,7 @@ func (i *Instance) restart(env map[string]string) error {
 			sessionLog.Info("restart_gemini_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Gemini session: %w", err)
 		}
+		spawned = true
 
 		sessionLog.Info("restart_gemini_respawn_succeeded")
 
@@ -10203,6 +10540,7 @@ func (i *Instance) restart(env map[string]string) error {
 			sessionLog.Info("restart_opencode_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart OpenCode session: %w", err)
 		}
+		spawned = true
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
@@ -10240,17 +10578,37 @@ func (i *Instance) restart(env map[string]string) error {
 		}
 	}
 
-	// If Codex session AND tmux session exists, use respawn-pane
-	if IsCodexCompatible(i.Tool) && i.tmuxSession != nil && i.tmuxSession.Exists() {
-		// Try to get session ID from tmux environment if not already set
-		if i.CodexSessionID == "" {
-			if envID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && envID != "" {
-				i.CodexSessionID = envID
-				i.CodexDetectedAt = time.Now()
-				sessionLog.Info("restart_codex_recovered_id", slog.String("session_id", envID))
+	// Try to get session ID from tmux environment if not already set. Read
+	// before the resume-source check below, so an id recovered here is checked
+	// like any other (WO-DECK-RESUME-STALE-01).
+	if IsCodexCompatible(i.Tool) && i.CodexSessionID == "" && i.tmuxSession != nil && i.tmuxSession.Exists() {
+		if envID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && envID != "" {
+			i.CodexSessionID = envID
+			i.CodexDetectedAt = time.Now()
+			sessionLog.Info("restart_codex_recovered_id", slog.String("session_id", envID))
+		}
+	}
+	// The Codex id is settled now (recorded, found on disk above, or read from
+	// the pane): see forceRecreate where it is declared.
+	if IsCodexCompatible(i.Tool) {
+		// An id found after guardCodexRecovery has not been checked yet. Run
+		// the guard again, now with that id, so it is held to the same rules
+		// as a recorded one (copies in every home, diverged, archived only,
+		// not a verified main thread), before the respawn fast path resumes
+		// it or the recreate path kills anything.
+		if id := strings.TrimSpace(i.CodexSessionID); id != "" && id != guardedCodexID {
+			if err := i.guardCodexRecovery(true); err != nil {
+				return err
 			}
 		}
+		forceRecreate = i.restartMustRecreateForResumeInstall()
+		if forceRecreate {
+			i.logRestartResumeSourceRecreate()
+		}
+	}
 
+	// If Codex session AND tmux session exists, use respawn-pane
+	if IsCodexCompatible(i.Tool) && !forceRecreate && i.tmuxSession != nil && i.tmuxSession.Exists() {
 		if i.CodexSessionID == "" {
 			i.CodexStartedAt = time.Now().UnixMilli()
 		}
@@ -10278,6 +10636,7 @@ func (i *Instance) restart(env map[string]string) error {
 			sessionLog.Info("restart_codex_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Codex session: %w", err)
 		}
+		spawned = true
 
 		// If no session ID, start async detection
 		if i.CodexSessionID == "" {
@@ -10320,6 +10679,7 @@ func (i *Instance) restart(env map[string]string) error {
 			sessionLog.Info("restart_cursor_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Cursor session: %w", err)
 		}
+		spawned = true
 
 		sessionLog.Info("restart_cursor_respawn_succeeded")
 		i.sweepDuplicateToolSessions()
@@ -10331,8 +10691,9 @@ func (i *Instance) restart(env map[string]string) error {
 	// If custom tool with session resume support AND tmux session exists, use respawn-pane.
 	// Resolve id and ToolDef once (avoid double GetGenericSessionID / env races
 	// that could produce an empty --resume '' argv). Concurrent config reload
-	// can drop the custom entry — never deref nil.
-	if i.tmuxSession != nil && i.tmuxSession.Exists() {
+	// can drop the custom entry — never deref nil. Skipped, like the Claude and
+	// Codex fast paths, when a newer conversation copy must be installed first.
+	if !forceRecreate && i.tmuxSession != nil && i.tmuxSession.Exists() {
 		toolDef := GetToolDef(i.Tool)
 		sessionID := i.GetGenericSessionID()
 		if toolDef != nil && toolDef.ResumeFlag != "" && sessionID != "" {
@@ -10377,6 +10738,7 @@ func (i *Instance) restart(env map[string]string) error {
 				)
 				return fmt.Errorf("failed to restart %s session: %w", i.Tool, err)
 			}
+			spawned = true
 
 			sessionLog.Info("restart_generic_respawn_succeeded", slog.String("tool", i.Tool))
 
@@ -10392,11 +10754,42 @@ func (i *Instance) restart(env map[string]string) error {
 	// (the watcher was already superseded at the top of restart(), which covers
 	// this path and every early-returning respawn fast path alike.)
 
-	// Kill old tmux session to prevent orphans before recreating (#138)
-	if i.tmuxSession != nil && i.tmuxSession.Exists() {
+	// Kill old tmux session to prevent orphans before recreating (#138).
+	// WO-DECK-RESUME-STALE-01: when a newer conversation copy must be
+	// installed (forceRecreate), the install replaces the file the old process
+	// writes, so the kill waits and must confirm that process is gone.
+	existed := i.tmuxSession != nil && i.tmuxSession.Exists()
+	// Exists() also reads a probe that could not run as "gone", and then
+	// nothing below kills or waits. The install replaces the file the old
+	// process writes, so it goes on only when the pane is provably gone, as on
+	// the start path.
+	if !existed && forceRecreate && i.paneMayStillRun() {
+		err := fmt.Errorf("restart of session %s needs to replace its conversation copy with a newer one, but its pane may still be running; stop the session, then restart it", i.ID)
+		i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
+		return err
+	}
+	if existed {
 		mcpLog.Debug("restart_killing_old_session", slog.String("session_name", i.tmuxSession.Name))
-		if killErr := i.tmuxSession.Kill(); killErr != nil {
+		if forceRecreate {
+			if killErr := i.tmuxSession.KillAndWait(); killErr != nil {
+				err := fmt.Errorf("refusing to replace the conversation copy: the old process was not confirmed dead: %w", killErr)
+				i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
+				return err
+			}
+		} else if killErr := i.tmuxSession.Kill(); killErr != nil {
 			mcpLog.Warn("restart_kill_old_session_failed", slog.String("error", killErr.Error()))
+		}
+	}
+
+	// Install the newest copy of the conversation before the builders below
+	// decide between resume and fresh, but only once no process of this
+	// session can still write it: the session was gone (and
+	// guardOwnedProcessesBeforeSpawn found no survivor), or it was killed and
+	// waited for above. Without a pending install the async kill leaves
+	// nothing to reconcile: the fast paths take every resumable session.
+	if !existed || forceRecreate {
+		if err := i.reconcileResumeSourceForSpawn(); err != nil {
+			return err
 		}
 	}
 
@@ -10538,6 +10931,7 @@ func (i *Instance) restart(env map[string]string) error {
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart tmux session: %w", err)
 	}
+	spawned = true
 
 	mcpLog.Debug("restart_start_succeeded")
 
@@ -10608,7 +11002,26 @@ func (i *Instance) restart(env map[string]string) error {
 // RestartFresh restarts the current tool without resuming the existing tool session.
 // This recreates the tmux session and clears the stored tool session binding first,
 // so the next start gets a brand-new tool session ID.
+//
+// It takes the switch source lock and re-checks the stored record first, before
+// anything is killed or cleared, and holds the lock through the start. A
+// refusal (ErrSwitchInProgress, ErrStaleSessionRecord) leaves the session and
+// its status exactly as they were. Unlike Start, a spawn made while it waited
+// does not end it early: a fresh restart is an explicit request for a new
+// conversation, and the spawn it would skip is the one it is about to replace.
 func (i *Instance) RestartFresh() error {
+	release, err := i.lockAgainstSwitch(switchLockOpRestartFresh)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := i.checkStoredRecordUnchanged(); err != nil {
+		return err
+	}
+	if err := i.underSwitchLockPreflight(switchLockOpRestartFresh); err != nil {
+		return err
+	}
+
 	if IsCodexCompatible(i.Tool) {
 		i.codexFreshStart = true
 		defer func() { i.codexFreshStart = false }()
@@ -10631,7 +11044,10 @@ func (i *Instance) RestartFresh() error {
 
 	i.recreateTmuxSession()
 
-	if err := i.Start(); err != nil {
+	// The switch lock is already held, so start through the lock-held
+	// variant: Start would wait for this call's own lock. It snapshots the
+	// spawn generation now, as Start did here before.
+	if err := i.startUnderSwitchLock(); err != nil {
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart session fresh: %w", err)
 	}
@@ -12376,11 +12792,24 @@ func sessionHasConversationData(inst *Instance, sessionID string) bool {
 		encodedPath = "-"
 	}
 
-	fileName, err := conversationPathComponent(sessionID + ".jsonl")
-	if err != nil {
-		return false
+	// The primary path comes from claudePrimaryTranscriptPath, the computation
+	// the resume-source guard uses (WO-DECK-RESUME-STALE-01), so the two never
+	// disagree about which file a resume reads. It encodes the same project key
+	// as encodedPath above, which the log and the fallback below still use.
+	var sessionFile string
+	if inst != nil {
+		path, err := claudePrimaryTranscriptPath(inst, configDir, sessionID)
+		if err != nil {
+			return false
+		}
+		sessionFile = path
+	} else {
+		fileName, err := conversationPathComponent(sessionID + ".jsonl")
+		if err != nil {
+			return false
+		}
+		sessionFile = filepath.Join(configDir, "projects", encodedPath, fileName)
 	}
-	sessionFile := filepath.Join(configDir, "projects", encodedPath, fileName)
 
 	// Issue #662 diagnostic contract: emit a single structured "decision"
 	// log line per call with every field needed to reconstruct the false

@@ -2,11 +2,14 @@ package session
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/logging"
 )
 
 // LocateConversationConfigDir finds the Claude config dir that actually holds
@@ -26,49 +29,106 @@ import (
 // resolver's answer first), every [profiles.<name>.claude].config_dir, the
 // global [claude].config_dir, and ~/.claude.
 //
-// When inst.ClaudeSessionID is set, only exact <sid>.jsonl matches count and
-// the LARGEST match wins — a poisoned few-hundred-byte stub left by a failed
-// restart must never shadow the real conversation. When the id is empty, the
-// newest UUID-named conversation file across all candidates wins.
+// When inst.ClaudeSessionID is set, only exact <sid>.jsonl copies count, and
+// the copy that contains every other copy's last record wins
+// (selectClaudeResumeSource, WO-DECK-RESUME-STALE-01). Size never decides: a
+// stale copy padded with suppressed records can be larger than the current
+// one. The winner may sit under a project key other than ProjectPath's. When
+// the copies have diverged, the copy in the instance's own config dir is
+// returned (nothing if it has none) and a warning is logged. Stubs only (no
+// conversation data) return nothing. When the copies cannot be compared
+// (Undecidable, including copies without record uuids, or a selection error),
+// the LARGEST exact match wins, as before selection existed: a poisoned
+// few-hundred-byte stub left by a failed restart must never shadow the real
+// conversation. When the id is empty, the newest UUID-named conversation file
+// across all candidates wins.
+//
+// Selection reads transcripts, so this is for the switch and resume paths.
+// Status and display paths use locateConversationConfigDirByStat.
 //
 // Returns ("", "", 0) when no conversation exists anywhere (fresh session).
 func LocateConversationConfigDir(cfg *UserConfig, inst *Instance, extraCandidates ...string) (configDir, sessionID string, size int64) {
-	if inst == nil || inst.Tool != "claude" || inst.ProjectPath == "" {
+	if !locateConversationApplies(inst) {
 		return "", "", 0
 	}
-	// Every candidate below is a directory on THIS machine, keyed on
-	// ConvertToClaudeDirName(inst.ProjectPath). For an --ssh session ProjectPath
-	// is a local placeholder, so the scan would name a LOCAL session's
-	// conversation — and this function's caller (switch-account) then MIGRATES
-	// the file it names, moving a transcript out from under the session that
-	// owns it (#1851).
-	if !inst.TranscriptIsResolvableLocally() {
+	sid := inst.ClaudeSessionID
+	if sid == "" {
+		return newestConversationConfigDir(conversationConfigDirCandidates(cfg, extraCandidates...), conversationProjectDirNames(inst.ProjectPath))
+	}
+	plan, err := selectClaudeResumeSource(cfg, inst, sid, extraCandidates...)
+	if err == nil {
+		dir, id, n, legacy := claudeLocateFromPlan(plan, GetClaudeConfigDirForInstance(inst))
+		if plan.Verdict == resumeSourceDivergent {
+			sessionLog.Warn("conversation_locate_divergent",
+				slog.String("instance_id", logging.SanitizeValue(inst.ID)),
+				slog.String("session_id", logging.SanitizeValue(sid)),
+				slog.String("own_copy_dir", logging.SanitizeValue(dir)),
+				slog.Int("copies", len(plan.Copies)))
+		}
+		if !legacy {
+			return dir, id, n
+		}
+	}
+	return largestConversationConfigDir(conversationConfigDirCandidates(cfg, extraCandidates...), conversationProjectDirNames(inst.ProjectPath), sid)
+}
+
+// locateConversationConfigDirByStat is LocateConversationConfigDir as it was
+// before selection: with a session id the largest exact copy, otherwise the
+// newest conversation. It only stats files, so status and display paths (the
+// usage-limit check behind Substate) can call it on every poll; selection may
+// read every copy of a transcript and must not run there.
+func locateConversationConfigDirByStat(cfg *UserConfig, inst *Instance, extraCandidates ...string) (configDir, sessionID string, size int64) {
+	if !locateConversationApplies(inst) {
 		return "", "", 0
 	}
 	candidates := conversationConfigDirCandidates(cfg, extraCandidates...)
 	projDirNames := conversationProjectDirNames(inst.ProjectPath)
-
 	if sid := inst.ClaudeSessionID; sid != "" {
-		bestSize := int64(-1)
-		bestDir := ""
-		for _, dir := range candidates {
-			for _, projDirName := range projDirNames {
-				info, err := os.Stat(filepath.Join(dir, "projects", projDirName, sid+".jsonl"))
-				if err != nil || !info.Mode().IsRegular() {
-					continue
-				}
-				if info.Size() > bestSize {
-					bestSize, bestDir = info.Size(), dir
-				}
+		return largestConversationConfigDir(candidates, projDirNames, sid)
+	}
+	return newestConversationConfigDir(candidates, projDirNames)
+}
+
+// locateConversationApplies reports whether inst is a local Claude session
+// whose conversation can be looked for on this machine.
+func locateConversationApplies(inst *Instance) bool {
+	if inst == nil || inst.Tool != "claude" || inst.ProjectPath == "" {
+		return false
+	}
+	// Every candidate is a directory on THIS machine, keyed on
+	// ConvertToClaudeDirName(inst.ProjectPath). For an --ssh session ProjectPath
+	// is a local placeholder, so the scan would name a LOCAL session's
+	// conversation — and a switch-account caller then MIGRATES the file it
+	// names, moving a transcript out from under the session that owns it
+	// (#1851).
+	return inst.TranscriptIsResolvableLocally()
+}
+
+// largestConversationConfigDir returns the candidate dir holding the largest
+// exact <sid>.jsonl, its id and size, or ("", "", 0).
+func largestConversationConfigDir(candidates, projDirNames []string, sid string) (string, string, int64) {
+	bestSize := int64(-1)
+	bestDir := ""
+	for _, dir := range candidates {
+		for _, projDirName := range projDirNames {
+			info, err := os.Stat(filepath.Join(dir, "projects", projDirName, sid+".jsonl"))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if info.Size() > bestSize {
+				bestSize, bestDir = info.Size(), dir
 			}
 		}
-		if bestDir == "" {
-			return "", "", 0
-		}
-		return bestDir, sid, bestSize
 	}
+	if bestDir == "" {
+		return "", "", 0
+	}
+	return bestDir, sid, bestSize
+}
 
-	// No stored session id: newest conversation file across candidates.
+// newestConversationConfigDir returns the candidate dir holding the newest
+// UUID-named conversation file, its id and size, or ("", "", 0).
+func newestConversationConfigDir(candidates, projDirNames []string) (string, string, int64) {
 	var bestDir, bestID string
 	var bestSize int64
 	var bestMod time.Time
