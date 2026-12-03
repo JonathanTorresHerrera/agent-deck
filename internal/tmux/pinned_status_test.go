@@ -56,6 +56,28 @@ func TestJudgeFrame_HoldsAPromptJustAfterWork(t *testing.T) {
 	}
 }
 
+// More work clears the hold: a prompt after the next burst of work is held
+// for two polls again, however much of the hold the last prompt used.
+func TestJudgeFrame_MoreWorkStartsTheHoldAgain(t *testing.T) {
+	s := newJudge()
+	if got := s.judgeFrame(judgeWorking); got != "active" {
+		t.Fatalf("working = %q, want active", got)
+	}
+	endGrace(t, s)
+	if got := s.judgeFrame(judgeInputBox); got != "active" {
+		t.Fatalf("the first prompt after the work = %q, want active", got)
+	}
+	if got := s.judgeFrame(judgeWorking); got != "active" {
+		t.Fatalf("working again = %q, want active", got)
+	}
+	endGrace(t, s)
+	for i, want := range []string{"active", "active", "waiting"} {
+		if got := s.judgeFrame(judgeInputBox); got != want {
+			t.Errorf("poll %d after more work = %q, want %q", i+1, got, want)
+		}
+	}
+}
+
 // The hold is only for a prompt that follows work: with none before it, a
 // prompt is waiting at once.
 func TestJudgeFrame_PromptWithNoWorkBeforeItIsWaiting(t *testing.T) {
