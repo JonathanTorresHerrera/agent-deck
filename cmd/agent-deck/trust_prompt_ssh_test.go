@@ -89,6 +89,11 @@ func TestSessionSend_SSHBackedClaudeRefusesAtTrustPrompt(t *testing.T) {
 		t.Fatal("Claude's pane is still the active one, so this shows nothing about where the send looks")
 	}
 
+	// What a send that would be queued does with it: one look at Claude's pane.
+	if !trustPromptWaiting(loaded.GetTmuxSession()) {
+		t.Error("the look before queueing missed the prompt on Claude's pane")
+	}
+
 	// What `session send --no-wait` does with it: pin the send, then send.
 	pane, err := pinForSend(loaded.GetTmuxSession())
 	if err != nil {

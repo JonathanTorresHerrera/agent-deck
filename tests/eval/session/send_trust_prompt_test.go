@@ -116,8 +116,8 @@ exec cat > '` + keyLog + `'
 		t.Errorf("--json result = %+v, want dialog_blocked / trust_prompt for this session", result)
 	}
 
-	// Both refusals must be logged too. A queue worker tries again every few
-	// seconds, so its refusals are not.
+	// Both refusals must be logged too. The send a queue worker starts is not:
+	// the worker logs the refusal once, when it ends the queued send.
 	refused("session", "send", "trust", "run the tests", "--json", "--queue-worker", "--timeout", "8s")
 	if got := trustPromptLogLines(t, sb.Home); got != 2 {
 		t.Errorf("the journal has %d refusals, want the first 2", got)
