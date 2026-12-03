@@ -26,7 +26,11 @@ records get the health of the registry seat that owns the same login. A missing
 or unreadable file means no `health` key, and the deck draws exactly what it
 drew before. With it, the PREVIEW pane says when a seat is signed out, when its
 usage check keeps failing and when its login is near the end of its life, and
-the header shows one badge while any seat needs attention.
+the header shows one badge while any seat needs attention. When Jev knows when
+a claude.ai login ends (`login.ends_at`, passed through untouched with
+`login.days_left`), the warning names that time, "login ends <time>, run /login
+before then", and once the deck's clock passes it, "login ended <time>, run
+/login" in the error colour; without it the warning gives the login's age.
 
 **Archive, never delete.** A full run (no `--seat`) moves every `*.json` in
 `seat-usage/` that it did not write and whose `checked_at` is more than 7 days

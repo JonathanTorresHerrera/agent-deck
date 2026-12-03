@@ -141,6 +141,19 @@ class RefreshTest(unittest.TestCase):
         with open(os.path.join(self.router, "seat-health.json")) as f:
             self.assertIn("notified", json.load(f)["seats"]["claude-2"])
 
+    def test_login_end_passes_through_untouched(self):
+        # Contract 5.B/5.D: login.ends_at and login.days_left reach the seat
+        # file exactly as Jev wrote them, null or not.
+        self.two_seats()
+        ahead = dict(HEALTH_ENTRY, login=dict(HEALTH_ENTRY["login"], ends_at="2026-12-05T21:05:00.000Z",
+                                              days_left=2.5, warn=True))
+        unknown = dict(HEALTH_ENTRY, login=dict(HEALTH_ENTRY["login"], ends_at=None, days_left=None))
+        self.health_file({"claude-2": ahead, "claude-5": unknown})
+        self.run_main()
+        self.assertEqual(self.rec("claude-2")["health"]["login"], ahead["login"])
+        self.assertEqual(self.rec("claude-5")["health"]["login"], unknown["login"])
+        self.assertIsNone(self.rec("claude-5")["health"]["login"]["ends_at"])
+
     def test_health_with_null_parts(self):
         self.two_seats()
         entry = {"provider": "claude", "enabled": True, "signed_in": None, "probe": None,
