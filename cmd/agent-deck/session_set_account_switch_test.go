@@ -166,7 +166,10 @@ func TestCLISessionSetAccountFailedMoveChangesNothing(t *testing.T) {
 	require.Equal(t, false, got["success"])
 	require.Equal(t, false, got["account_committed"])
 	require.Equal(t, false, got["transcript_installed"])
-	require.Contains(t, got["error"], "--archive-destination")
+	// The target's copy has a turn the source lacks: archiving it would drop
+	// that turn from every later resume, so the refusal does not offer it.
+	require.Contains(t, got["error"], "do not archive it")
+	require.NotContains(t, got["error"], "re-run with --archive-destination")
 	attemptID, ok := got["attempt_id"].(string)
 	require.True(t, ok)
 	require.NotEmpty(t, attemptID)
@@ -184,17 +187,15 @@ func TestCLISessionSetAccountFailedMoveChangesNothing(t *testing.T) {
 	require.Equal(t, source, setAccountCLIRead(t, setAccountCLICopy(dirA, key)))
 	require.Equal(t, diverged, setAccountCLIRead(t, destination), "the target's copy is kept")
 
-	// --archive-destination keeps the target's copy aside and moves the
-	// conversation.
+	// --archive-destination is refused for the same reason, and changes
+	// nothing either.
 	got, stderr, code = setAccountCLIJSON(t, home, "session", "set", id, "account", "acct-b", "--archive-destination")
-	require.Zero(t, code, "got=%v stderr=%s", got, stderr)
-	require.Equal(t, true, got["transcript_installed"])
-	archived, ok := got["destination_archived"].(string)
-	require.True(t, ok)
-	require.NotEmpty(t, archived)
-	require.Equal(t, diverged, setAccountCLIRead(t, archived))
-	require.Equal(t, source, setAccountCLIRead(t, destination))
-	require.Equal(t, "acct-b", setAccountCLIShownAccount(t, home, id))
+	require.NotZero(t, code, "got=%v stderr=%s", got, stderr)
+	require.Contains(t, got["error"], "refusing --archive-destination")
+	require.Equal(t, false, got["account_committed"])
+	require.Equal(t, "acct-a", setAccountCLIShownAccount(t, home, id), "the account stays")
+	require.Equal(t, source, setAccountCLIRead(t, setAccountCLICopy(dirA, key)))
+	require.Equal(t, diverged, setAccountCLIRead(t, destination), "the target's copy is kept, not archived")
 }
 
 func TestCLISessionSetAccountOtherToolsKeepThePlainField(t *testing.T) {

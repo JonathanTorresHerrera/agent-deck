@@ -364,6 +364,33 @@ func TestSwitchRecordOnly_TheRecordAndTheLiveTranscriptDisagree(t *testing.T) {
 		}
 	})
 
+	// The record's copy holds the hook copy's last message, but not its bytes
+	// (an import dropped a record type on the way). Selection's own rule
+	// decides, so the stopped session switches.
+	t.Run("a hook path whose last message the record's copy holds, in other bytes, does not refuse", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		own := f.transcript(t, "personal", f.project)
+		work := f.transcript(t, "work", f.project)
+		turn := func(uuid, clock string) string {
+			return `{"sessionId":"` + leftoverSID + `","type":"user","uuid":"` + uuid + `","timestamp":"2026-12-01T` + clock + `.000Z","message":"turn ` + uuid + `"}` + "\n"
+		}
+		suppressed := `{"sessionId":"` + leftoverSID + `","type":"history-suppression","uuid":"s-1"}` + "\n"
+		require.NoError(t, os.WriteFile(own, []byte(turn("u1", "03:00:00")+suppressed+turn("u2", "03:01:00")), 0o600))
+		require.NoError(t, os.WriteFile(work, []byte(turn("u1", "03:00:00")+turn("u2", "03:01:00")), 0o600))
+		storage := newTestStorage(t)
+		inst := f.claude("hook-held-by-uuid", "personal")
+		inst.ClaudeTranscriptPath = work
+		require.NoError(t, storage.Save([]*Instance{inst}))
+		workBytes := mustReadSwitchFixture(t, work)
+
+		result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("spare"), NoStart: true, Storage: storage})
+		require.NoError(t, err)
+		require.True(t, result.TranscriptInstalled)
+		require.Equal(t, "spare", recordOnlyStoredRow(t, storage, inst.ID).Account)
+		require.Contains(t, string(mustReadSwitchFixture(t, result.DestinationPath)), turn("u2", "03:01:00"), "the record's copy moved")
+		require.Equal(t, string(workBytes), string(mustReadSwitchFixture(t, work)), "the copy the hook named is untouched")
+	})
+
 	// Same copies, but the session runs: it may write to the hook's copy
 	// between this check and the stop, after which the switch exports the
 	// record's copy again. So it refuses before it stops anything.

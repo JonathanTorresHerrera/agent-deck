@@ -497,6 +497,28 @@ func claudeLastRecord(path string, size int64) (off int64, line []byte, uuid str
 	return off, line, uuid, err
 }
 
+// claudeCopyHoldsLastRecord reports whether holder has, as the top-level uuid
+// of a conversation record, the uuid of other's last conversation record: the
+// containment rule superset selection installs by. It holds for copies whose
+// bytes differ, such as an import that dropped some record types. False when
+// other has no such record, or when either file can't be read or scanned.
+func claudeCopyHoldsLastRecord(holder, other string) bool {
+	otherInfo, err := os.Lstat(other)
+	if err != nil || !otherInfo.Mode().IsRegular() {
+		return false
+	}
+	holderInfo, err := os.Lstat(holder)
+	if err != nil || !holderInfo.Mode().IsRegular() {
+		return false
+	}
+	_, line, uuid, err := claudeLastRecord(other, otherInfo.Size())
+	if err != nil || line == nil || uuid == "" {
+		return false
+	}
+	found, sawAny, err := scanTopLevelUUIDs(holder, holderInfo.Size(), map[string]bool{uuid: true})
+	return err == nil && sawAny && found[uuid]
+}
+
 // readClaudeCopyTail fills HasData and the Last* fields. A read error leaves
 // tailErr set and HasData true, so the copy can never be judged a stub and
 // silently replaced.

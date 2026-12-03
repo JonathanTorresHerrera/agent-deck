@@ -42,8 +42,6 @@ func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.
 			code = ErrCodeSessionRunning
 		case errors.Is(err, session.ErrSwitchBusy):
 			code = ErrCodeSwitchInProgress
-		case errors.Is(err, session.ErrSwitchDestinationDivergent):
-			message += "; re-run with --archive-destination to archive it and move the conversation anyway"
 		}
 		data := map[string]interface{}{
 			"id": inst.ID, "title": inst.Title, "field": session.FieldAccount,

@@ -2233,7 +2233,7 @@ func handleSessionSet(profile string, args []string) {
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
-	archiveDestination := fs.Bool("archive-destination", false, "account only: archive a newer or diverged copy of the conversation in the target account instead of refusing the move")
+	archiveDestination := fs.Bool("archive-destination", false, "account only: archive the target account's differing copy of the conversation instead of refusing the move; refused when that copy may hold turns the recorded one lacks")
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session set <id|title> <field> <value> [options]")

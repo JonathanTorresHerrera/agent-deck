@@ -137,6 +137,18 @@ func setAccountTurn(text, clock string) string {
 	return `{"sessionId":"` + setAccountSID + `","type":"user","timestamp":"2026-12-01T` + clock + `.000Z","message":"` + text + `"}` + "\n"
 }
 
+// setAccountUUIDTurn is a conversation record with a top-level uuid, stamped
+// at 2026-12-01Tclock: the turns superset selection decides by.
+func setAccountUUIDTurn(uuid, clock string) string {
+	return `{"sessionId":"` + setAccountSID + `","type":"user","uuid":"` + uuid + `","timestamp":"2026-12-01T` + clock + `.000Z","message":"turn ` + uuid + `"}` + "\n"
+}
+
+// setAccountSuppressed is a record of a type an import drops, so a copy made
+// that way differs in bytes from its source.
+func setAccountSuppressed(uuid string) string {
+	return `{"sessionId":"` + setAccountSID + `","type":"history-suppression","uuid":"` + uuid + `"}` + "\n"
+}
+
 // setAccountReceipts reads the switch receipts, none when there is no file.
 func setAccountReceipts(t *testing.T, home string) []SwitchAttempt {
 	t.Helper()
@@ -327,18 +339,21 @@ func TestSessionSetAccount_ASourceOnlyBehindASymlinkIsRefused(t *testing.T) {
 func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 	first, second := setAccountTurn("first", "03:00:00"), setAccountTurn("second", "03:01:00")
 	type want struct {
-		recordOnly  bool
-		proof       string
-		installed   bool
-		err         error    // the request fails with this
-		errContains []string // and says this
-		account     string   // the account storage holds afterwards
-		recorded    string   // whose copy the stored transcript path names; "-" for none
+		recordOnly     bool
+		proof          string
+		installed      bool
+		archived       bool     // the switch archived the target's old copy
+		err            error    // the request fails with this
+		errContains    []string // and says this
+		errNotContains []string // and never this
+		account        string   // the account storage holds afterwards
+		recorded       string   // whose copy the stored transcript path names; "-" for none
 	}
 	for name, tc := range map[string]struct {
 		extra   string // more config
 		running bool
 		pane    string // the account the pane shows it runs on
+		archive bool   // --archive-destination
 		target  string
 		setup   func(t *testing.T, f *setAccountFixture) *Instance
 		want    want
@@ -485,7 +500,56 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 				f.write(t, "acct-b", first, setAccountTurn("only there", "03:10:00"))
 				return f.session(t, "target-diverged", "acct-a", "")
 			},
-			want: want{err: ErrSwitchDestinationDivergent, account: "acct-a"},
+			want: want{err: ErrSwitchDestinationDivergent, account: "acct-a", errContains: []string{"do not archive it"}, errNotContains: []string{"re-run with --archive-destination"}},
+		},
+		"the target diverged, with --archive-destination": {
+			target: "acct-b", archive: true,
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", first, setAccountTurn("only here", "03:05:00"))
+				f.write(t, "acct-b", first, setAccountTurn("only there", "03:10:00"))
+				return f.session(t, "target-diverged-archive", "acct-a", "")
+			},
+			want: want{account: "acct-a", errContains: []string{"refusing --archive-destination", "may hold turns the recorded copy lacks", "start it once"}},
+		},
+		"the target holds the record's last message, in other bytes": {
+			target: "acct-b",
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", setAccountUUIDTurn("u1", "03:00:00"), setAccountSuppressed("s-1"), setAccountUUIDTurn("u2", "03:01:00"))
+				f.write(t, "acct-b", setAccountUUIDTurn("u1", "03:00:00"), setAccountUUIDTurn("u2", "03:01:00"), setAccountUUIDTurn("u3", "03:02:00"))
+				return f.session(t, "superset-by-uuid", "acct-a", "")
+			},
+			want: want{recordOnly: true, proof: "verified_superset", account: "acct-b", recorded: "acct-b"},
+		},
+		"the target lacks the record's last message, and its copy is stamped later": {
+			target: "acct-b",
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", setAccountUUIDTurn("u1", "03:00:00"), setAccountUUIDTurn("u2", "03:01:00"), setAccountUUIDTurn("u3", "03:02:00"))
+				f.write(t, "acct-b", setAccountUUIDTurn("u1", "03:00:00"), setAccountUUIDTurn("u2", "03:30:00"))
+				return f.session(t, "held-by-record", "acct-a", "")
+			},
+			want: want{err: ErrSwitchDestinationDivergent, account: "acct-a", errContains: []string{"re-run with --archive-destination"}},
+		},
+		"the target lacks the record's last message, with --archive-destination": {
+			target: "acct-b", archive: true,
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", setAccountUUIDTurn("u1", "03:00:00"), setAccountUUIDTurn("u2", "03:01:00"), setAccountUUIDTurn("u3", "03:02:00"))
+				f.write(t, "acct-b", setAccountUUIDTurn("u1", "03:00:00"), setAccountUUIDTurn("u2", "03:30:00"))
+				return f.session(t, "held-by-record-archive", "acct-a", "")
+			},
+			want: want{installed: true, archived: true, proof: "installed", account: "acct-b", recorded: "acct-b"},
+		},
+		"the hook names the target's newer copy under another project key": {
+			target: "acct-b",
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", setAccountUUIDTurn("u1", "03:00:00"))
+				hook := filepath.Join(f.dirs["acct-b"], "projects", setAccountHostKey+"-worktree", setAccountSID+".jsonl")
+				require.NoError(t, os.MkdirAll(filepath.Dir(hook), 0o700))
+				require.NoError(t, os.WriteFile(hook, []byte(setAccountUUIDTurn("u1", "03:00:00")+setAccountUUIDTurn("u2", "03:01:00")), 0o600))
+				return f.session(t, "hook-other-key", "acct-a", hook)
+			},
+			want: want{err: ErrRecordAccountMismatch, account: "acct-a",
+				errContains:    []string{"under account acct-b", "start it once"},
+				errNotContains: []string{"session set"}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -498,7 +562,7 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 			oldAccount, oldPath := inst.Account, inst.ClaudeTranscriptPath
 			before := f.conversations(t)
 
-			result, err := SetAccount(f.cfg, inst, tc.target, SetAccountOptions{Storage: f.storage})
+			result, err := SetAccount(f.cfg, inst, tc.target, SetAccountOptions{Storage: f.storage, ArchiveDestination: tc.archive})
 
 			stored := recordOnlyStoredRow(t, f.storage, inst.ID)
 			after := f.conversations(t)
@@ -523,6 +587,9 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 				}
 				for _, s := range tc.want.errContains {
 					require.ErrorContains(t, err, s)
+				}
+				for _, s := range tc.want.errNotContains {
+					require.NotContains(t, err.Error(), s)
 				}
 				require.Equal(t, before, after, "a refusal changes no conversation")
 				require.Equal(t, oldPath, stored.ClaudeTranscriptPath)
@@ -552,6 +619,10 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 				dest := f.copyIn(tc.target)
 				require.Equal(t, dest, result.Destination)
 				require.Equal(t, before[f.copyIn(oldAccount)], after[dest], "the target holds the source's conversation")
+				if tc.want.archived {
+					require.NotEmpty(t, result.DestinationArchived)
+					require.Equal(t, before[dest], string(mustReadSwitchFixture(t, result.DestinationArchived)), "the target's old copy is archived, not lost")
+				}
 				for path, data := range before {
 					if path != dest {
 						require.Equal(t, data, after[path], "only the destination changes: %s", path)

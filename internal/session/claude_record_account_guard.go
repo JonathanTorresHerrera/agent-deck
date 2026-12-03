@@ -101,8 +101,8 @@ func checkRecordAccountMatchesTranscript(cfg *UserConfig, inst *Instance) error 
 	if !nativeSwitchRunning(inst) && recordCopyHoldsTranscript(inst, path) {
 		return nil
 	}
-	return fmt.Errorf("%w: the hook says this session writes %s under account %s, but the record says %s; fix the record first (`agent-deck session set %s account %s`, record-only when %s's copy holds everything)",
-		ErrRecordAccountMismatch, path, account, inst.Account, inst.ID, account, account)
+	return fmt.Errorf("%w: the hook says this session writes %s under account %s, but the record says %s; fix the record first (`agent-deck session set %s account %s`, record-only when %s's copy holds everything), or stop the session and start it once: its start installs the newest copy into account %s",
+		ErrRecordAccountMismatch, path, account, inst.Account, inst.ID, account, account, inst.Account)
 }
 
 // realProjectsDir is configDir's projects dir through symlinks, or "" when it
@@ -119,8 +119,10 @@ func realProjectsDir(configDir string) string {
 }
 
 // recordCopyHoldsTranscript reports whether the copy in inst's record account
-// (locateExactClaudeSource, what a native switch exports) has the same bytes
-// as the transcript at path, or holds them as a strict prefix. Any error, a
+// (locateExactClaudeSource, what a native switch exports) holds the transcript
+// at path: the same bytes, those bytes as a strict prefix, or, for copies
+// whose bytes differ, the uuid of its last conversation record (the rule
+// superset selection installs by, claudeCopyHoldsLastRecord). Any error, a
 // missing copy, or anything but two regular files is false.
 func recordCopyHoldsTranscript(inst *Instance, path string) bool {
 	own, err := locateExactClaudeSource(inst)
@@ -138,8 +140,11 @@ func recordCopyHoldsTranscript(inst *Instance, path string) bool {
 	if ownInfo.Size() == pathInfo.Size() {
 		a, errA := sha256File(own)
 		b, errB := sha256File(path)
-		return errA == nil && errB == nil && a == b
+		if errA == nil && errB == nil && a == b {
+			return true
+		}
+	} else if held, err := strictBytePrefix(path, own); err == nil && held {
+		return true
 	}
-	held, err := strictBytePrefix(path, own)
-	return err == nil && held
+	return claudeCopyHoldsLastRecord(own, path)
 }
