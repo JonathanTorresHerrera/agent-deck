@@ -157,15 +157,17 @@ func TestTypeQueuedPersistsTypingBeforeTheChild(t *testing.T) {
 	if !typeQueued("", dir, rec, "waiting", "", 0, set) {
 		t.Fatal("typeQueued reported a failed write")
 	}
-	// A readiness timeout after the hand-off is not a failure: unknown.
+	// A result that doesn't say what was delivered (an older child's readiness
+	// timeout) is not a failure: unknown.
 	if rec.State != sendqueue.StateTyped || !strings.Contains(rec.Reason, "outcome unknown") || rec.ChildPID != 0 {
 		t.Fatalf("after a ready timeout: %+v", rec)
 	}
 }
 
-// TestClassifyChild: only refusals that guarantee nothing was typed retry;
-// menu_open, a readiness timeout, no_evidence and crashes are unknown, never
-// failed.
+// TestClassifyChild: only refusals that guarantee nothing was typed retry, and
+// Claude's folder-trust prompt, which a retry can't clear, ends the send;
+// menu_open, no_evidence, a result with no delivery and crashes are unknown,
+// never failed.
 func TestClassifyChild(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -179,9 +181,16 @@ func TestClassifyChild(t *testing.T) {
 		{"target busy", map[string]interface{}{"success": false, "delivery": "target_busy"}, 1, childNotSent},
 		{"composer blocked", map[string]interface{}{"success": false, "delivery": "composer_blocked"}, 1, childNotSent},
 		{"codex acceptance refused", map[string]interface{}{"success": false, "delivery": "acceptance_refused"}, 1, childNotSent},
+		{"pane unconfirmed", map[string]interface{}{"success": false, "delivery": "composer_blocked", "reason_code": "agent_pane_unconfirmed"}, 1, childNotSent},
+		{"not ready: readiness timeout", map[string]interface{}{"success": false, "delivery": "not_ready", "reason_code": "readiness_timeout"}, 1, childNotSent},
+		{"not ready: slash commands", map[string]interface{}{"success": false, "delivery": "not_ready", "reason_code": "slash_not_registered"}, 1, childNotSent},
+		{"claude trust prompt", map[string]interface{}{"success": false, "delivery": "dialog_blocked", "reason_code": "trust_prompt"}, 1, childRefused},
+		{"codex update prompt", map[string]interface{}{"success": false, "delivery": "dialog_blocked", "reason_code": "codex_update_prompt"}, 1, childNotSent},
+		{"dialog, no reason", map[string]interface{}{"success": false, "delivery": "dialog_blocked"}, 1, childNotSent},
+		{"trust prompt after the text", map[string]interface{}{"success": false, "delivery": "send_failed", "reason_code": "trust_prompt"}, 1, childUnknown},
 		{"menu open", map[string]interface{}{"success": false, "delivery": "menu_open"}, 1, childUnknown},
 		{"no evidence", map[string]interface{}{"success": false, "delivery": "no_evidence"}, 1, childUnknown},
-		{"ready timeout", map[string]interface{}{"success": false, "error": "timeout waiting for agent: x"}, 1, childUnknown},
+		{"ready timeout from an older child (no delivery)", map[string]interface{}{"success": false, "error": "timeout waiting for agent: x"}, 1, childUnknown},
 		{"crash, no output", map[string]interface{}{}, 2, childUnknown},
 	}
 	for _, tc := range cases {
