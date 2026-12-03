@@ -71,8 +71,12 @@ def seats():
         d = os.path.expanduser(d)
         if not any(h == d for _, h in out.values()):
             out[os.path.basename(d.rstrip("/"))] = ("claude", d)
-    if "codex" not in out:
-        out["codex"] = ("codex", os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"))
+    # A seat of its own named "codex" only when no seat already holds the
+    # default Codex login; otherwise main() writes codex.json as that seat's alias.
+    x = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+    if "codex" not in out and not any(pv == "codex" and os.path.normpath(h) == os.path.normpath(x)
+                                      for pv, h in out.values()):
+        out["codex"] = ("codex", x)
     return out
 
 
@@ -312,7 +316,6 @@ def main(argv):
             return 0
     all_seats = seats()
     health = seat_health()
-    aliases = {alias for alias, _, _ in default_logins()}
 
     def owner_of(name, prov, home):
         return next((n for n, (pv, h) in all_seats.items()
@@ -324,9 +327,7 @@ def main(argv):
         prov, home = all_seats[n]
         try:
             rec = claude_seat(n, home) if prov == "claude" else codex_seat(n, home)
-            # "codex" is also a seat of its own (seats() adds it): it carries the
-            # health of the registry seat that owns the same login.
-            set_health(rec, health, n, *([owner_of(n, prov, home)] if n in aliases else []))
+            set_health(rec, health, n)
             write(rec)
             written[n] = rec
         except Exception as e:  # one bad seat never stops the rest

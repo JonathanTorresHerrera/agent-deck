@@ -26,7 +26,10 @@ copied into its record under `health`: `provider`, `enabled`, `signed_in`,
 ones Jev adds later, is left out. `generated_at` is added: the seat's
 `evaluated_at` when present, else the file's `generated_at`, so the deck's
 2-hour rule judges each seat by the run that computed it. The `claude` / `codex` alias
-records get the health of the registry seat that owns the same login. A missing
+records (written with `default_of`) get the health of the registry seat that owns
+the same login, and the deck's header badge skips them so one login is named
+once. A registry seat that is itself named `codex` keeps its own record and
+only its own health. A missing
 or unreadable file means no `health` key, and the deck draws exactly what it
 drew before. With it, the PREVIEW pane says when a seat is signed out, when its
 usage check keeps failing and when its login is near the end of its life, and

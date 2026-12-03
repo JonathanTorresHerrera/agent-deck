@@ -267,6 +267,80 @@ class RefreshTest(unittest.TestCase):
         self.run_main("--seat", "claude-1")
         self.assertEqual(self.rec("claude")["health"]["alert"], "signed_out")
 
+    # -- the codex alias (contract 8.B) -------------------------------------
+
+    def codex_entry(self, detail):
+        return dict(HEALTH_ENTRY, provider="codex", probe=dict(HEALTH_ENTRY["probe"], detail=detail),
+                    login={"at": None, "source": None, "age_days": None, "warn": False})
+
+    def codex_default(self):
+        d = os.path.join(self.home, ".codex")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def test_codex_alias_written_from_its_owner(self):
+        # No registry "codex"; codex-3 owns the default login.
+        self.registry([{"id": "codex-3", "provider": "codex", "home": self.codex_default()}])
+        self.health_file({"codex-3": self.codex_entry("owner")})
+        self.run_main()
+        rec = self.rec("codex")
+        self.assertEqual(rec["default_of"], "codex-3")
+        self.assertEqual(rec["health"]["probe"]["detail"], "owner")
+        self.assertEqual(rec["health"], self.rec("codex-3")["health"])
+
+    def test_codex_alias_refreshed_by_its_owners_seat_run(self):
+        self.registry([{"id": "codex-3", "provider": "codex", "home": self.codex_default()}])
+        self.health_file({"codex-3": self.codex_entry("first")})
+        self.run_main()
+        self.health_file({"codex-3": self.codex_entry("second")})
+        self.run_main("--seat", "codex-3")
+        rec = self.rec("codex")
+        self.assertEqual(rec["default_of"], "codex-3")
+        self.assertEqual(rec["health"]["probe"]["detail"], "second")
+
+    def test_registry_codex_keeps_its_own_record(self):
+        other = self.seat_home("codex-3", provider="codex")
+        self.registry([
+            {"id": "codex", "provider": "codex", "home": self.codex_default()},
+            {"id": "codex-3", "provider": "codex", "home": other},
+        ])
+        self.health_file({"codex": self.codex_entry("own"), "codex-3": self.codex_entry("other")})
+        self.run_main()
+        rec = self.rec("codex")
+        self.assertNotIn("default_of", rec)
+        self.assertEqual(rec["health"]["probe"]["detail"], "own")
+        path = os.path.join(self.out, "codex.json")
+        with open(path, "rb") as f:
+            before = f.read()
+        t = (datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()
+        os.utime(path, (t, t))
+        self.health_file({"codex": self.codex_entry("own2"), "codex-3": self.codex_entry("other2")})
+        self.run_main("--seat", "codex-3")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before, "a run for another home leaves codex.json alone")
+        self.assertEqual(os.path.getmtime(path), t)
+
+    def test_registry_codex_carries_only_its_own_health(self):
+        # A second seat on the same login has health; the seat named codex has none.
+        self.registry([
+            {"id": "codex", "provider": "codex", "home": self.codex_default()},
+            {"id": "codex-4", "provider": "codex", "home": self.codex_default()},
+        ])
+        self.health_file({"codex-4": self.codex_entry("not mine")})
+        self.run_main()
+        rec = self.rec("codex")
+        self.assertNotIn("health", rec)
+        self.assertNotIn("default_of", rec)
+
+    def test_codex_fallback_without_owner_has_no_health(self):
+        self.two_seats()
+        self.health_file({"claude-2": HEALTH_ENTRY})
+        self.run_main()
+        rec = self.rec("codex")
+        self.assertEqual(rec["seat"], "codex")
+        self.assertNotIn("health", rec)
+        self.assertNotIn("default_of", rec)
+
     # -- archive -----------------------------------------------------------
 
     def stale(self, name, days, checked=True):
