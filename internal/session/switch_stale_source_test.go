@@ -127,6 +127,7 @@ func TestSwitchStaleSource_ARecordThatMovesDuringTheStopLeavesTheSessionStopped(
 			for _, want := range tc.want {
 				require.ErrorContains(t, err, want)
 			}
+			require.ErrorIs(t, err, ErrSwitchRecordChanged)
 			require.NotErrorIs(t, err, ErrStaleSessionRecord, "that error says nothing was stopped")
 			require.Equal(t, "work", inst.Account, "memory is back on the source")
 			require.False(t, lastSwitchAttempt(t, f.home).AccountCommitted)
@@ -187,6 +188,7 @@ func TestSwitchStaleSource_ACodexRecordThatMovesDuringTheStopLeavesTheSessionSto
 	for _, want := range []string{"changed during the switch", `account "work"`, "left stopped", "Start it again"} {
 		require.ErrorContains(t, err, want)
 	}
+	require.ErrorIs(t, err, ErrSwitchRecordChanged)
 	require.NotErrorIs(t, err, ErrStaleSessionRecord, "that error says nothing was stopped")
 	require.Empty(t, inst.Account, "memory is back on the source")
 	require.Equal(t, sourceHome, inst.ResolvedCodexHome())
@@ -215,6 +217,7 @@ func TestSwitchStaleSource_AnotherChangeDuringTheStopStillRestartsTheSource(t *t
 	require.Equal(t, []string{"work"}, *starts, "the record still names work, so the session restarts there")
 	require.Nil(t, result)
 	require.ErrorContains(t, err, "source identity conflict")
+	require.NotErrorIs(t, err, ErrSwitchRecordChanged)
 	require.NotContains(t, err.Error(), "left stopped")
 	require.Equal(t, "work", inst.Account)
 	stored := recordOnlyStoredRow(t, storage, inst.ID)

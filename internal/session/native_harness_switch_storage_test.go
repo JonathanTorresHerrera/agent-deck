@@ -240,9 +240,11 @@ config_dir = "~/.claude-spare"
 	require.Equal(t, initial, mustReadSwitchFixture(t, spare))
 
 	// Before the CLI/TUI storage CAS succeeds, the operation is genuinely
-	// uncertain and a distinct request must remain blocked.
+	// uncertain and a distinct request must remain blocked. This copy is ahead
+	// of its record, so the switch refuses it as stale before it reads any
+	// journal: nothing is stopped either way.
 	_, err = ExecuteHarnessSwitch(cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "personal"}, NoStart: true})
-	require.ErrorContains(t, err, "unresolved prior operation")
+	require.ErrorIs(t, err, ErrStaleSessionRecord)
 	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
 
 	// Simulate B receiving a turn while A's retained artifact remains the
