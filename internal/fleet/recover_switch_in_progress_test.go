@@ -56,3 +56,38 @@ func TestRecoverSkipsASessionWhoseSwitchIsInProgress(t *testing.T) {
 		}
 	}
 }
+
+// A restart refused because an account switch committed after the assessment
+// loaded the session did nothing either: it is skipped with the reason, never
+// failed, and neither trips the brake nor reaches the auth gate.
+func TestRecoverSkipsASessionWhoseRecordChangedSinceTheAssessment(t *testing.T) {
+	r := &recorder{}
+	rec := newTestRecoverer(r, func(*session.Instance) VerifyReport { return bootedReport() })
+	rec.Restart = func(inst *session.Instance) error {
+		r.restarts = append(r.restarts, inst.Title)
+		return fmt.Errorf("restart session %s: %w", inst.ID, session.ErrStaleSessionRecord)
+	}
+	rec.MaxFailures = 1
+	gate := &observeCounter{}
+	rec.AuthGate = gate
+
+	sum := rec.Recover(downAssessment("a", "b", "c"))
+
+	if len(r.restarts) != 3 {
+		t.Fatalf("restarts = %v, want every session tried", r.restarts)
+	}
+	if sum.Halted {
+		t.Fatalf("Halted = true (%s), want a stale record never to trip the failure brake", sum.HaltReason)
+	}
+	if sum.Failed != 0 || sum.Skipped != 3 || sum.Attempted != 0 {
+		t.Errorf("summary = %+v, want 0 failed / 3 skipped / 0 attempted", sum)
+	}
+	if gate.observed != 0 {
+		t.Errorf("AuthGate.Observe called %d times, want 0: no boot happened", gate.observed)
+	}
+	for _, res := range sum.Results {
+		if res.Outcome != OutcomeSkipped || !strings.Contains(res.Reason, "changed since the assessment") {
+			t.Errorf("result %q = %q (%q), want skipped as changed since the assessment", res.Title, res.Outcome, res.Reason)
+		}
+	}
+}

@@ -280,6 +280,19 @@ func (r *Recoverer) Recover(as Assessment) Summary {
 				r.logf("fleet_recover_skipped_switch_in_progress", c)
 				continue
 			}
+			// The same holds when an account switch committed after the
+			// assessment loaded this session: the restart refuses the stale
+			// copy before anything is stopped or started.
+			if errors.Is(err, session.ErrStaleSessionRecord) {
+				attempts--
+				sum.Attempted--
+				res.Outcome = OutcomeSkipped
+				res.Reason = "changed since the assessment (an account switch committed); run recover again"
+				sum.Skipped++
+				sum.Results = append(sum.Results, res)
+				r.logf("fleet_recover_skipped_stale_record", c)
+				continue
+			}
 			res.Outcome = OutcomeFailed
 			res.Err = err
 			sum.Failed++
