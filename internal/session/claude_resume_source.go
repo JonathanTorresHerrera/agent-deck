@@ -909,8 +909,10 @@ func claudeLocateFromPlan(plan *claudeResumeSourcePlan, ownDir string) (configDi
 // Instance gains no field. An entry is reused only inside its TTL, when the
 // target dir, candidate dirs and known keys are unchanged, and when every
 // probed path has the same Lstat state as at selection. A new copy under a
-// foreign key is noticed at the latest when the TTL expires. Reconcile and the
-// install never use the memo.
+// foreign key is not probed, so the guard, which runs first in every start,
+// restart and native switch, drops the entry and selects fresh: the memo only
+// serves the steps of that same operation (restart's fast-path decision, the
+// import). Reconcile and the install never use the memo.
 type claudeResumeMemoEntry struct {
 	plan *claudeResumeSourcePlan
 	at   time.Time
@@ -1024,6 +1026,8 @@ func (i *Instance) guardClaudeResumeSource() error {
 		return nil
 	}
 	start := time.Now()
+	// Fresh for each operation; see the memo's comment.
+	claudeResumeMemoForget(i.ID, sid)
 	plan, err := i.claudeResumePlan(sid)
 	if err != nil {
 		i.logClaudeResumeUndecidable(sid, err.Error())

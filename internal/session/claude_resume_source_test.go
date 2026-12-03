@@ -830,3 +830,37 @@ func TestResumeSourceScanPrimitives(t *testing.T) {
 		t.Errorf("scanTopLevelUUIDs = %v, saw %v, %v; want only a1", got, saw, err)
 	}
 }
+
+// The guard runs first in every start, restart and native switch, and selects
+// fresh each time: a plan memoized by an earlier operation never probed a
+// copy that appeared later under a new project key. The steps of the same
+// operation that follow (restart's fast-path decision) reuse its plan.
+func TestClaudeResumeSource_GuardSelectsFreshPerOperation(t *testing.T) {
+	f := newCRSFixture(t)
+	l := crsLines("u1", "u2", "u3")
+	// The suppression record shifts acct-a's lines, so no aligned probe can
+	// settle the selection: each one costs at least one full scan.
+	crsWrite(t, f.path("acct-a"), l[0]+crsSuppression("s-1")+l[1])
+	crsWrite(t, f.path("acct-b"), l[0]+l[1]+l[2])
+
+	start := resumeScanCount.Load()
+	if err := f.inst.guardClaudeResumeSource(); err != nil {
+		t.Fatalf("first guard: %v", err)
+	}
+	perSelection := resumeScanCount.Load() - start
+	if perSelection == 0 {
+		t.Fatal("the first guard ran no full scan; the fixture no longer exercises one")
+	}
+	if err := f.inst.guardClaudeResumeSource(); err != nil {
+		t.Fatalf("second guard: %v", err)
+	}
+	if got := resumeScanCount.Load() - start; got != 2*perSelection {
+		t.Fatalf("two guards ran %d scans, want %d: the second must select fresh", got, 2*perSelection)
+	}
+	if !f.inst.claudeResumeInstallPending() {
+		t.Fatal("install pending = false, want true: acct-b holds u3")
+	}
+	if got := resumeScanCount.Load() - start; got != 2*perSelection {
+		t.Fatalf("after the pending check: %d scans, want %d (it reuses the guard's plan)", got, 2*perSelection)
+	}
+}
