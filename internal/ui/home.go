@@ -22803,6 +22803,8 @@ func (h *Home) renderSessionItem(
 		windowChevron = chevronStyle.Render(chevronChar)
 	}
 
+	windowChevron = modernSubChevron(item.IsSubSession && item.Level > 1, windowChevron) // Patch 59
+
 	// The session name stays first. A useful pane or saved task description is
 	// the optional dim suffix, including for auto-named quick sessions.
 	// Snapshot form only here: the per-row Instance.mu reads the inst-based
@@ -22856,7 +22858,7 @@ func (h *Home) renderSessionItem(
 		h.renderWrappedSessionRow(b, wrappedSessionRow{
 			item: item, selected: selected, listWidth: listWidth,
 			line1Prefix: strings.Repeat(" ", leftGutterWidth) + baseIndent + selectionPrefix +
-				treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)) + windowChevron + status + " ",
+				treeStyle.Render(sessionTreeGlyph(item.IsSubSession && item.Level > 1, treeConnector)) + windowChevron + status + " ",
 			statusWidth: cellWidth(status),
 			title:       displayTitle,
 			titleStyle:  titleStyle,
@@ -22871,7 +22873,7 @@ func (h *Home) renderSessionItem(
 	// Include the stored slot in the existing badge/title cell budget. Normal
 	// titles need the same reservation as auto-names so the badge stays visible.
 	reserved := leftGutterWidth + cellWidth(baseIndent) + cellWidth(selectionPrefix) +
-		cellWidth(treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector))) + cellWidth(windowChevron) +
+		cellWidth(treeStyle.Render(sessionTreeGlyph(item.IsSubSession && item.Level > 1, treeConnector))) + cellWidth(windowChevron) +
 		cellWidth(status) + 1 + cellWidth(tool) +
 		cellWidth(maestroBadge) + cellWidth(yoloBadge) + cellWidth(worktreeBadge) +
 		cellWidth(sandboxBadge) + cellWidth(archivedBadge) + cellWidth(multiRepoBadge) + cellWidth(sshBadge) +
@@ -22953,7 +22955,7 @@ func (h *Home) renderSessionItem(
 		strings.Repeat(" ", leftGutterWidth),
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)),
+		treeStyle.Render(sessionTreeGlyph(item.IsSubSession && item.Level > 1, treeConnector)),
 		windowChevron,
 		status,
 		title,
