@@ -40,7 +40,20 @@ type HarnessSwitchOptions struct {
 	// predates the source's) is always archived automatically regardless of
 	// this flag.
 	ArchiveDestination bool
+	// RequireStopped refuses a running session with ErrSwitchSourceRunning,
+	// before any journal is replayed or written, so nothing has changed when
+	// it does: `session set … account` moves only a stopped session's
+	// conversation, and never stops or starts one. The check runs under the
+	// switch source and journal locks, after the preview refusals; it holds
+	// until the commit only once Start, restart and StartWithMessage take the
+	// source lock too. A request for the account the session already has is
+	// refused the same way, so a caller answers that one itself.
+	RequireStopped bool
 }
+
+// ErrSwitchSourceRunning is returned when HarnessSwitchOptions.RequireStopped
+// is set and the session is running. Nothing was stopped, copied or saved.
+var ErrSwitchSourceRunning = errors.New("switch source is running")
 
 // ErrSwitchDestinationDivergent marks the specific "destination already has a
 // newer or genuinely divergent transcript" refusal so callers (CLI/TUI) can
@@ -203,6 +216,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
 	}
 	defer lock.Release()
+	if opts.RequireStopped && nativeSwitchRunning(inst) {
+		return nil, fmt.Errorf("%w: session is running; `session set … account` only moves a stopped session's conversation. Use `agent-deck session switch-account %s %s` to stop, move and restart it, or stop it first.", ErrSwitchSourceRunning, inst.ID, opts.Target.Account)
+	}
 
 	journal, err := loadSwitchJournal(journalPath)
 	if err != nil {
