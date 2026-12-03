@@ -551,7 +551,16 @@ func TestProcReadersOnARealProcess(t *testing.T) {
 	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
 	pid := cmd.Process.Pid
 
-	argv, err := readProcArgv(pid)
+	// Start returns once the exec is under way, a moment before the kernel
+	// fills in the new argv and environment: until then /proc shows an empty
+	// command line. The probe polls through that window; so does this test.
+	var argv []string
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		argv, err = readProcArgv(pid)
+		if err != nil || len(argv) > 0 || time.Now().After(deadline) {
+			break
+		}
+	}
 	if err != nil || len(argv) != 2 || filepath.Base(argv[0]) != "cat" || argv[1] != "-" {
 		t.Fatalf("readProcArgv = %q, %v", argv, err)
 	}
