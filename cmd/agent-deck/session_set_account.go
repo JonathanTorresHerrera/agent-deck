@@ -58,7 +58,7 @@ func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.
 			data["record_only"] = progress.RecordOnly
 			data["transcript_installed"] = progress.TranscriptInstalled
 		}
-		if warning := setAccountInstalledCopyWarning(progress, account, oldAccount); warning != "" {
+		if warning := setAccountInstalledCopyWarning(err, account, oldAccount); warning != "" {
 			fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 		}
 		out.ErrorWithData(message, code, data)
@@ -106,11 +106,12 @@ func setAccountSummary(result *session.SetAccountResult) string {
 	}
 }
 
-// setAccountInstalledCopyWarning is the warning for a failed switch that had
-// already installed the conversation in the target account: that copy stays
-// (the install only adds to or archives the target's copy), and the session
-// still uses its old account. It is empty otherwise.
-func setAccountInstalledCopyWarning(progress *session.HarnessSwitchProgress, account, oldAccount string) string {
+// setAccountInstalledCopyWarning is the warning for a switch that failed with
+// err after it had already installed the conversation in the target account:
+// that copy stays (the install only adds to or archives the target's copy),
+// and the session still uses its old account. It is empty otherwise.
+func setAccountInstalledCopyWarning(err error, account, oldAccount string) string {
+	progress := session.HarnessSwitchProgressFor(nil, err)
 	if progress == nil || !progress.TranscriptInstalled || progress.AccountCommitted {
 		return ""
 	}
