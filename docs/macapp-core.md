@@ -38,7 +38,13 @@ file) takes it from there:
 
 1. Claude accepts input while busy, so its worker delivers immediately to a
    running turn. Codex, Pi, shell and unknown harnesses wait for idle. A target that is not running fails
-   at once with `reason: "target not running"` (exit 1).
+   at once with `reason: "target not running"` (exit 1). For a Claude target,
+   `session send` also reads the pane once before it writes the record. If
+   Claude's folder-trust prompt is open, the send is refused at once like a
+   plain send (exit 1, `--json` `success:false`, `code:"DELIVERY_FAILED"`,
+   `delivery:"dialog_blocked"`, `reason_code:"trust_prompt"`) and no record
+   is queued, so there is no `send_id`. If the pane can't be read, the send
+   is queued as usual. Other harnesses are not checked.
 2. When delivery can start the record moves to `typing` (attempts, sent_at
    and the transcript offset are written to disk first), and a `session
    send` child types and submits it through the composer guard and bounded
@@ -47,12 +53,17 @@ file) takes it from there:
    `<send_id>.result`, so it finishes even if the worker dies.
 3. The child's result decides the next state: `submitted` when the harness
    confirmed it, `typed` otherwise. Only refusals that guarantee nothing was
-   typed (`target_busy`, `composer_blocked`, `dialog_blocked`, Codex
-   `acceptance_refused`) go back to `queued` and are retried. Anything else
-   (`menu_open`, a readiness timeout, `no_evidence`, a crash) may have typed
+   typed (`target_busy`, `composer_blocked`, `not_ready`, `dialog_blocked`,
+   Codex `acceptance_refused`) go back to `queued` and are retried. The
+   exception is a Claude send refused by the folder-trust prompt
+   (`dialog_blocked` with `reason_code: "trust_prompt"`): a person has to
+   answer that prompt, so the record ends at once as `failed` instead of
+   retrying until the deadline. Nothing was typed, so resending is safe. It
+   is logged once. Codex keeps retrying its own trust dialog. Anything else
+   (`menu_open`, `no_evidence`, a crash) may have typed
    the text: the record stays `typed` with `reason: "outcome unknown (…)"`
-   and the transcript decides. It is never `failed`, because a client that
-   resends on `failed` would double the message.
+   and the transcript decides. Those are never `failed`, because a client
+   that resends on `failed` would double the message.
 4. A separate watcher checks the native transcript from the byte offset before the
    send until the text lands: state `landed` with `landed_row_id`, the same
    id `recall timeline`/`follow` give that row. Only delivery counts: a user
