@@ -121,8 +121,8 @@ func TestPatch45_BadgeAfterStatusGlyph(t *testing.T) {
 		}
 	}
 	row := stripAnsi(b.String())
-	if !strings.Contains(row, "◐ X ") {
-		t.Fatalf("grok row should read '◐ X <title>': %q", row)
+	if !strings.Contains(row, "◐ ⨯ ") {
+		t.Fatalf("grok row should read '◐ ⨯ <title>': %q", row)
 	}
 	home.showProviderBadge = false
 	b.Reset()
@@ -131,14 +131,14 @@ func TestPatch45_BadgeAfterStatusGlyph(t *testing.T) {
 			home.renderSessionItem(&b, it, false, snap, 80)
 		}
 	}
-	if strings.Contains(stripAnsi(b.String()), " X ") {
+	if strings.Contains(stripAnsi(b.String()), " ⨯ ") {
 		t.Fatalf("badge must be opt-in: %q", stripAnsi(b.String()))
 	}
 }
 
 func TestPatch45_BadgeLettersAreDistinct(t *testing.T) {
 	seen := map[string]string{}
-	for _, k := range []string{"claude", "codex", "grok", "gemini", "shell", "opencode"} {
+	for _, k := range []string{"claude", "codex", "grok", "gemini", "shell", "opencode", "cursor"} {
 		l := providerBadgeLetter(k)
 		if prev, dup := seen[l]; dup {
 			t.Fatalf("%s and %s share badge %q", prev, k, l)

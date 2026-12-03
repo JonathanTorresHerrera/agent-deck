@@ -1,6 +1,10 @@
 package send
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
+)
 
 // EnterAttribution is the single chokepoint every automated bare-Enter press
 // must route through (issue #1777).
@@ -112,6 +116,10 @@ func (a EnterAttribution) NudgeEnter(p EnterPresser, c PaneCapture, strip func(s
 func (a EnterAttribution) EnterWouldSubmitForeignDraft(c PaneCapture, strip func(string) string) bool {
 	if !c.OK {
 		// Unreadable pane: withhold the nudge rather than press blind.
+		return true
+	}
+	if tmux.ClaudeTrustPromptOpen(c.Raw) {
+		// The prompt came up after the text was typed. Enter would answer it.
 		return true
 	}
 	strip = orIdentity(strip)

@@ -47,7 +47,12 @@ const (
 	FailurePaneGone        FailureKind = "pane_gone"
 	FailureComposerHolds   FailureKind = "composer_holds_body"
 	FailureInteractiveMenu FailureKind = "interactive_menu"
+	FailureTrustPrompt     FailureKind = "trust_prompt"
 )
+
+// AgentPaneUnconfirmed is the reason code, and the stopped_by value, for a
+// send refused because the session's Claude pane could not be confirmed.
+const AgentPaneUnconfirmed = "agent_pane_unconfirmed"
 
 // DeliveryEvidence is everything the post-send observation window established.
 // Each field is positive evidence of one thing; a field left false means "not
@@ -70,6 +75,11 @@ type DeliveryEvidence struct {
 	// MenuOpen is the FINAL frame showing an open AskUserQuestion picker or
 	// permission dialog (internal/tmux substate) with the message not taken.
 	MenuOpen bool
+	// TrustPrompt is the FINAL frame showing Claude's folder-trust prompt
+	// waiting for an answer, with the message not taken. It is a menu too
+	// (MenuOpen is usually set alongside), but it gets its own verdict because
+	// the remedy differs: a person answers it.
+	TrustPrompt bool
 	// Checks and Window describe the observation budget, for the wording.
 	Checks int
 	Window string
@@ -98,6 +108,12 @@ func Classify(ev DeliveryEvidence) Verdict {
 		return Verdict{
 			Outcome: OutcomeFailed, Confirmation: ConfirmationFailed, Failure: FailurePaneGone,
 			Message: "target pane is gone; message not submitted",
+		}
+	}
+	if ev.TrustPrompt {
+		return Verdict{
+			Outcome: OutcomeFailed, Confirmation: ConfirmationFailed, Failure: FailureTrustPrompt,
+			Message: "Claude's folder-trust prompt is open; message not submitted",
 		}
 	}
 	if ev.MenuOpen {
@@ -428,10 +444,14 @@ func (o *Observer) Verdict(checks int, window string) Verdict {
 		ev.ComposerHoldsBody = o.composerHolds(o.last)
 		if o.ClaudeLike {
 			ev.MenuOpen = MenuSwallowedMessage(tmux.StripANSI(o.last))
+			// hasComposer() is always true for a ClaudeLike observer, so this
+			// check sits in the same block as the other Claude final-frame
+			// checks; it needs no separate guard.
+			ev.TrustPrompt = tmux.ClaudeTrustPromptOpen(o.last)
 		}
 		// Held-then-cleared: the harness took the body out of its composer.
 		// Only on a target that was not already mid-turn (see BusyBeforeSend).
-		if o.held && !ev.ComposerHoldsBody && !ev.MenuOpen && !o.BusyBeforeSend {
+		if o.held && !ev.ComposerHoldsBody && !ev.MenuOpen && !ev.TrustPrompt && !o.BusyBeforeSend {
 			ev.TurnStarted = true
 		}
 	}

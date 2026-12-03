@@ -95,6 +95,7 @@ agent-deck launch -g book-keeper -c claude   # no path: lands on the group's def
 
 Notes:
 - `[path]` omitted: resolves the target group's `default_path`, then the global `default_path` config key, then cwd — the same chain as `add` (#1303). An explicit `.` always means the current directory.
+- If Claude's folder-trust prompt stops the `-m` message, the session stays started and saved, even with `--startup-query`. `launch` exits 1 with "started, message not sent". The `--json` error keeps the usual launch fields and adds `code: DELIVERY_FAILED`, `started: true`, `message_sent: false` and the `delivery` that `session send` would report. `dialog_blocked` means that nothing was typed. After a person has answered the prompt, check the session, then use `session send`. The same happens, with `composer_blocked` and `reason_code: agent_pane_unconfirmed`, when agent-deck can't confirm Claude's pane (see `session send`).
 - `--account <name>` selects a named slot from `[profiles.<name>.claude].config_dir` for this session, matching `add --account`.
 - `--model <id>` and `--effort <level>` are the per-session overrides behind the TUI's Model ID and Reasoning effort rows (also on `add`). Effort levels: claude `low|medium|high|xhigh|max`, codex `minimal|low|medium|high|xhigh|max|ultra` plus any level the installed Codex advertises; other tools refuse the flag. When the installed Codex describes the chosen `--model`, only that model's levels are accepted. Both are echoed in `--json` output (`model`, `effort`) and by `session show --json`.
 - `--model` accepts any ID: the model lists are suggestions, not an allowlist, and an ID the list lacks is passed to the tool as is.
@@ -242,7 +243,7 @@ http://127.0.0.1:8420/?token=my-secret
 agent-deck session start <id|title> [-m "message"] [--attach] [--json] [-q]
 ```
 
-`-m` sends initial message after agent is ready.
+`-m` sends initial message after agent is ready. If Claude's folder-trust prompt stops it, or agent-deck can't confirm Claude's pane, the session stays started and saved, but is not attached. The command exits 1 with "started, message not sent", and `--json` adds the same fields as `launch`. With `--json=envelope`, the error code is `MESSAGE_NOT_SENT`, and those fields are in `error.data`.
 `--attach` drops you into the session's pane after it starts (requires an interactive terminal; refused under `--json`). On a clean detach you return to the shell; without a TTY it exits non-zero, leaving the session started.
 Flags can be placed before or after the session identifier.
 
@@ -413,7 +414,7 @@ agent-deck session send <id|title> --message-file <file|-> [--wait|--stream|--no
 
 Use `--message-file` for long or multiline messages, or `--message-file -` for stdin. Do not combine it with an inline message.
 
-`--json` on its own (no `--wait`, `--stream`, `--no-wait`, `--draft` or `--defer-if-busy`) returns at once with the queued record (`send_id`, `state`, `verdict`) plus the sync keys `success`, `delivery:"queued"`, `submitted:false`, `confirmation:"unknown"`; `session send-status <send_id> --json` follows it to `delivered`/`unknown`. Claude accepts the message while busy; Codex, Pi, shell and unknown harnesses are typed when idle.
+`--json` on its own (no `--wait`, `--stream`, `--no-wait`, `--draft` or `--defer-if-busy`) returns at once with the queued record (`send_id`, `state`, `verdict`) plus the sync keys `success`, `delivery:"queued"`, `submitted:false`, `confirmation:"unknown"`; `session send-status <send_id> --json` follows it to `delivered`/`unknown`. Claude accepts the message while busy; Codex, Pi, shell and unknown harnesses are typed when idle. A send that would be queued (that `--json` form, or `--queue`) first looks at a Claude target's pane once: if Claude's folder-trust prompt is open, it is refused at once like a plain send (`dialog_blocked`, `reason_code: "trust_prompt"`, exit 1) and nothing is queued, so there is no `send_id`. A queued send that meets the prompt later ends as `failed` (nothing was typed).
 
 ```bash
 git diff | agent-deck session send my-project --message-file -
@@ -427,7 +428,7 @@ Default behavior:
 - Avoids unnecessary retry `Enter` presses when session is already `waiting`/`idle`.
 - Never sends interrupt keys (Ctrl-C) into a target, whatever it observes.
 
-**Read `confirmation`, not the human text.** `--json` carries a stable 3-way `confirmation` field (`confirmed` / `unknown` / `failed`) — that is the contract to branch on. `delivery` is a separate, finer-grained diagnostic string (13 possible values, listed below) for logging and debugging, not for scripted decisions: several `delivery` values map to `confirmation: "unknown"` (still exit 0 — a real, non-failed outcome), and only a handful map to `confirmation: "failed"`.
+**Read `confirmation`, not the human text.** `--json` carries a stable 3-way `confirmation` field (`confirmed` / `unknown` / `failed`) — that is the contract to branch on. `delivery` is a separate, finer-grained diagnostic string (15 possible values, listed below) for logging and debugging, not for scripted decisions: several `delivery` values map to `confirmation: "unknown"` (still exit 0 — a real, non-failed outcome), and only a handful map to `confirmation: "failed"`.
 
 Delivery verdict (`--json` also carries `delivery` and a machine-checkable `submitted` boolean):
 - `submitted` (exit 0, `submitted: true`, `confirmation: "confirmed"`): positive evidence the target accepted the message and began its turn.
@@ -435,6 +436,9 @@ Delivery verdict (`--json` also carries `delivery` and a machine-checkable `subm
 - `queued_socket` (exit 0, `submitted: false`, `acknowledged: false`): written to the target's Claude Code messaging socket (opt-in `send_transport = "auto"`) after identity verification; Claude's inbox sends no ack, so this means only "the bytes were written", not that the turn started.
 - `delivered` (exit 0, `submitted: false`, `confirmation: "unknown"`) — the message body reached the target and Enter was sent, but the tool exposes no submission signal (a shell, an unknown tool) or its signal didn't arrive in the window; this is the honest "delivered-unconfirmed" outcome, not a failure.
 - `unverified` (exit 0, `confirmation: "unknown"`): the payload was small enough to rule out the overflow failure mode, but neither a Claude-shaped submission signal nor a content-arrival check reached a verdict — genuinely unknown, not "probably failed".
+- `dialog_blocked` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a dialog was open in the target, so nothing was typed. `reason_code` names the dialog. `trust_prompt` is the folder-trust prompt: agent-deck never answers it for a send, so a person has to answer it before you send again.
+- `composer_blocked` with `reason_code: agent_pane_unconfirmed` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a send to Claude goes only to Claude's own pane, the first pane of the session's first window, and tmux could not confirm that pane is alive, so nothing was typed and a retry is safe. A window or pane opened beside Claude never gets the message.
+- `not_ready` (exit 1, `submitted: false`, `confirmation: "failed"`): the readiness wait, or the wait for Claude to register slash commands, timed out before anything was typed, so a retry is safe. `reason_code` is `readiness_timeout` or `slash_not_registered`; the error code stays `INVALID_OPERATION`.
 - `line_too_long`, `menu_open`, `pane_gone`, `typed_not_submitted`, `no_evidence`, `send_failed`, `composer_blocked`, `socket_write_failed` (exit 1, `confirmation: "failed"`, `code: DELIVERY_FAILED`): not delivered on positive evidence (a gone pane, a composer still holding the body, an open menu) — see the error text for whether a retry is safe. (There is no `typed` verdict — that pre-#1793 catch-all was replaced by `delivered`/`unverified` above so the exit code follows the evidence instead of its absence.)
 
 With `--wait` or `--stream` on a Claude target, the reply is bound to the transcript record of this exact message: a message queued behind a live turn waits for its own turn to start, the read begins after that record, and it stops at the next human prompt (an interrupted turn is reported as incomplete or as a stream error, not as the next turn's answer). Slash commands and non-Claude tools keep the timestamp-based best-effort reply.
@@ -785,6 +789,8 @@ agent-deck mcp attach <session> <mcp> [--global] [--restart]
 
 - `--global`: Write to Claude config (all projects)
 - `--restart`: Restart session immediately
+
+After a `--restart`, the `mcp` and `skill` commands type "continue" where the tool needs it. If that is not delivered, for example because Claude's folder-trust prompt is open, the command still exits 0. It prints a warning, even with `-q`, or adds `continue_sent: false` and `continue_error` to `--json`.
 
 ### mcp detach
 

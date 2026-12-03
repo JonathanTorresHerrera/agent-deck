@@ -56,6 +56,72 @@ func preAcceptLaunchTrust(inst *session.Instance) {
 	}
 }
 
+// launchStartWithMessage starts a launch's session and sends it the initial
+// message. Tests replace it to stop the message without a real Claude.
+var launchStartWithMessage = (*session.Instance).StartWithMessage
+
+// afterLaunchMessageStopped runs once a launch knows that its message was
+// stopped, before the launch ends. Tests use it to retry the launch at that
+// moment.
+var afterLaunchMessageStopped = func() {}
+
+// launchMessageStopped runs as soon as a launch knows that its message was
+// stopped. A keyed launch records that at once: its session row exists
+// already, and a retry with the same key can come before this launch has
+// waited for Claude's session ID and saved the session again. That retry must
+// fail as this launch does (replayKeyedLaunch). The later saves keep the
+// record. If it can't be written, the launch still fails.
+func launchMessageStopped(storage *session.Storage, id, launchKey string) {
+	if launchKey != "" {
+		if err := storage.SaveLaunchMessageStatus(id, session.LaunchMessageNotSent); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not record that the message was not sent, so a retry with the same key may report this launch as done: %v\n", err)
+		}
+	}
+	afterLaunchMessageStopped()
+}
+
+// sendLaunchMessage sends a --no-wait launch's message to the session's pane
+// and checks that Claude took it. A message that Claude's folder-trust prompt
+// or an unconfirmed Claude pane stopped returns an error that says so
+// (core.MessageStopped).
+func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
+	// #1777 provenance probe: a freshly launched session has an empty
+	// composer, so a "[Pasted text …]" marker appearing during verification
+	// is this prompt's own collapse and the Enter nudge stays attributable.
+	// If the probe cannot confirm that, the gate withholds the nudge.
+	// Captured once, before the send, and shared with the v1.7.64 recovery
+	// pass below — a multi-line prompt collapses behind that marker as its
+	// normal delivered form (#1855), so the recovery retry needs the same
+	// provenance or its attribution gate withholds it forever.
+	//
+	// A Claude pane that can't be confirmed stops the message before anything
+	// is read or typed.
+	target, err := pinForSend(pane)
+	if err != nil {
+		return err
+	}
+	pasteFreeBeforeSend := composerPasteFree(target)
+	_, err = sendWithRetryTarget(target, message, skipClaudeDeliveryVerify(tool), sendRetryOptions{
+		maxRetries:                  8,
+		checkDelay:                  150 * time.Millisecond,
+		tool:                        tool,
+		composerPasteFreeBeforeSend: pasteFreeBeforeSend,
+	})
+	if err == nil {
+		// A trust prompt the check saw stops the message here, even if it
+		// is gone by the time trustPromptStopNow looks again.
+		err = verifyPromptConsumedAfterLaunchAttributed(
+			target, message, pasteFreeBeforeSend,
+			10*time.Second, 250*time.Millisecond,
+			os.Stderr,
+		)
+	}
+	if session.IsClaudeCompatible(tool) {
+		err = trustPromptStopNow(target, err)
+	}
+	return err
+}
+
 // handleLaunch combines add + start + optional send into a single command.
 // It creates a new session, starts it, and optionally sends an initial message.
 func handleLaunch(profile string, args []string) {
@@ -189,6 +255,11 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		fmt.Println()
 		fmt.Println("Create, start, and optionally send a message to a new session in one step.")
 		fmt.Println("Combines: add + session start + session send")
+		fmt.Println()
+		fmt.Println("A refused initial message leaves the session started: Claude's folder-trust")
+		fmt.Println("prompt refuses it, and so does a Claude pane that tmux can't confirm. The")
+		fmt.Println("command then says \"started, message not sent\" and exits 1 (with --json,")
+		fmt.Println("\"message_sent\" is false).")
 		fmt.Println()
 		fmt.Println("Arguments:")
 		fmt.Println("  [path]    Project directory (default: group default_path, then global default_path,")
@@ -912,10 +983,22 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// --no-wait loses nothing.
 	promptRidesArgv := initialMessage != "" && newInstance.PromptRidesCommandLine()
 
+	// messageErr is set when the initial message was stopped with nothing wrong
+	// with the session: Claude's folder-trust prompt, or a Claude pane that
+	// could not be confirmed (core.MessageStopped). The session itself
+	// started, so it is saved and kept, never rolled back.
+	var messageErr error
 	if initialMessage != "" && (!*noWait || promptRidesArgv) {
-		if err := creationRollback.run("start session", func() error { return newInstance.StartWithMessage(initialMessage) }); err != nil {
+		if err := creationRollback.run("start session", func() error {
+			var startErr error
+			messageErr, startErr = splitTrustPromptStop(launchStartWithMessage(newInstance, initialMessage))
+			return startErr
+		}); err != nil {
 			out.Error(fmt.Sprintf("failed to start session: %v", err), ErrCodeInvalidOperation)
 			os.Exit(1)
+		}
+		if messageErr != nil {
+			launchMessageStopped(storage, newInstance.ID, launchKey)
 		}
 	} else {
 		if err := creationRollback.run("start session", newInstance.Start); err != nil {
@@ -926,7 +1009,12 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	newInstance.RecordTelemetryCreate(telemetry.ViaCLILaunch)
 
 	// Capture session ID from tmux
-	newInstance.PostStartSync(3 * time.Second)
+	if messageErr != nil {
+		// Not PostStartSync: to close Claude's resume picker, it can press Enter.
+		newInstance.WaitForClaudeSession(3 * time.Second)
+	} else {
+		newInstance.PostStartSync(3 * time.Second)
+	}
 
 	// v1.9.x issue #1031: third save point — fields populated by
 	// PostStartSync (tmux session name, ClaudeSessionID once detected)
@@ -958,40 +1046,30 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if initialMessage != "" && *noWait && !promptRidesArgv {
 		tmuxSess := newInstance.GetTmuxSession()
 		if tmuxSess != nil {
-			// #1777 provenance probe: a freshly launched session has an
-			// empty composer, so a "[Pasted text …]" marker appearing
-			// during verification is this prompt's own collapse and the
-			// Enter nudge stays attributable. If the probe cannot confirm
-			// that, the gate withholds the nudge. Captured once, before the
-			// send, and shared with the v1.7.64 recovery pass below — a
-			// multi-line prompt collapses behind that marker as its normal
-			// delivered form (#1855), so the recovery retry needs the same
-			// provenance or its attribution gate withholds it forever.
-			pasteFreeBeforeSend := composerPasteFree(tmuxSess)
-			if _, err := sendWithRetryTarget(tmuxSess, initialMessage, skipClaudeDeliveryVerify(newInstance.Tool), sendRetryOptions{
-				maxRetries:                  8,
-				checkDelay:                  150 * time.Millisecond,
-				tool:                        newInstance.Tool,
-				composerPasteFreeBeforeSend: pasteFreeBeforeSend,
-			}); err != nil {
-				// Check whether the pane died before delivery was attempted.
-				// When it did, the paste-buffer failure is a symptom of the
-				// dead pane, not a transport fault. The spawn-failure sidecar
-				// already has the real cause, so report that instead and make
-				// it clear delivery definitively did not happen (not
-				// indeterminate).
-				paneGone := !tmuxSess.Exists() || tmuxSess.IsPaneDead()
+			// A stopped message leaves the session as it is, unless its pane
+			// is gone (below).
+			err := sendLaunchMessage(tmuxSess, newInstance.Tool, initialMessage)
+			// Check whether the pane died before delivery was attempted. When
+			// it did, a send failure is a symptom of the dead pane, not a
+			// transport fault, and a pane refusal is a failed start, not a
+			// stopped message: nothing else in launch checks that the process
+			// is still alive. The spawn-failure sidecar already has the real
+			// cause, so report that instead and make it clear delivery
+			// definitively did not happen (not indeterminate).
+			paneGone := false
+			if err != nil {
+				paneGone = !tmuxSess.Exists() || tmuxSess.IsPaneDead()
+			}
+			if messageErr, err = splitLaunchSendStop(err, paneGone); err != nil {
 				err = creationRollback.run("send initial message", func() error {
 					return sendErrOrSpawnDied(err, paneGone, newInstance.SpawnFailure())
 				})
 				out.Error(fmt.Sprintf("failed to send initial message: %v", err), ErrCodeInvalidOperation)
 				os.Exit(1)
 			}
-			verifyPromptConsumedAfterLaunchAttributed(
-				tmuxSess, initialMessage, pasteFreeBeforeSend,
-				10*time.Second, 250*time.Millisecond,
-				os.Stderr,
-			)
+			if messageErr != nil {
+				launchMessageStopped(storage, newInstance.ID, launchKey)
+			}
 		}
 	}
 
@@ -1058,6 +1136,13 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	addLaunchStateJSON(jsonData, newInstance, tmuxName)
 	if *sandbox {
 		jsonData["sandbox"] = true
+	}
+
+	if messageErr != nil {
+		jsonData["message_pending"] = false
+		// launchMessageStopped already recorded it for a keyed retry.
+		exitMessageNotSent(out, storage.Profile(), newInstance.ID, newInstance.Title,
+			messageNotSentJSON(jsonData, messageErr), messageErr)
 	}
 
 	msg := fmt.Sprintf("Launched session: %s", newInstance.Title)

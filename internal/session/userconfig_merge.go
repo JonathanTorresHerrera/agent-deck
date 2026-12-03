@@ -129,6 +129,7 @@ func MergePanelConfigOntoDisk(panel *UserConfig) (*UserConfig, error) {
 	merged.Display.ShowProviderBadge = panel.Display.ShowProviderBadge
 	// Patch 48: two-line rows toggle (panel-managed).
 	merged.Display.WrapRows = panel.Display.WrapRows
+	merged.Display.ModernStyle = panel.Display.ModernStyle
 	// Patch 38 (responsive): [preview] collapsed_sections is NOT panel-managed.
 	// It is written straight to disk by the TUI (persistCollapsedSections), and
 	// merged starts from the on-disk config, so the disk value survives a panel

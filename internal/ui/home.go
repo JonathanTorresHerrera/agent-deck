@@ -597,6 +597,10 @@ type Home struct {
 	// restartHandoff is what the previous process left in the environment
 	// when it exec'd this one (restart.go); applied after the first load.
 	restartHandoff RestartHandoff
+	// switchProgressSince is when this TUI process started. A switch receipt
+	// last written before it belongs to a switch that ended before this
+	// process, so the poll does not announce it (pollHarnessSwitchProgress).
+	switchProgressSince time.Time
 
 	// Launching animation state (for newly created sessions)
 	launchingSessions    map[string]time.Time        // sessionID -> creation time
@@ -687,7 +691,8 @@ type Home struct {
 	// listDensity "" == comfortable (the historical rendering).
 	listDensity          string
 	showToolLabel        bool            // dim " claude" tool name on each row (default off)
-	showProviderBadge    bool            // Patch 45: provider letter after the status glyph
+	showProviderBadge    bool            // Patch 45: provider symbol after the status glyph
+	headerLegend         bool            // Patch 56: filter bar names every provider, no repeated status pills
 	wrapRows             bool            // Patch 48: title on line 1, details on line 2
 	providerFilter       string          // Patch 45: show only this provider's sessions ("" = all); set by clicking a provider count
 	showInheritedAccount bool            // " [account:inherited]" badge (default off; named slots always show)
@@ -1058,6 +1063,13 @@ type Home struct {
 	// session's active window; >= 0 targets that specific window. When nil, the
 	// dispatch calls the tmux session directly. See issue #1369.
 	quickApproveSink func(inst *session.Instance, windowIndex int) error
+
+	// failedSends are failures of background sends that wait to be shown, one
+	// at a time. Only the update loop may set err, but any goroutine may add
+	// one here.
+	failedSendsMu sync.Mutex
+	failedSends   []error
+
 	// Patch 19: Ask Aida (ask_aida.go). askAidaPending holds each session's
 	// unfinished ask (key + frozen request) until a terminal result;
 	// askAidaInFlight marks a script run in progress. Both are written only on
@@ -1244,24 +1256,30 @@ func (h *Home) openInNewWindow(req terminal.AttachRequest, sessionExists bool) e
 // attaching. windowIndex < 0 targets the session's active window (the
 // session-row path); >= 0 targets that specific tmux window (the window-row
 // path, #1369). Routed through quickApproveSink in tests. A nil instance or
-// absent tmux session is a silent no-op.
+// absent tmux session is a silent no-op. A send that fails is shown.
 func (h *Home) quickApprove(inst *session.Instance, windowIndex int) {
 	if inst == nil {
 		return
 	}
-	if h.quickApproveSink != nil {
-		_ = h.quickApproveSink(inst, windowIndex)
-		return
+	approve := h.quickApproveSink
+	if approve == nil {
+		approve = sendQuickApprove
 	}
+	if err := approve(inst, windowIndex); err != nil {
+		h.setError(fmt.Errorf("quick approve of %q failed: %w", inst.Title, err))
+	}
+}
+
+// sendQuickApprove is the real delivery behind quickApprove.
+func sendQuickApprove(inst *session.Instance, windowIndex int) error {
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
-		return
+		return nil
 	}
 	if windowIndex < 0 {
-		_ = tmuxSess.SendKeysAndEnter("1")
-		return
+		return tmuxSess.SendKeysAndEnter("1")
 	}
-	_ = tmuxSess.SendKeysAndEnterToWindow(windowIndex, "1")
+	return tmuxSess.SendKeysAndEnterToWindow(windowIndex, "1")
 }
 
 // openPromptInput opens the inline one-line prompt input bound to inst (#1410).
@@ -1772,6 +1790,9 @@ type sendOutputResultMsg struct {
 	err         error
 }
 
+// sendFailedMsg is the failure of a send that an update started.
+type sendFailedMsg struct{ err error }
+
 // remoteFetchRoundMsg starts one fleet poll: the config was read and every
 // remote gets its own fetch Cmd. Each Cmd answers with a
 // remoteSessionsFetchedMsg for that remote alone, as soon as that host
@@ -2078,6 +2099,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 		clearOnCompactSent:        make(map[string]time.Time),
 		launchingSessions:         make(map[string]time.Time),
 		resumingSessions:          make(map[string]time.Time),
+		switchProgressSince:       time.Now(),
 		remoteRestarting:          make(map[string]struct{}),
 		remoteForking:             make(map[string]struct{}),
 		mcpLoadingSessions:        make(map[string]time.Time),
@@ -6655,15 +6677,12 @@ func (h *Home) backgroundStatusUpdate() {
 		}
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
 			h.clearOnCompactSent[inst.ID] = time.Now()
-			conductorName := strings.TrimPrefix(inst.Title, "conductor-")
+			title := inst.Title
 			safego.Go(uiLog, "conductor_clear_and_heartbeat", func() {
 				time.Sleep(500 * time.Millisecond)
-				msg := fmt.Sprintf("Heartbeat: Check sessions in your group (%s). List any that are waiting, auto-respond where safe, and report what needs my attention.", conductorName)
-				if err := clearConductorAndHeartbeat(func(body string) error {
+				h.sendClearAndHeartbeat(title, func(body string) error {
 					return deliverToConductorPane(tmuxSess, body)
-				}, msg, 3*time.Second); err != nil {
-					uiLog.Warn("conductor_clear_heartbeat_refused", slog.String("error", err.Error()))
-				}
+				}, 3*time.Second)
 			})
 		}
 	}
@@ -9211,7 +9230,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// #1410: deliver a one-line prompt to the highlighted session without
 		// attaching, reusing the prompt-state-aware send path (the #1409/#1432
 		// composer-draft guard) so the prompt never merges with a half-typed
-		// operator draft and delivery is verified. Dispatch in a goroutine —
+		// operator draft and delivery is verified. Dispatch in a command —
 		// the guard holds briefly and the verify loop polls the pane.
 		h.instancesMu.RLock()
 		inst := h.instanceByID[msg.instanceID]
@@ -9234,15 +9253,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.setError(err)
 			return h, nil
 		}
-		text := msg.text
-		tmuxName := ts.Name
-		go func() {
-			if err := deliverToConductorPane(ts, text); err != nil {
-				uiLog.Warn("list_prompt_send_failed",
-					slog.String("tmux_session", tmuxName),
-					slog.String("error", err.Error()))
-			}
-		}()
+		return h, deliverInBackground(ts, msg.text, fmt.Sprintf("prompt to %q", inst.Title), "list_prompt_send_failed")
+
+	case sendFailedMsg:
+		h.queueFailedSend(msg.err)
+		h.showFailedSend()
 		return h, nil
 
 	case refreshMsg:
@@ -9844,23 +9859,24 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.refreshWatcherPanel()
 		// Deliver event to the routed conductor's tmux pane (parity with
 		// dispatchHealthAlert). Skipped for triage and unrouted events.
-		h.dispatchWatcherEvent(msg.event)
+		deliver := h.dispatchWatcherEvent(msg.event)
 		if h.watcherEngine != nil {
-			return h, listenForWatcherEvent(h.watcherEngine.EventCh())
+			return h, tea.Batch(deliver, listenForWatcherEvent(h.watcherEngine.EventCh()))
 		}
-		return h, nil
+		return h, deliver
 
 	case watcherHealthMsg:
 		// Update health display and re-register listener.
 		h.refreshWatcherPanel()
 		// Dispatch health alert to conductor session on warning/error transitions (D-22, D-23).
+		var deliver tea.Cmd
 		if msg.state.Status == watcher.HealthStatusWarning || msg.state.Status == watcher.HealthStatusError {
-			h.dispatchHealthAlert(msg.state)
+			deliver = h.dispatchHealthAlert(msg.state)
 		}
 		if h.watcherEngine != nil {
-			return h, listenForWatcherHealth(h.watcherEngine.HealthCh())
+			return h, tea.Batch(deliver, listenForWatcherHealth(h.watcherEngine.HealthCh()))
 		}
-		return h, nil
+		return h, deliver
 
 	case WatcherActionMsg:
 		db := statedb.GetGlobal()
@@ -9912,6 +9928,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.err != nil && !h.errTime.IsZero() && time.Since(h.errTime) > 5*time.Second {
 			h.clearError()
 		}
+		h.showFailedSend()
 
 		// PERFORMANCE: Detect when navigation has settled before re-enabling sync work.
 		// This allows background updates to resume after rapid navigation stops
@@ -14152,9 +14169,10 @@ func formatWatcherDispatchMsg(evt watcher.Event) string {
 // Skipped for triage and unrouted events (RoutedTo empty or "triage") since those have no
 // concrete delivery target yet. Mirrors dispatchHealthAlert: looks up the conductor session
 // by title and uses tmux send-keys (T-16-08) to deliver the formatted line.
-func (h *Home) dispatchWatcherEvent(evt watcher.Event) {
+// The returned command, if any, does the delivery.
+func (h *Home) dispatchWatcherEvent(evt watcher.Event) tea.Cmd {
 	if evt.RoutedTo == "" || evt.RoutedTo == "triage" || strings.HasPrefix(evt.RoutedTo, "triage-") {
-		return
+		return nil
 	}
 	msg := formatWatcherDispatchMsg(evt)
 	sessionTitle := session.ConductorSessionTitle(evt.RoutedTo)
@@ -14167,17 +14185,48 @@ func (h *Home) dispatchWatcherEvent(evt watcher.Event) {
 		}
 		ts := inst.GetTmuxSession()
 		if ts == nil || ts.Name == "" {
-			return
+			return nil
 		}
-		tmuxName := ts.Name
-		go func() {
-			if err := deliverToConductorPane(ts, msg); err != nil {
-				uiLog.Warn("dispatch_watcher_event_send_failed",
-					slog.String("tmux_session", tmuxName),
-					slog.String("error", err.Error()))
-			}
-		}()
-		return
+		return deliverInBackground(ts, msg, fmt.Sprintf("watcher event to %q", inst.Title), "dispatch_watcher_event_send_failed")
+	}
+	return nil
+}
+
+// deliverInBackground returns a command that delivers text to ts. A failure is
+// logged as event, and shown in the TUI as "<what> failed".
+func deliverInBackground(ts *tmux.Session, text, what, event string) tea.Cmd {
+	tmuxName := ts.Name
+	return func() tea.Msg {
+		err := deliverToConductorPane(ts, text)
+		if err == nil {
+			return nil
+		}
+		uiLog.Warn(event,
+			slog.String("tmux_session", tmuxName),
+			slog.String("error", err.Error()))
+		return sendFailedMsg{err: fmt.Errorf("%s failed: %w", what, err)}
+	}
+}
+
+// queueFailedSend makes err wait to be shown. It can be called from any
+// goroutine. A repeat of a failure that is still waiting is dropped.
+func (h *Home) queueFailedSend(err error) {
+	h.failedSendsMu.Lock()
+	defer h.failedSendsMu.Unlock()
+	if !slices.ContainsFunc(h.failedSends, func(waiting error) bool { return waiting.Error() == err.Error() }) {
+		h.failedSends = append(h.failedSends, err)
+	}
+}
+
+// showFailedSend shows the failure that has waited longest, unless an error is
+// already on screen. Every tick tries again, so each failure gets its turn. Only
+// the update loop may call it.
+func (h *Home) showFailedSend() {
+	h.failedSendsMu.Lock()
+	defer h.failedSendsMu.Unlock()
+	if h.err == nil && len(h.failedSends) > 0 {
+		h.setError(h.failedSends[0])
+		h.failedSends = h.failedSends[1:]
 	}
 }
 
@@ -14224,6 +14273,17 @@ func clearConductorAndHeartbeat(deliver func(string) error, heartbeat string, se
 	return deliver(heartbeat)
 }
 
+// sendClearAndHeartbeat clears the conductor called title, then sends it a
+// heartbeat. It runs in the background, so it leaves a failure for a tick to
+// show.
+func (h *Home) sendClearAndHeartbeat(title string, deliver func(string) error, settle time.Duration) {
+	msg := fmt.Sprintf("Heartbeat: Check sessions in your group (%s). List any that are waiting, auto-respond where safe, and report what needs my attention.", strings.TrimPrefix(title, "conductor-"))
+	if err := clearConductorAndHeartbeat(deliver, msg, settle); err != nil {
+		uiLog.Warn("conductor_clear_heartbeat_refused", slog.String("error", err.Error()))
+		h.queueFailedSend(fmt.Errorf("heartbeat to %q failed: %w", title, err))
+	}
+}
+
 // conductorComposerGuardOptions are the production bounds of the watcher/
 // health-alert composer guard. Dispatch runs in a goroutine, so a generous
 // 5s hold costs nothing on the UI thread; the guard is a single pane capture
@@ -14240,7 +14300,19 @@ func conductorComposerGuardOptions() send.ComposerGuardOptions {
 // deliverToConductorPaneGuarded waits for operator input to clear naturally.
 // If it remains or cannot be read, refuse before sending any input.
 func deliverToConductorPaneGuarded(p guardableConductorPane, msg string, guardOpts send.ComposerGuardOptions, maxChecks int, checkDelay time.Duration) error {
+	// Every look and every key of this delivery uses the same pane. If that
+	// pane can't be confirmed, nothing is read from it and nothing is typed.
+	if pinner, ok := p.(tmux.SendPinner); ok {
+		pane, err := pinner.PinForSend()
+		if err != nil {
+			return err
+		}
+		p = pane
+	}
 	guard := send.GuardComposerDraft(p, guardOpts)
+	if guard.TrustPrompt {
+		return tmux.ErrClaudeTrustPrompt
+	}
 	if guard.Refused {
 		return fmt.Errorf("message not sent: composer is occupied or unreadable; existing draft preserved")
 	}
@@ -14299,6 +14371,17 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 			time.Sleep(checkDelay)
 		}
 
+		raw, captureErr := p.CapturePaneFresh()
+		// Claude's folder-trust prompt came up after the text was typed. Enter
+		// would answer it, and it is no cleared composer: press nothing, and
+		// say that the prompt stopped the message. It outranks the status
+		// below: Claude shows the prompt when it starts, before it takes any
+		// input, so an "active" status beside it is no delivery (a pane title
+		// can still show an earlier spinner).
+		if captureErr == nil && tmux.ClaudeTrustPromptOpen(raw) {
+			return tmux.ErrClaudeTrustPromptAfterText
+		}
+
 		// Tool-agnostic success: the status detector recognizes claude and codex
 		// "active", so a transition to active proves the Enter was accepted and
 		// the agent began processing the message.
@@ -14306,8 +14389,7 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 			return nil
 		}
 
-		raw, err := p.CapturePaneFresh()
-		if err != nil {
+		if captureErr != nil {
 			continue
 		}
 		content := tmux.StripANSI(raw)
@@ -14358,15 +14440,16 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 
 // dispatchHealthAlert sends a health alert message to the conductor session associated
 // with the watcher that entered warning or error state (D-22, D-23, TUI-03).
-func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
+// The returned command, if any, does the delivery.
+func (h *Home) dispatchHealthAlert(state watcher.HealthState) tea.Cmd {
 	db := statedb.GetGlobal()
 	if db == nil {
-		return
+		return nil
 	}
 
 	watchers, err := db.LoadWatchers()
 	if err != nil {
-		return
+		return nil
 	}
 
 	var conductorName string
@@ -14377,7 +14460,7 @@ func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
 		}
 	}
 	if conductorName == "" {
-		return // No conductor configured, skip alert.
+		return nil // No conductor configured, skip alert.
 	}
 
 	// Build alert message (D-23): include name, status, reason, and suggested action.
@@ -14393,18 +14476,12 @@ func (h *Home) dispatchHealthAlert(state watcher.HealthState) {
 		if inst.Title == sessionTitle {
 			ts := inst.GetTmuxSession()
 			if ts != nil && ts.Name != "" {
-				tmuxName := ts.Name
-				go func() {
-					if err := deliverToConductorPane(ts, alertMsg); err != nil {
-						uiLog.Warn("dispatch_health_alert_send_failed",
-							slog.String("tmux_session", tmuxName),
-							slog.String("error", err.Error()))
-					}
-				}()
+				return deliverInBackground(ts, alertMsg, fmt.Sprintf("health alert to %q", inst.Title), "dispatch_health_alert_send_failed")
 			}
 			break
 		}
 	}
+	return nil
 }
 
 // handleMCPDialogKey handles keys when MCP dialog is visible
@@ -18920,7 +18997,19 @@ func (h *Home) renderFilterBar() string {
 	// rendered column range so a left click can be mapped back to its chip.
 	var pills []string
 	chipX := 1 // filterRow starts with one leading space
+	// Patch 56 (header legend): with the legend on, a status that header line 1
+	// already draws as a clickable chip is not repeated down here.
+	dropPill := h.legendPillFilter(map[session.Status]int{
+		session.StatusRunning: running,
+		session.StatusWaiting: waiting,
+		session.StatusIdle:    idle,
+		session.StatusStopped: stopped,
+		session.StatusError:   errored,
+	})
 	addPill := func(status session.Status, all bool, rendered, pad string) {
+		if !all && dropPill(status) {
+			return
+		}
 		w := lipgloss.Width(rendered)
 		x1 := chipX + w
 		if h.width > 0 && x1 > h.width {
@@ -19539,13 +19628,17 @@ func (h *Home) renderFrame() string {
 	// instead of clipping the version badge or a stats segment. Upstream's opt-in
 	// ssh and accounts segments go first (compact form, then dropped), then patch
 	// 38's order: system stats one by one, the cost, then short status words.
-	hl := h.fitHeaderLine1With(logo, title, versionBadge, running, waiting, idle, stopped, errored, costRendered, headerExtras{
-		statsOn:         headerFieldSet[session.PreviewFieldSessionsByStatus],
-		sysOn:           headerWantsHostStats,
-		accounts:        accountsSegment,
-		accountsCompact: accountsCompactSegment,
-		ssh:             sshSegment,
-		sshCompact:      sshCompactSegment,
+	// Patch 58: a seat badge, when any seat needs attention, sits before the
+	// version badge on the right; headerRight is versionBadge otherwise.
+	hl, headerRight := h.fitHeaderWithSeatBadge(versionBadge, func(right string) headerLine1 {
+		return h.fitHeaderLine1With(logo, title, right, running, waiting, idle, stopped, errored, costRendered, headerExtras{
+			statsOn:         headerFieldSet[session.PreviewFieldSessionsByStatus],
+			sysOn:           headerWantsHostStats,
+			accounts:        accountsSegment,
+			accountsCompact: accountsCompactSegment,
+			ssh:             sshSegment,
+			sshCompact:      sshCompactSegment,
+		})
 	})
 	statsSep := hl.sep
 	statsParts, statsKinds := hl.parts, hl.kinds
@@ -19574,11 +19667,11 @@ func (h *Home) renderFrame() string {
 		}
 	}
 
-	headerPadding := h.width - lipgloss.Width(headerLeft) - lipgloss.Width(versionBadge) - 2
+	headerPadding := h.width - lipgloss.Width(headerLeft) - lipgloss.Width(headerRight) - 2
 	if headerPadding < 1 {
 		headerPadding = 1
 	}
-	headerContent := headerLeft + strings.Repeat(" ", headerPadding) + versionBadge
+	headerContent := headerLeft + strings.Repeat(" ", headerPadding) + headerRight
 
 	headerBar := lipgloss.NewStyle().
 		Background(ColorSurface).
@@ -19857,6 +19950,9 @@ func overlayAtCells(base, overlay string, row, col int) string {
 
 // renderPanelTitle creates a styled section title with underline
 func (h *Home) renderPanelTitle(title string, width int) string {
+	if modernStyle { // Patch 57
+		return modernPanelTitle(title, width)
+	}
 	// Truncate title if it exceeds width
 	if len(title) > width {
 		if width > 3 {
@@ -20505,6 +20601,11 @@ func (h *Home) renderDualColumnLayout(contentHeight int) string {
 	for i := range separatorLines {
 		separatorLines[i] = separatorCell
 	}
+	// Patch 57: the title rule runs across both panes and meets the divider.
+	if modernStyle && !h.hoverDivider && !h.draggingDivider && !h.embeddedMode && contentHeight >= 2 {
+		separatorLines[0] = strings.Repeat(" ", paneSeparatorWidth)
+		separatorLines[1] = lipgloss.NewStyle().Foreground(ColorBorder).Render("─┬─")
+	}
 	separator := strings.Join(separatorLines, "\n")
 
 	// CRITICAL: Ensure both panels have exactly contentHeight lines before joining
@@ -20638,6 +20739,9 @@ func renderSectionDivider(label string, width int) string {
 
 	if label == "" {
 		return lineStyle.Render(strings.Repeat("─", max(0, width)))
+	}
+	if modernStyle { // Patch 57
+		return modernSectionDivider(label, width)
 	}
 
 	// Label with subtle background for better visibility
@@ -21983,14 +22087,14 @@ func (h *Home) renderSessionList(width, height int) string {
 		if h.jumpMode && item.Type != session.ItemTypeDivider {
 			hint, ok := jumpHintByItemIndex[i]
 			if !ok {
-				h.renderItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
+				h.renderListItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
 				usedLines += rowHeight
 				nextItem = i + 1
 				continue
 			}
 			// Render item to temp buffer, then paint the fixed row gutter.
 			var itemBuf strings.Builder
-			h.renderItem(&itemBuf, item, i == h.cursor, i, groupStats, snapshot, width)
+			h.renderListItem(&itemBuf, item, i == h.cursor, i, groupStats, snapshot, width)
 			raw := itemBuf.String()
 			isMatch := h.jumpBuffer == "" || strings.HasPrefix(hint, h.jumpBuffer)
 
@@ -22007,7 +22111,7 @@ func (h *Home) renderSessionList(width, height int) string {
 				b.WriteString(raw)
 			}
 		} else {
-			h.renderItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
+			h.renderListItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
 		}
 		usedLines += rowHeight
 		nextItem = i + 1
@@ -22347,7 +22451,7 @@ func (h *Home) renderCreatingSessionItem(
 	b.WriteString(selectionPrefix)
 
 	if item.Level > 0 {
-		b.WriteString(treeStyle.Render("├── "))
+		b.WriteString(treeStyle.Render(treeGlyph("├── ")))
 	}
 
 	b.WriteString(spinnerStyle.Render(spinner))
@@ -22405,7 +22509,7 @@ func (h *Home) renderSessionItem(
 				baseIndent = groupIndent + "  " // 2 spaces - parent is last, no continuation needed
 			} else {
 				// Style the │ character - leading space aligns │ with ├ above
-				baseIndent = groupIndent + " " + treeStyle.Render("│")
+				baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│"))
 			}
 		} else {
 			baseIndent = strings.Repeat(treeEmpty, item.Level-1)
@@ -22430,6 +22534,7 @@ func (h *Home) renderSessionItem(
 	// the stopped glyph for archived sessions whose snapshot still carries a
 	// stale live status.
 	statusIcon, statusStyle := rowStatusGlyph(instStatus, instSubstate, inst.IsArchived())
+	statusIcon = modernStatusIcon(statusIcon) // Patch 57
 
 	status := statusStyle.Render(statusIcon)
 
@@ -22444,6 +22549,10 @@ func (h *Home) renderSessionItem(
 		titleStyle = SessionTitleError
 	default:
 		titleStyle = SessionTitleDefault
+	}
+	// Patch 57: a stopped row recedes, so the live ones stand out.
+	if modernStyle && statusIcon == modernStoppedGlyph {
+		titleStyle = lipgloss.NewStyle().Foreground(ColorTextDim)
 	}
 
 	// Issue #391: per-session color tint. When the user has set
@@ -22475,8 +22584,12 @@ func (h *Home) renderSessionItem(
 		selectionPrefix = SessionSelectionPrefix.Render("▶")
 		titleStyle = SessionTitleSelStyle
 		toolStyle = SessionStatusSelStyle
-		statusStyle = SessionStatusSelStyle
-		status = statusStyle.Render(statusIcon)
+		// Patch 57: the modern selection bar is a background behind the whole
+		// row, so the status glyph keeps its own colour on it.
+		if !modernStyle {
+			statusStyle = SessionStatusSelStyle
+			status = statusStyle.Render(statusIcon)
+		}
 		// Tree connector also gets selection styling
 		treeStyle = TreeConnectorSelStyle
 		// Rebuild baseIndent with selection arrow for sub-sessions
@@ -22489,9 +22602,9 @@ func (h *Home) renderSessionItem(
 		}
 	}
 
-	// Patch 45 (provider badge): one coloured letter after the status glyph.
+	// Patch 45 (provider badge): one coloured symbol after the status glyph.
 	if h.showProviderBadge && (listWidth <= 0 || listWidth >= 40) {
-		status += " " + renderProviderBadge(instTool, selected)
+		status += " " + renderProviderBadge(instTool, selected && !modernStyle)
 	}
 
 	tool := toolStyle.Render(" " + instTool)
@@ -22703,7 +22816,7 @@ func (h *Home) renderSessionItem(
 		h.renderWrappedSessionRow(b, wrappedSessionRow{
 			item: item, selected: selected, listWidth: listWidth,
 			line1Prefix: strings.Repeat(" ", leftGutterWidth) + baseIndent + selectionPrefix +
-				treeStyle.Render(treeConnector) + windowChevron + status + " ",
+				treeStyle.Render(treeGlyph(treeConnector)) + windowChevron + status + " ",
 			statusWidth: cellWidth(status),
 			title:       displayTitle,
 			titleStyle:  titleStyle,
@@ -22718,7 +22831,7 @@ func (h *Home) renderSessionItem(
 	// Include the stored slot in the existing badge/title cell budget. Normal
 	// titles need the same reservation as auto-names so the badge stays visible.
 	reserved := leftGutterWidth + cellWidth(baseIndent) + cellWidth(selectionPrefix) +
-		cellWidth(treeStyle.Render(treeConnector)) + cellWidth(windowChevron) +
+		cellWidth(treeStyle.Render(treeGlyph(treeConnector))) + cellWidth(windowChevron) +
 		cellWidth(status) + 1 + cellWidth(tool) +
 		cellWidth(maestroBadge) + cellWidth(yoloBadge) + cellWidth(worktreeBadge) +
 		cellWidth(sandboxBadge) + cellWidth(archivedBadge) + cellWidth(multiRepoBadge) + cellWidth(sshBadge) +
@@ -22800,7 +22913,7 @@ func (h *Home) renderSessionItem(
 		strings.Repeat(" ", leftGutterWidth),
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeConnector),
+		treeStyle.Render(treeGlyph(treeConnector)),
 		windowChevron,
 		status,
 		title,
@@ -22861,7 +22974,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		if item.ParentIsLastInGroup {
 			baseIndent = groupIndent + "   " // No continuation needed
 		} else {
-			baseIndent = groupIndent + " " + treeStyle.Render("│") + " "
+			baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│")) + " "
 		}
 	}
 
@@ -22883,7 +22996,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		// Rebuild baseIndent with selection styling
 		if item.Level > 1 && !item.ParentIsLastInGroup {
 			groupIndent := strings.Repeat(treeEmpty, max(0, item.Level-2))
-			baseIndent = groupIndent + " " + treeStyle.Render("│") + " "
+			baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│")) + " "
 		}
 	}
 
@@ -22905,7 +23018,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		strings.Repeat(" ", leftGutterWidth), // align with group/session hotkey gutter
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeConnector),
+		treeStyle.Render(treeGlyph(treeConnector)),
 		winLabel,
 		winName,
 		toolBadge,
@@ -23958,7 +24071,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		statusIcon = "✕"
 		statusColor = ColorRed
 	case session.StatusStopped:
-		statusIcon = "■"
+		statusIcon = modernStatusIcon("■")
 		statusColor = ColorTextDim
 	}
 	statusText := string(selectedStatus)
@@ -23990,7 +24103,12 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// Info lines: path and activity time
 	infoStyle := lipgloss.NewStyle().Foreground(ColorText)
 	pathStr := truncatePath(selected.ProjectPath, width-4)
-	b.WriteString(infoStyle.Render("📁 " + pathStr))
+	if modernStyle { // Patch 57: labelled rows, like the tool section below
+		pathStr = "Path:    " + truncatePath(selected.ProjectPath, width-10)
+	} else {
+		pathStr = "📁 " + pathStr
+	}
+	b.WriteString(infoStyle.Render(pathStr))
 	b.WriteString("\n")
 
 	// Activity time - shows when session was last active. Composed with
@@ -24005,7 +24123,12 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	confirmedTs, confirmedObserved := selected.LastObservedActivity()
 	activityTime := sessionActivityTime(selected.CreatedAt, selected.LastStartedAt, selected.LastActivityAt(), selected.LastAccessedAt, confirmedTs, confirmedObserved, previewHookStatus)
 	activityStr := formatActivityStamp(activityTime, selectedStatus == session.StatusRunning)
-	b.WriteString(infoStyle.Render("⏱ " + activityStr))
+	if modernStyle {
+		activityStr = "Active:  " + strings.TrimPrefix(activityStr, "active ")
+	} else {
+		activityStr = "⏱ " + activityStr
+	}
+	b.WriteString(infoStyle.Render(activityStr))
 	b.WriteString("\n")
 
 	// Patch 12 (B): the restart-immune companion. The ⏱ line above answers
@@ -24024,12 +24147,19 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// "unknown" is noise. Harnesses with no prompt edge (Hermes) stay blank
 	// permanently, which is honest.
 	if promptAt := selected.LastPromptAt(); !promptAt.IsZero() {
-		b.WriteString(infoStyle.Render("💬 last prompt: " + formatActivityStamp(promptAt, false)))
+		promptLabel := "💬 last prompt: "
+		if modernStyle {
+			promptLabel = "Prompt:  "
+		}
+		b.WriteString(infoStyle.Render(promptLabel + formatActivityStamp(promptAt, false)))
 		b.WriteString("\n")
 	}
 
 	// Patch 20: the Deck's own ID (the tool's session ID is shown in its section below).
 	if line := deckIDPreviewLine(selected); line != "" {
+		if modernStyle {
+			line = strings.TrimPrefix(line, "🆔 ")
+		}
 		b.WriteString(infoStyle.Render(line))
 		b.WriteString("\n")
 	}
@@ -24045,7 +24175,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// has no tmux to view, so the line is for live ones.
 	if selectedStatus != session.StatusStopped {
 		previewViewers, previewViewersKnown := selected.ViewersCached()
-		b.WriteString(infoStyle.Render(viewersLine(previewViewers, previewViewersKnown, time.Now())))
+		b.WriteString(infoStyle.Render(modernViewersLine(viewersLine(previewViewers, previewViewersKnown, time.Now()))))
 		b.WriteString("\n")
 	}
 
@@ -25592,7 +25722,7 @@ func (h *Home) renderGroupPreview(group *session.Group, width, height int) strin
 			case session.StatusError:
 				statusIcon, statusColor = "✕", ColorRed
 			case session.StatusStopped:
-				statusIcon, statusColor = "■", ColorTextDim
+				statusIcon, statusColor = modernStatusIcon("■"), ColorTextDim
 			}
 			status := lipgloss.NewStyle().Foreground(statusColor).Render(statusIcon)
 			name := lipgloss.NewStyle().Foreground(ColorText).Render(sess.Title)
@@ -26496,15 +26626,19 @@ func (h *Home) renderFilterBarHintSegs() (segs []string, scopeIdx int) {
 		scopeIdx = len(segs)
 		segs = append(segs, h.renderArchiveScopeControl())
 	}
-	segs = append(segs, []string{
-		mark("!", h.statusFilter == session.StatusRunning) +
-			mark("@", h.statusFilter == session.StatusWaiting) +
-			mark("#", h.statusFilter == session.StatusIdle) +
-			mark(FilterKeyError, h.statusFilter == session.StatusError) +
-			dim.Render(" filter"),
-		mark("0", h.statusFilter == "") + dim.Render(" all"),
-		mark(FilterKeyActive, h.statusFilter == FilterModeActive) + dim.Render(" open"),
-	}...)
+	// Patch 57: the static status-filter hints are dropped until a status
+	// filter is engaged (then they say how to get back). ? lists the keys.
+	if !modernStyle || h.statusFilter != "" {
+		segs = append(segs, []string{
+			mark("!", h.statusFilter == session.StatusRunning) +
+				mark("@", h.statusFilter == session.StatusWaiting) +
+				mark("#", h.statusFilter == session.StatusIdle) +
+				mark(FilterKeyError, h.statusFilter == session.StatusError) +
+				dim.Render(" filter"),
+			mark("0", h.statusFilter == "") + dim.Render(" all"),
+			mark(FilterKeyActive, h.statusFilter == FilterModeActive) + dim.Render(" open"),
+		}...)
+	}
 	// Patch 55: the archive scope control, "^ current·archived·all" with the
 	// active scope highlighted. Each word is a click target (see
 	// recordArchiveScopeHitboxes); ^ cycles through them.

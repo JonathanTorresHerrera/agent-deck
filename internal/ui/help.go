@@ -477,6 +477,11 @@ func (h *HelpOverlay) View() string {
 				{"$", "Also opens the cost dashboard when cost tracking is on"},
 			},
 		},
+		{
+			// Patch 56 (header legend): what each provider badge stands for.
+			title: "PROVIDER BADGES (session rows + top bar)",
+			items: providerLegendItems(),
+		},
 	}
 
 	// The Agents row appears only once something has been adopted. The whole

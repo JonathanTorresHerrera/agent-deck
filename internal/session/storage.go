@@ -192,6 +192,7 @@ type InstanceData struct {
 	// the Instance fields (tool_data extras zone; WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01).
 	LaunchIdempotencyKey     string `json:"launch_idempotency_key,omitempty"`
 	LaunchIdempotencyRequest string `json:"launch_idempotency_request,omitempty"`
+	LaunchMessageStatus      string `json:"launch_message_status,omitempty"`
 	ClaudeTranscriptPath     string `json:"claude_transcript_path,omitempty"`
 	ClaudeTranscriptCwd      string `json:"claude_transcript_cwd,omitempty"`
 	// Favorite mirrors Instance.Favorite (tool_data extras zone).
@@ -1374,6 +1375,7 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
 			LaunchIdempotencyKey:      ReadLaunchIdempotencyKeyFromToolData(r.ToolData),
 			LaunchIdempotencyRequest:  ReadLaunchIdempotencyRequestFromToolData(r.ToolData),
+			LaunchMessageStatus:       ReadLaunchMessageStatusFromToolData(r.ToolData),
 			ClaudeTranscriptPath:      ReadClaudeTranscriptPathFromToolData(r.ToolData),
 			ClaudeTranscriptCwd:       ReadClaudeTranscriptCwdFromToolData(r.ToolData),
 			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
@@ -1519,6 +1521,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			IdleTimeoutSecs:           ReadIdleTimeoutSecsFromToolData(r.ToolData),
 			LaunchIdempotencyKey:      ReadLaunchIdempotencyKeyFromToolData(r.ToolData),
 			LaunchIdempotencyRequest:  ReadLaunchIdempotencyRequestFromToolData(r.ToolData),
+			LaunchMessageStatus:       ReadLaunchMessageStatusFromToolData(r.ToolData),
 			ClaudeTranscriptPath:      ReadClaudeTranscriptPathFromToolData(r.ToolData),
 			ClaudeTranscriptCwd:       ReadClaudeTranscriptCwdFromToolData(r.ToolData),
 			Favorite:                  ReadFavoriteFromToolData(r.ToolData),
@@ -1837,6 +1840,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			IdleTimeoutSecs:              instData.IdleTimeoutSecs,
 			LaunchIdempotencyKey:         instData.LaunchIdempotencyKey,
 			LaunchIdempotencyRequest:     instData.LaunchIdempotencyRequest,
+			LaunchMessageStatus:          instData.LaunchMessageStatus,
 			ClaudeTranscriptPath:         instData.ClaudeTranscriptPath,
 			ClaudeTranscriptCwd:          instData.ClaudeTranscriptCwd,
 			Favorite:                     instData.Favorite,
