@@ -136,6 +136,19 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
 	}
 	defer lock.Release()
+	// The commit is bound to the record this copy was loaded from. Refuse a
+	// copy whose record has changed since, before anything is stopped: its
+	// switch would stop the session and only then fail that commit.
+	if err := inst.checkStoredRecordUnchanged(); err != nil {
+		return nil, err
+	}
+	// The same for a record removed since, when this switch commits to
+	// storage. Start and restart let a missing record through.
+	if opts.Storage != nil {
+		if err := inst.checkStoredRecordStillExists(); err != nil {
+			return nil, err
+		}
+	}
 	p, err := newHarnessSwitchProgress(inst, opts)
 	if err != nil {
 		return nil, err

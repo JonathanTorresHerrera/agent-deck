@@ -59,7 +59,9 @@ var ErrSwitchInProgress = fmt.Errorf("%w: an account switch, or another start or
 // ErrStaleSessionRecord is returned by the same entry points when the stored
 // record's account or tool differs from this in-memory copy: something else,
 // normally an account switch, changed the session after this copy was loaded.
-// Nothing was started or stopped. Reload the session and try again.
+// ExecuteHarnessSwitch returns it too, and, when it commits to storage, also
+// for a record that was removed. Nothing was started or stopped. Reload the
+// session and try again.
 var ErrStaleSessionRecord = errors.New("session record changed since it was loaded")
 
 // spawnSwitchLockWait bounds how long a start or restart waits for a switch
@@ -140,6 +142,36 @@ func (i *Instance) checkStoredRecordUnchanged() error {
 	}
 	return fmt.Errorf("%w: session %s is stored with account %q and tool %q, but this copy has account %q and tool %q; reload it and try again",
 		ErrStaleSessionRecord, i.ID, storedAccount, storedTool, account, tool)
+}
+
+// checkStoredRecordStillExists refuses with ErrStaleSessionRecord when the
+// session's stored record was removed after this copy was loaded. Only a
+// switch that commits to storage calls it (ExecuteHarnessSwitch): that commit
+// could never succeed, and it fails only after the session was stopped, which
+// leaves the session stopped with no record to start it from. Start and
+// restart let a missing record through (checkStoredRecordUnchanged). It reads
+// the record when checkStoredRecordUnchanged does, and refuses a read error
+// with the same words.
+func (i *Instance) checkStoredRecordStillExists() error {
+	if i.restartDB.Load() == nil {
+		return nil
+	}
+	var row *statedb.InstanceRow
+	err := i.withOwningStateDB(func(db *statedb.StateDB) error {
+		var loadErr error
+		row, loadErr = db.LoadInstanceByID(i.ID)
+		return loadErr
+	})
+	switch {
+	case errors.Is(err, errNoStateDB):
+		return nil
+	case err != nil:
+		return fmt.Errorf("session %s: read its stored record before starting: %w", i.ID, err)
+	case row == nil:
+		return fmt.Errorf("%w: session %s was removed from storage after this copy was loaded, so a switch has no record to commit to; nothing was stopped",
+			ErrStaleSessionRecord, i.ID)
+	}
+	return nil
 }
 
 // storedToolStillMatches reports whether the stored tool and this copy's tool
