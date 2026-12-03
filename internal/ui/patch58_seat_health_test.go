@@ -3,10 +3,12 @@ package ui
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -309,7 +311,7 @@ func TestPatch58_ProbeFailingAndLoginWarningShareOneLine(t *testing.T) {
 func TestPatch58_OldHealthSaysAsOf(t *testing.T) {
 	asOf := " (as of " + seatClock(time.Date(2026, 12, 3, 5, 0, 0, 0, time.UTC), p58Now) + ")"
 	p58Dir(t, map[string]string{
-		"claude-2": p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Stale)),
+		"claude-2": p58RecordAt("claude-2", p58Health("claude", "signed_out", "false", false, p58Stale), "2026-12-03T04:00:00Z"),
 		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Stale)),
 	})
 	if u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:"); !strings.HasPrefix(u, "Usage:   signed out, run /login"+asOf) {
@@ -324,7 +326,7 @@ func TestPatch58_NarrowPaneTruncates(t *testing.T) {
 	p58Dir(t, map[string]string{
 		"claude-5": p58Record("claude-5", "claude", p58Health("claude", "probe_failing", "true", true, p58Stale)),
 		"claude-7": p58Record("claude-7", "claude", p58Health("claude", "ok", "true", true, p58Stale)),
-		"claude-2": p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Stale)),
+		"claude-2": p58RecordAt("claude-2", p58Health("claude", "signed_out", "false", false, p58Stale), "2026-12-03T04:00:00Z"),
 	})
 	for _, w := range []int{41, 45} {
 		prefix := map[string]string{
@@ -610,8 +612,129 @@ func TestPatch58_HeaderBadgeShortensBeforeTheLeftDegrades(t *testing.T) {
 		withBadge := stripAnsi(p58HeaderLine(t, home))
 		left, _, _ := strings.Cut(plain, "  v"+Version)
 		left = strings.TrimRight(left, " ")
-		if !strings.HasPrefix(withBadge, left) || !strings.Contains(withBadge, "! 2 seats") {
+		if !strings.HasPrefix(withBadge, left) {
 			t.Fatalf("width %d: badge cost the left part\nwithout: %q\nwith:    %q", w, plain, withBadge)
+		}
+		long := "! 2 seats: claude-2, claude-7  v" + Version
+		short := "! 2 seats  v" + Version
+		if w >= 120 && !strings.Contains(withBadge, long) {
+			t.Fatalf("width %d: room for the long badge: %q", w, withBadge)
+		}
+		if w == 95 && (strings.Contains(withBadge, "! 2 seats:") || !strings.Contains(withBadge, short)) {
+			t.Fatalf("width 95: the badge must shorten to %q, not keep names: %q", short, withBadge)
+		}
+	}
+}
+
+// Contract 6.M: the header fits a fixed number of times per frame, whatever
+// the number of seats, and picks the same badge as before.
+func TestPatch58_HeaderFitCountDoesNotGrowWithSeats(t *testing.T) {
+	count := func(n, width int) (int, string) {
+		files := map[string]string{}
+		for i := 0; i < n; i++ {
+			s := "claude-" + strconv.Itoa(10+i)
+			files[s] = p58Record(s, "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))
+		}
+		p58Dir(t, files)
+		h := &Home{width: width}
+		calls := 0
+		fit := func(right string) headerLine1 {
+			calls++
+			// A left part of 60 cells that degrades to 40 when the right is long.
+			if 60+lipgloss.Width(right)+2 <= width {
+				return headerLine1{left: strings.Repeat("x", 60)}
+			}
+			return headerLine1{left: strings.Repeat("y", 40)}
+		}
+		_, right := h.fitHeaderWithSeatBadge("v1", fit)
+		return calls, ansi.Strip(right)
+	}
+	for _, width := range []int{200, 90, 70} {
+		c2, r2 := count(2, width)
+		c8, r8 := count(8, width)
+		if c2 != c8 || c2 > 2 {
+			t.Fatalf("width %d: %d fits with 2 seats, %d with 8", width, c2, c8)
+		}
+		t.Logf("width %d: %d fits; right %q / %q", width, c2, r2, r8)
+	}
+	if _, r := count(2, 200); r != "! 2 seats: claude-10, claude-11  v1" {
+		t.Fatalf("wide: %q", r)
+	}
+	if _, r := count(8, 70); r != "! 8 seats  v1" {
+		t.Fatalf("narrow (left degrades for the shortest): %q", r)
+	}
+}
+
+// Contract 6.M: the badge scan skips a seat file over 1 MiB without reading it.
+func TestPatch58_BadgeSkipsHugeFile(t *testing.T) {
+	big := strings.Replace(p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh)),
+		`"seat":"claude-2",`, `"seat":"claude-2","pad":"`+strings.Repeat("x", 1<<20)+`",`, 1)
+	p58Dir(t, map[string]string{
+		"claude-2": big,
+		"claude-3": p58Record("claude-3", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh)),
+	})
+	items := seatAttention()
+	if len(items) != 1 || items[0].seat != "claude-3" {
+		t.Fatalf("items %+v", items)
+	}
+}
+
+// p58RecordAt is p58Record with every reading at the given time.
+func p58RecordAt(seat, health, observed string) string {
+	return strings.ReplaceAll(p58Record(seat, "claude", health), "2026-12-03T08:10:00Z", observed)
+}
+
+// Contract 6.J: a reading newer than the health wins, in the preview and in
+// the badge; one not newer leaves the signed-out text.
+func TestPatch58_NewerReadingBeatsSignedOut(t *testing.T) {
+	health := p58Health("claude", "signed_out", "false", false, "2026-12-03T08:15:00Z")
+	for _, c := range []struct {
+		observed  string
+		signedOut bool
+	}{
+		{"2026-12-03T08:20:00Z", false},
+		{"2026-12-03T08:15:00Z", true},
+		{"2026-12-03T08:14:00Z", true},
+	} {
+		p58Dir(t, map[string]string{"claude-2": p58RecordAt("claude-2", health, c.observed)})
+		u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:")
+		if got := strings.HasPrefix(u, "Usage:   signed out"); got != c.signedOut {
+			t.Fatalf("reading %s: usage line %q", c.observed, u)
+		}
+		if !c.signedOut && !strings.Contains(u, "week 70% left") {
+			t.Fatalf("reading %s: the usual line must be drawn: %q", c.observed, u)
+		}
+		if n := len(seatAttention()); (n == 1) != c.signedOut {
+			t.Fatalf("reading %s: %d badge items", c.observed, n)
+		}
+	}
+	// Only a window's own observed_at newer than the health counts too.
+	rec := strings.Replace(p58RecordAt("claude-2", health, "2026-12-03T08:00:00Z"),
+		`"observed_at":"2026-12-03T08:00:00Z"`, `"observed_at":"2026-12-03T08:25:00Z"`, 1)
+	p58Dir(t, map[string]string{"claude-2": rec})
+	if u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:"); strings.Contains(u, "signed out") {
+		t.Fatalf("a newer window reading must win: %q", u)
+	}
+}
+
+// Contract 6.K: health with no readable time says so in the preview, and the
+// badge ignores it.
+func TestPatch58_UnknownHealthTime(t *testing.T) {
+	for _, gen := range []string{`null`, `"yesterday"`, `7`} {
+		health := strings.Replace(p58Health("claude", "signed_out", "false", false, "X"), `"X"`, gen, 1)
+		warn := strings.Replace(p58Health("claude", "ok", "true", true, "X"), `"X"`, gen, 1)
+		p58Dir(t, map[string]string{
+			"claude-2": p58RecordAt("claude-2", health, "2026-12-03T04:00:00Z"),
+			"claude-7": p58Record("claude-7", "claude", warn),
+		})
+		if u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:"); !strings.HasPrefix(u, "Usage:   signed out, run /login (time unknown) · last reading ") {
+			t.Fatalf("generated_at %s: usage line %q", gen, u)
+		}
+		if h := p58Line(t, p58Preview(t, "claude-7", "claude", 200), "Health:"); h != "Health:  login 27 days old, run /login soon (time unknown)" {
+			t.Fatalf("generated_at %s: health line %q", gen, h)
+		}
+		if n := len(seatAttention()); n != 0 {
+			t.Fatalf("generated_at %s: the badge must ignore it, got %d", gen, n)
 		}
 	}
 }

@@ -217,18 +217,11 @@ func seatUsageExhausted(u *seatUsage, now time.Time) bool {
 }
 
 // seatNoteStale: the note (Codex's rate_limit_reached_type, copied from the
-// newest session log) predates every known reset, so it no longer holds. A
-// seat with no window whose reset is known keeps its note as before.
+// newest session log) predates the reset of every window, so it no longer
+// holds. A window with no known reset keeps the note: it may be the one the
+// limit was reached on.
 func seatNoteStale(u *seatUsage, now time.Time) bool {
-	known := false
-	for _, w := range u.Windows {
-		_, k, passed := seatWindowReset(w, now)
-		if k && !passed {
-			return false
-		}
-		known = known || k
-	}
-	return known
+	return seatAllWindowsReset(u, now) != nil
 }
 
 // seatAllWindowsReset is "<label> <reset clock>" per window when the seat has

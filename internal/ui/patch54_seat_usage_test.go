@@ -193,6 +193,21 @@ func TestPatch54_StaleLimitNoteIsDropped(t *testing.T) {
 }
 
 // No window with a known reset: the note behaves as it always did.
+// Contract 6.L: a window without a reset time keeps the note, even beside a
+// window whose reset has passed.
+func TestPatch54_NoteKeptBesideAWindowWithoutReset(t *testing.T) {
+	now := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
+	out := p54Render(t, now, "codex-3", `{"seat":"codex-3","provider":"codex","note":"primary",
+	 "windows":[{"name":"secondary","label":"week","used_pct":40,"resets_at":"2026-12-02T10:00:00Z","observed_at":"2026-12-02T08:00:00Z"},
+	            {"name":"primary","label":"5h","used_pct":100,"observed_at":"2026-12-02T08:00:00Z"}]}`)
+	if !strings.Contains(out, " · primary\n") {
+		t.Fatalf("the note must stay:\n%s", out)
+	}
+	if u := loadSeatUsage("codex-3"); u == nil || !seatUsageExhausted(u, now) {
+		t.Fatal("the note must colour the line")
+	}
+}
+
 func TestPatch54_NoteWithoutKnownResetsIsKept(t *testing.T) {
 	now := time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC)
 	for _, windows := range []string{`[]`, `[{"name":"primary","label":"5h","used_pct":100,"observed_at":"2026-12-02T08:00:00Z"}]`} {

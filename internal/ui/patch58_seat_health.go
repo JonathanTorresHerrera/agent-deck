@@ -143,12 +143,37 @@ func (h *seatHealth) fresh(now time.Time) bool {
 	return ok && now.Sub(t) <= seatHealthFreshFor
 }
 
-// asOf is " (as of <clock>)" for health past seatHealthFreshFor, else "".
+// asOf is " (as of <clock>)" for health past seatHealthFreshFor, " (time
+// unknown)" when its time is missing or unreadable (contract 6.K), else "".
 func (h *seatHealth) asOf(now time.Time) string {
-	if t, ok := h.generated(); ok && now.Sub(t) > seatHealthFreshFor {
+	t, ok := h.generated()
+	if !ok {
+		return " (time unknown)"
+	}
+	if now.Sub(t) > seatHealthFreshFor {
 		return " (as of " + seatClock(t, now) + ")"
 	}
 	return ""
+}
+
+// seatSignedOut: the health says signed out and no usage reading is newer
+// than that statement (contract 6.J). A reading taken after Jev judged the
+// seat means it answered since, so the usual Usage line stands. Health with
+// no readable time cannot be compared and keeps its word.
+func seatSignedOut(u *seatUsage) bool {
+	h := u.Health
+	if h == nil || h.Alert != "signed_out" {
+		return false
+	}
+	at, ok := h.generated()
+	if !ok {
+		return true
+	}
+	newest := seatNewestReading(u)
+	if t, ok := parseSeatTime(u.UsageObservedAt); ok && t.After(newest) {
+		newest = t
+	}
+	return !newest.After(at)
 }
 
 // seatLoginCommand is how a seat signs in again.
@@ -172,7 +197,7 @@ func (h *seatHealth) loginAge() string {
 // and style patch 54 built.
 func seatHealthUsage(u *seatUsage, now time.Time, usage string, style lipgloss.Style) (string, lipgloss.Style) {
 	h := u.Health
-	if h == nil || h.Alert != "signed_out" {
+	if !seatSignedOut(u) {
 		return usage, style
 	}
 	text := "signed out, run " + seatLoginCommand(u) + h.asOf(now)
@@ -238,6 +263,9 @@ func renderSeatHealthLine(u *seatUsage, now time.Time, line func(label, value st
 // its mtime changed.
 const seatHealthScanTTL = 5 * time.Second
 
+// seatHealthMaxFile is the largest seat file the badge scan reads.
+const seatHealthMaxFile = 1 << 20
+
 type seatHealthSeat struct {
 	seat  string
 	usage *seatUsage
@@ -284,6 +312,10 @@ func seatHealthSeats() []seatHealthSeat {
 		if seat == "claude" || seat == "codex" {
 			continue
 		}
+		// A seat file is a few KB; anything this big is not one (contract 6.M).
+		if info, err := e.Info(); err != nil || info.Size() > seatHealthMaxFile {
+			continue
+		}
 		if u := loadSeatUsage(seat); u != nil && u.Health != nil {
 			seatHealthScan.seats = append(seatHealthScan.seats, seatHealthSeat{seat: seat, usage: u})
 		}
@@ -303,6 +335,12 @@ func seatAttention() []seatAttentionItem {
 	var items []seatAttentionItem
 	for _, s := range seatHealthSeats() {
 		h := s.usage.Health
+		if h.Alert == "signed_out" && !seatSignedOut(s.usage) {
+			// A reading newer than the health: not signed out (contract 6.J).
+			ok := *h
+			ok.Alert = "ok"
+			h = &ok
+		}
 		tone := h.tone(now)
 		if tone == seatToneNone || !h.fresh(now) {
 			continue
@@ -369,27 +407,36 @@ func renderSeatBadge(text string, tone seatTone) string {
 // (fit's order: optional segments, then short status words) to make room for
 // the shortest text. When that still does not fit, or there is nothing to
 // show, the right is versionBadge alone and the header is what it was before.
+//
+// At most two fits per frame, whatever the number of seats (contract 6.M):
+// the base fit, and one for the shortest text when it needs the left part to
+// degrade. Whether a text fits beside the unchanged left part is decided from
+// widths alone: fit returns the most detailed left part that fits, so when the
+// base left fits beside a longer right, fit would return that same left.
 func (h *Home) fitHeaderWithSeatBadge(versionBadge string, fit func(right string) headerLine1) (headerLine1, string) {
 	base := fit(versionBadge)
 	cands, tone := seatBadgeCandidates(seatAttention())
 	if len(cands) == 0 {
 		return base, versionBadge
 	}
-	try := func(c string) (headerLine1, string, bool) {
-		right := renderSeatBadge(c, tone)
+	right := func(c string) string {
+		r := renderSeatBadge(c, tone)
 		if versionBadge != "" {
-			right += "  " + versionBadge
+			r += "  " + versionBadge
 		}
-		hl := fit(right)
-		return hl, right, h.width <= 0 || lipgloss.Width(hl.left)+lipgloss.Width(right)+2 <= h.width
+		return r
+	}
+	fits := func(left, r string) bool {
+		return h.width <= 0 || lipgloss.Width(left)+lipgloss.Width(r)+2 <= h.width
 	}
 	for _, c := range cands {
-		if hl, right, ok := try(c); ok && hl.left == base.left {
-			return hl, right
+		if r := right(c); fits(base.left, r) {
+			return base, r
 		}
 	}
-	if hl, right, ok := try(cands[len(cands)-1]); ok {
-		return hl, right
+	r := right(cands[len(cands)-1])
+	if hl := fit(r); fits(hl.left, r) {
+		return hl, r
 	}
 	return base, versionBadge
 }
