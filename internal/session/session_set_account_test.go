@@ -126,7 +126,7 @@ config_dir = "{home}/accounts/acct-a"
 `)
 	f.write(t, "acct-a", setAccountTurn("first", "03:00:00"))
 	stale := f.session(t, "noop-stale", "acct-a", "")
-	current := f.session(t, "noop-stale", "acct-a", "")
+	current := loadStoredCopy(t, f.storage, stale.ID)
 	moved, err := SetAccount(f.cfg, current, "acct-alias", SetAccountOptions{Storage: f.storage})
 	require.NoError(t, err)
 	require.Equal(t, "same_config_dir", moved.Proof)
@@ -178,6 +178,22 @@ func TestSessionSetAccount_FailureAfterInstallKeepsTheCopy(t *testing.T) {
 	require.True(t, result.RecordOnly, "nothing is copied again")
 	require.Equal(t, "verified_superset", result.Proof)
 	require.Equal(t, "acct-b", recordOnlyStoredRow(t, f.storage, inst.ID).Account)
+}
+
+// loadStoredCopy loads a second in-memory copy of a stored session, the way
+// another process (the TUI, the web server) holds one. Saving a second new
+// Instance under the same id instead is refused as a conflicting insert.
+func loadStoredCopy(t *testing.T, storage *Storage, id string) *Instance {
+	t.Helper()
+	loaded, err := storage.Load()
+	require.NoError(t, err)
+	for _, inst := range loaded {
+		if inst.ID == id {
+			return inst
+		}
+	}
+	t.Fatalf("session %s is not in storage", id)
+	return nil
 }
 
 // session saves and returns a stopped Claude session on account ("" blank).
