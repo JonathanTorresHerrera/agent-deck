@@ -15,6 +15,9 @@ import (
 
 // SwitchAttempt is one terminal receipt per invocation, separate from the
 // recoverable operation journal (which can be reused across many retries).
+// If a caller's save fails after the switch returned, it appends a failed line
+// with the same attempt_id (RecordSwitchSaveFailure), so the last line for an
+// attempt_id is its final outcome.
 // It contains identifiers/metadata only, never launch commands or credentials.
 type SwitchAttempt struct {
 	ID         string    `json:"attempt_id"`
@@ -105,6 +108,18 @@ func (a *SwitchAttempt) Finish(outcome, step string, cause error) error {
 	if cause != nil {
 		a.Error = cause.Error()
 	}
+	err := a.appendReceipt()
+	if err != nil {
+		cause = errors.Join(cause, fmt.Errorf("persist switch attempt receipt: %w", err))
+	}
+	if cause != nil {
+		return &SwitchAttemptError{AttemptID: a.ID, Cause: cause}
+	}
+	return nil
+}
+
+// appendReceipt appends this attempt as one line of switch-attempts.jsonl.
+func (a *SwitchAttempt) appendReceipt() error {
 	root, err := agentpaths.LegacyDir()
 	if err == nil {
 		err = os.MkdirAll(root, 0700)
@@ -131,16 +146,54 @@ func (a *SwitchAttempt) Finish(outcome, step string, cause error) error {
 			}
 		}
 	}
-	if err != nil {
-		cause = errors.Join(cause, fmt.Errorf("persist switch attempt receipt: %w", err))
-	}
-	if cause != nil {
-		return &SwitchAttemptError{AttemptID: a.ID, Cause: cause}
-	}
-	return nil
+	return err
 }
 
 // RecordSwitchFailure covers adapter refusals before the executor is entered.
 func RecordSwitchFailure(inst *Instance, target SwitchPreviewTarget, trigger, step string, cause error) error {
 	return NewSwitchAttempt(inst, target, trigger).Finish("failed", step, cause)
+}
+
+// RecordSwitchSaveFailure records a failed final line for an attempt whose
+// switch returned success but whose caller's follow-up save then failed. It
+// reuses the attempt's id, and takes what the switch did (account committed,
+// record only, transcript installed) from result. A nil result still writes a
+// line, for a new attempt id. It returns only a failure to write the line.
+func RecordSwitchSaveFailure(inst *Instance, trigger string, result *HarnessSwitchResult, cause error) error {
+	a := NewSwitchAttempt(inst, SwitchPreviewTarget{}, trigger)
+	if result != nil {
+		if result.AttemptID != "" {
+			a.ID = result.AttemptID
+		}
+		if result.OldTool != "" {
+			a.Tool = result.OldTool
+		}
+		a.From, a.To, a.TargetTool = result.OldAccount, result.NewAccount, result.NewTool
+		if result.Progress != nil {
+			a.OperationID = result.Progress.OperationID
+		}
+		a.RecordOnly, a.AccountCommitted, a.TranscriptInstalled = result.RecordOnly, result.AccountCommitted, result.TranscriptInstalled
+	}
+	a.Outcome, a.Step, a.FinishedAt = "failed", "switching_account", time.Now().UTC()
+	if cause != nil {
+		a.Error = cause.Error()
+	}
+	return a.appendReceipt()
+}
+
+// RecordAccountSwitchSaveFailure is RecordSwitchSaveFailure for the
+// account-only compatibility result.
+func RecordAccountSwitchSaveFailure(inst *Instance, trigger string, result *AccountSwitchResult, cause error) error {
+	if result == nil {
+		return RecordSwitchSaveFailure(inst, trigger, nil, cause)
+	}
+	native := &HarnessSwitchResult{
+		AttemptID: result.AttemptID, OldAccount: result.OldAccount, NewAccount: result.NewAccount,
+		RecordOnly: result.RecordOnly, TranscriptInstalled: result.TranscriptInstalled, AccountCommitted: result.AccountCommitted,
+		Progress: &HarnessSwitchProgress{OperationID: result.OperationID},
+	}
+	if inst != nil {
+		native.NewTool = inst.Tool
+	}
+	return RecordSwitchSaveFailure(inst, trigger, native, cause)
 }

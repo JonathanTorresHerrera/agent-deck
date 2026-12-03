@@ -8545,11 +8545,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// snapshot here can be stale after an independent status sweep and
 			// would either conflict or overwrite unrelated registry changes.
 			if h.storage == nil {
-				msg.err = fmt.Errorf("persist native switch: storage is unavailable")
+				msg.err = h.recordSwitchSaveFailure(current, msg.nativeResult, fmt.Errorf("persist native switch: storage is unavailable"))
 				msg.pending = false
 				msg.summary = "status=failed; recovery_required=true; storage is unavailable"
 			} else if err := h.storage.CommitNativeHarnessSwitch(current, msg.nativeResult); err != nil {
-				msg.err = fmt.Errorf("persist native switch: %w", err)
+				msg.err = h.recordSwitchSaveFailure(current, msg.nativeResult, fmt.Errorf("persist native switch: %w", err))
 				msg.pending = false
 				msg.summary = fmt.Sprintf("status=failed; recovery_required=true; %v", msg.err)
 			} else {
@@ -17607,6 +17607,13 @@ func nativeHarnessSwitchMessage(msg accountSwitchedMsg, result *session.HarnessS
 		msg.summary += "; record repaired, nothing copied"
 	}
 	return msg
+}
+
+// recordSwitchSaveFailure appends a failed receipt line for a switch whose
+// registry save failed after the executor wrote its own receipt, and returns
+// the error to show: the save error, joined with any failure to write the line.
+func (h *Home) recordSwitchSaveFailure(inst *session.Instance, result *session.HarnessSwitchResult, saveErr error) error {
+	return errors.Join(saveErr, session.RecordSwitchSaveFailure(inst, "tui", result, saveErr))
 }
 
 // switchSourceSnapshot reads route metadata without mutating it. A malformed
