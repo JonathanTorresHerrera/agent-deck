@@ -133,9 +133,9 @@ func AcquireSwitchSourceLock(id string) (*ConfigFileLock, error) {
 // commits with: it binds inst's current identity (another writer's change to
 // it refuses the commit) and writes only the account and, for a Claude session
 // when transcriptPath is not empty, transcriptPath as its recorded transcript
-// path; "" leaves that path as it is. With ProofVerifiedSuperset, pass the new
-// account's copy, so the record does not name the old one (see
-// claudeTranscriptElsewhere).
+// path; "" leaves that path as it is. With ProofVerifiedSuperset, a Claude
+// session must pass the new account's copy, so the record does not name the
+// old one (see claudeTranscriptElsewhere); without it the change is refused.
 //
 // proof says why nothing is lost; only ProofSameConfigDir, ProofBlankRecord
 // and ProofVerifiedSuperset are accepted, and storage trusts the caller to
@@ -153,6 +153,9 @@ func (s *Storage) CommitRecordOnlyAccountChange(inst *Instance, account string, 
 	}
 	if !accountNamesConversation(inst.Tool) {
 		return nil, fmt.Errorf("record-only account change for %s: a %s session's account names no conversation; set it as any other field", inst.ID, inst.Tool)
+	}
+	if proof == ProofVerifiedSuperset && IsClaudeCompatible(inst.Tool) && cleanJournalTranscript(transcriptPath) == "" {
+		return nil, fmt.Errorf("record-only account change for %s: %w: %q needs the target account's transcript path", inst.ID, ErrAccountChangeUnproven, proof)
 	}
 	source := identityForInstance(inst)
 	target := source

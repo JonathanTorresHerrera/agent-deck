@@ -566,6 +566,9 @@ func TestCommitRecordOnlyAccountChange_MovesOnlyTheRecord(t *testing.T) {
 	require.Equal(t, recorded, stored.ClaudeTranscriptPath, "an empty path leaves the recorded one")
 
 	moved := "/acct-c/projects/p/" + sid + ".jsonl"
+	_, err = storage.CommitRecordOnlyAccountChange(inst, "acct-c", ProofVerifiedSuperset, "")
+	require.ErrorIs(t, err, ErrAccountChangeUnproven, "a verified superset names the copy it verified")
+	require.Equal(t, "acct-b", recordOnlyStoredRow(t, storage, inst.ID).Account)
 	_, err = storage.CommitRecordOnlyAccountChange(inst, "acct-c", ProofVerifiedSuperset, moved)
 	require.NoError(t, err)
 	stored = recordOnlyStoredRow(t, storage, inst.ID)

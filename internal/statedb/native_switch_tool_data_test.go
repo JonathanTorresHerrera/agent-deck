@@ -57,11 +57,14 @@ func TestCommitNativeHarnessSwitchWithToolData_MovesExtrasInTheSameCAS(t *testin
 	require.Equal(t, "acct-a", stored.Account)
 	require.NotContains(t, toolDataKeys(t, stored), "claude_transcript_path", "a refused CAS writes nothing")
 
-	// The plain commit is the same CAS with no extras.
+	// The plain commit is the same CAS with no extras: it leaves a recorded
+	// path as it is.
+	_, err = db.CommitNativeHarnessSwitchWithToolData(back, back, map[string]string{"claude_transcript_path": moved})
+	require.NoError(t, err)
 	_, err = db.CommitNativeHarnessSwitch(back, target)
 	require.NoError(t, err)
 	stored = rowByID(t, db, "sess-1")
 	require.Equal(t, "acct-b", stored.Account)
-	require.NotContains(t, toolDataKeys(t, stored), "claude_transcript_path")
+	require.JSONEq(t, `"`+moved+`"`, string(toolDataKeys(t, stored)["claude_transcript_path"]), "a commit with no extras keeps the path")
 	require.JSONEq(t, `"kept"`, string(toolDataKeys(t, stored)["unrelated"]))
 }
