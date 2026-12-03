@@ -142,6 +142,13 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	if err := inst.checkStoredRecordUnchanged(); err != nil {
 		return nil, err
 	}
+	// The same for a record removed since, when this switch commits to
+	// storage. Start and restart let a missing record through.
+	if opts.Storage != nil {
+		if err := inst.checkStoredRecordStillExists(); err != nil {
+			return nil, err
+		}
+	}
 	p, err := newHarnessSwitchProgress(inst, opts)
 	if err != nil {
 		return nil, err
