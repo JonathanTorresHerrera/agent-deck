@@ -55,6 +55,32 @@ func TestDeliverToConductorPane_NoEnterOnceTrustPromptIsUp(t *testing.T) {
 	}
 }
 
+// Claude shows its folder-trust prompt when it starts, before it takes any
+// input, so an "active" status beside it is no delivery: a pane title can still
+// show an earlier spinner. The screen is looked at first.
+func TestDeliverToConductorPane_ThePromptOutranksAnActiveStatus(t *testing.T) {
+	for _, marker := range []string{">", "❯"} {
+		t.Run(marker, func(t *testing.T) {
+			p := &fakeConductorPane{statuses: []string{"active"}, captures: []string{claudeTrustPane(marker)}}
+			err := deliverToConductorPaneTuned(p, "[slack] u: hi", 5, 0)
+			if !errors.Is(err, tmux.ErrClaudeTrustPromptAfterText) {
+				t.Fatalf("err = %v, want the error for a prompt that came up after the text", err)
+			}
+			if p.enterCalls != 0 {
+				t.Errorf("pressed Enter %d time(s) at the trust prompt", p.enterCalls)
+			}
+		})
+	}
+}
+
+// A screen that can't be read leaves the status to decide, as before.
+func TestDeliverToConductorPane_ActiveStatusDecidesWhenTheScreenCantBeRead(t *testing.T) {
+	p := &fakeConductorPane{statuses: []string{"active"}, captureErr: errors.New("capture failed")}
+	if err := deliverToConductorPaneTuned(p, "[slack] u: hi", 5, 0); err != nil {
+		t.Fatalf("an active status with an unreadable screen failed the delivery: %v", err)
+	}
+}
+
 func TestDeliverToConductorPane_QuotedTrustPromptStillDelivers(t *testing.T) {
 	p := &fakeConductorPane{captures: []string{claudeTrustPane("❯") + emptyComposer()}}
 	if err := deliverToConductorPaneGuarded(p, "[slack] u: hi", testConductorGuardOpts(), 5, 0); err != nil {
