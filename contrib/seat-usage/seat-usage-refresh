@@ -70,6 +70,18 @@ def seats():
     return out
 
 
+def default_logins():
+    """(alias, provider, home) of the deck's default logins."""
+    try:
+        with open(os.path.join(HOME, ".agent-deck", "config.toml"), "rb") as f:
+            cfg = tomllib.load(f)
+    except Exception:
+        cfg = {}
+    cdir = os.path.expanduser((cfg.get("claude") or {}).get("config_dir") or os.path.join(HOME, ".claude"))
+    xdir = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+    return [("claude", "claude", cdir), ("codex", "codex", xdir)]
+
+
 def epoch_iso(v):
     try:
         return datetime.fromtimestamp(float(v), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -205,12 +217,28 @@ def main(argv):
             return 0
     all_seats = seats()
     names = [n for n in all_seats if not want or n in want]
+    written = {}
     for n in names:
         prov, home = all_seats[n]
         try:
-            write(claude_seat(n, home) if prov == "claude" else codex_seat(n, home))
+            rec = claude_seat(n, home) if prov == "claude" else codex_seat(n, home)
+            write(rec)
+            written[n] = rec
         except Exception as e:  # one bad seat never stops the rest
             print(f"seat-usage-refresh: {n}: {e}", file=sys.stderr)
+    # The deck labels a session with no stored seat "@claude" / "@codex" (its
+    # default login). Write those names too, from the seat that owns the
+    # default config dir, so their preview shows the real account and usage.
+    for alias, prov, home in default_logins():
+        if alias in all_seats or (want and alias not in want and not want & set(written)):
+            continue
+        owner = next((n for n, (pv, h) in all_seats.items() if pv == prov and os.path.normpath(h) == os.path.normpath(home)), None)
+        try:
+            rec = dict(written.get(owner) or (claude_seat(owner or alias, home) if prov == "claude" else codex_seat(owner or alias, home)))
+            rec["seat"], rec["default_of"] = alias, owner or home
+            write(rec)
+        except Exception as e:
+            print(f"seat-usage-refresh: {alias}: {e}", file=sys.stderr)
     print(f"seat-usage-refresh: {len(names)} seat(s) at {now_iso()}")
     return 0
 
