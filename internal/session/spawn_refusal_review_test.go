@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -30,6 +31,32 @@ func refusalPaneMayStillRun(t *testing.T, running bool) {
 	prev := paneMayStillRunProbe
 	t.Cleanup(func() { paneMayStillRunProbe = prev })
 	paneMayStillRunProbe = func(*tmux.Session) bool { return running }
+}
+
+// refusalNoOwnershipProbes keeps the ownership re-claim a refused restart runs
+// on its way out (commitOwnershipAfterRestart) away from tmux: the pane pid is
+// unreadable and the session is gone, so nothing is claimed.
+func refusalNoOwnershipProbes(t *testing.T) {
+	t.Helper()
+	prevPID, prevProbe := ownershipPanePID, ownershipSessionProbe
+	t.Cleanup(func() { ownershipPanePID, ownershipSessionProbe = prevPID, prevProbe })
+	ownershipPanePID = func(*tmux.Session) (int, error) { return 0, errors.New("test: no pane") }
+	ownershipSessionProbe = func(*tmux.Session) (bool, error) { return false, nil }
+}
+
+// refusalOrphanedBackupFixture writes the conversation only as an orphaned
+// backup in acct-a (the instance's account) and as a copy in acct-c that has
+// diverged from it. The preflight guard sees one copy, so it passes and plans
+// an install; restoring the backup makes the copies diverge. It returns the
+// target path the backup restores to.
+func refusalOrphanedBackupFixture(t *testing.T, f *crsFixture) string {
+	t.Helper()
+	target := f.path("acct-a")
+	crsWrite(t, target+".bak-1", crsConv("u1", "u2", "a3"))
+	crsWrite(t, f.path("acct-c"), crsConv("u1", "u2", "c3", "c4"))
+	require.NoError(t, f.inst.guardClaudeResumeSource(), "precondition: the preflight guard passes")
+	require.True(t, f.inst.restartMustRecreateForResumeInstall(), "precondition: acct-c's copy is planned for install")
+	return target
 }
 
 // refusalDivergedCopies writes copies of the conversation in acct-a (the
@@ -82,4 +109,49 @@ func TestSpawnRefusal_StartReconcileRefusalRecordsNoSpawn(t *testing.T) {
 			require.Equal(t, before, spawnGenerationSnapshot(f.inst.ID), "a refused start must not record a spawn")
 		})
 	}
+}
+
+// B. The start body's prelude restores the orphaned backup after the
+// preflight guard passed. With a pane that may still run, the reconcile step
+// writes nothing, so it must check the copies again rather than refuse only a
+// pending install.
+func TestSpawnRefusal_StartLivePaneChecksCopiesAfterBackupRestore(t *testing.T) {
+	f := newCRSFixture(t)
+	refusalPaneMayStillRun(t, true)
+	f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+	target := refusalOrphanedBackupFixture(t, f)
+
+	f.inst.ensureClaudeSessionIDFromDisk() // the prelude Start runs before the reconcile step
+	require.Equal(t, crsConv("u1", "u2", "a3"), crsRead(t, target), "precondition: the backup was restored")
+	require.False(t, f.inst.restartMustRecreateForResumeInstall(), "the pending check alone no longer refuses")
+	before := crsSnapshot(t, f.accounts())
+
+	err := f.inst.reconcileResumeSourceBeforeStart()
+
+	require.ErrorIs(t, err, ErrClaudeResumeSourceDivergent)
+	crsAssertUnchanged(t, before, crsSnapshot(t, f.accounts()))
+}
+
+// B. The same on the restart path. Restart restores the backup after its
+// preflight guard ran, and with the session up the Claude respawn fast path
+// resumes without a reconcile, so restart must check the copies again once
+// it has restored the backup.
+func TestSpawnRefusal_RestartChecksCopiesAfterBackupRestore(t *testing.T) {
+	f := newCRSFixture(t)
+	refusalSpawnLock(t)
+	refusalNoOwnershipProbes(t)
+	sess := tmux.NewSession(f.inst.Title, f.project)
+	sess.SocketName = tmux.DefaultSocketName()
+	tmux.SeedSessionCacheForTest(t, sess.Name)
+	f.inst.tmuxSession = sess
+	require.True(t, sess.Exists(), "precondition: the session reads as up, so the respawn fast path applies")
+	target := refusalOrphanedBackupFixture(t, f)
+	before := spawnGenerationSnapshot(f.inst.ID)
+
+	err := f.inst.restartSpawnLocked(nil, before)
+
+	require.ErrorIs(t, err, ErrClaudeResumeSourceDivergent)
+	require.Equal(t, crsConv("u1", "u2", "a3"), crsRead(t, target), "the restored copy is left as it is")
+	require.Empty(t, crsGlob(t, target+".pre-resume-*"), "nothing was installed")
+	require.Equal(t, before, spawnGenerationSnapshot(f.inst.ID), "a refused restart must not record a spawn")
 }

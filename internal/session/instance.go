@@ -10155,8 +10155,9 @@ func (i *Instance) reconcileResumeSourceForSpawn() error {
 // start bodies, which kill nothing. Their gate, guardOwnedProcessesBeforeSpawn,
 // refuses owned processes outside the session's pane but admits a live pane,
 // so a pane that may still run is ruled out here before anything is written.
-// With such a pane, a pending install refuses the start; without one the start
-// goes on exactly as before. Switch starts reach this after KillAndWait.
+// With such a pane, diverged Claude copies or a pending install refuse the
+// start; without one the start goes on exactly as before. Switch starts reach
+// this after KillAndWait.
 func (i *Instance) reconcileResumeSourceBeforeStart() error {
 	claude := IsClaudeCompatible(i.Tool) && strings.TrimSpace(i.ClaudeSessionID) != ""
 	codex := IsCodexCompatible(i.Tool) && strings.TrimSpace(i.CodexSessionID) != ""
@@ -10164,6 +10165,13 @@ func (i *Instance) reconcileResumeSourceBeforeStart() error {
 		return nil
 	}
 	if i.paneMayStillRun() {
+		// Nothing is reconciled on this branch, so the copies are checked
+		// again first: an orphaned backup restored since the preflight guard
+		// can leave them diverged, and the pending check looks only for an
+		// install.
+		if err := i.guardClaudeResumeSource(); err != nil {
+			return err
+		}
 		if i.restartMustRecreateForResumeInstall() {
 			err := fmt.Errorf("start of session %s needs to replace its conversation copy with a newer one, but its pane may still be running; stop the session, then start it", i.ID)
 			i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
@@ -10348,6 +10356,13 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 				slog.String("claude_session_id", i.ClaudeSessionID),
 				slog.String("path", restored),
 				slog.String("reason", "orphan_bak_restore_restart"))
+			// The preflight guard saw no copy at the restored path, so the
+			// copies may have diverged since. Check them again: the pending
+			// check below looks only for an install, and a respawn fast path
+			// resumes without a reconcile.
+			if err := i.guardClaudeResumeSource(); err != nil {
+				return err
+			}
 		}
 	}
 
