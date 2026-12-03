@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
@@ -57,9 +58,11 @@ const (
 //  4. If still unconsumed, emit a warning to `warn` and return.
 //
 // This is best-effort verification layered on top of the existing --no-wait
-// contract, so it returns an error for one outcome only: Claude's folder-trust
-// prompt, which stopped the message (tmux.ErrClaudeTrustPromptAfterText).
-// Every other outcome is a warning.
+// contract, so it returns an error only for a message that was stopped
+// (core.MessageStopped): Claude's folder-trust prompt, on the pane or refusing
+// the retry (tmux.ErrClaudeTrustPromptAfterText), or a retry refused because
+// the session's Claude pane can't be confirmed. Every other outcome is a
+// warning.
 func verifyPromptConsumedAfterLaunch(
 	target sendRetryTarget,
 	message string,
@@ -120,14 +123,24 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		}
 		return nil
 	}
+	var retryErr error
 	if ownPasteMarker && capture.OK && send.ComposerHoldsPasteMarker(capture.Raw, tmux.StripANSI) {
 		// The composer holds our own collapsed paste marker: the body already
 		// arrived and only the Enter was lost. A bare Enter is the whole
 		// recovery — retyping the message would append a second copy of the
 		// prompt behind the marker and submit both.
-		_ = target.SendEnter()
+		retryErr = target.SendEnter()
 	} else {
-		_ = target.SendKeysAndEnter(message)
+		retryErr = target.SendKeysAndEnter(message)
+	}
+	// A refused retry submitted nothing, whatever the pane shows next. Any
+	// other send error is left to the poll.
+	if core.MessageStopped(retryErr) {
+		if tmux.StoppedAtClaudeTrustPrompt(retryErr) {
+			warnTrustPrompt(warn)
+			return tmux.ErrClaudeTrustPromptAfterText
+		}
+		return retryErr
 	}
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
 	case promptConsumed:

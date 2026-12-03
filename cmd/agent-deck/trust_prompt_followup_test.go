@@ -113,8 +113,9 @@ func TestLaunchRetry_SaysTheTrustPromptStoppedIt(t *testing.T) {
 	}
 }
 
-// Only the trust prompt makes the launch check fail. A message Claude took
-// is no error, and an outcome it can't confirm stays a warning, as before.
+// Only a stopped message makes the launch check fail: the trust prompt, or a
+// retry that was refused. A message Claude took is no error, and an outcome it
+// can't confirm stays a warning, as before.
 func TestLaunchRetry_OnlyTheTrustPromptStopsIt(t *testing.T) {
 	for name, pane := range map[string]string{
 		"taken":           paneConsumed,
