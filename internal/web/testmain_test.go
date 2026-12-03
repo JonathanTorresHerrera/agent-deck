@@ -12,6 +12,13 @@ import (
 // running under the active production profile and corrupting session data.
 // CRITICAL: Do not remove — see CLAUDE.md test isolation rules.
 func TestMain(m *testing.M) {
+	// Helper-process mode: the command-center ask handler runs
+	// os.Executable() (this test binary) as `session send`, so a test can make
+	// the binary answer like the real CLI. See fakeSendEnv in
+	// handlers_command_center_send_test.go.
+	if os.Getenv(fakeSendEnv) != "" {
+		runFakeSend()
+	}
 	os.Exit(runTestMain(m))
 }
 

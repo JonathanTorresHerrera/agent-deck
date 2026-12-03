@@ -5,6 +5,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
@@ -34,6 +35,9 @@ const (
 	// observed for a message that expects one. Delivery integrity cannot be
 	// confirmed either way, so this must never be reported as success.
 	promptUnknown
+	// promptAtTrustPrompt: Claude's folder-trust prompt is open. There is no
+	// composer until a person answers it, so neither waiting nor a retry helps.
+	promptAtTrustPrompt
 )
 
 // verifyPromptConsumedAfterLaunch observes whether claude actually consumed
@@ -53,15 +57,19 @@ const (
 //  3. Poll again for up to maxWait.
 //  4. If still unconsumed, emit a warning to `warn` and return.
 //
-// Never returns an error — this is best-effort verification layered on top
-// of the existing --no-wait contract.
+// This is best-effort verification layered on top of the existing --no-wait
+// contract, so it returns an error only for a message that was stopped
+// (core.MessageStopped): Claude's folder-trust prompt, on the pane or refusing
+// the retry (tmux.ErrClaudeTrustPromptAfterText), or a retry refused because
+// the session's Claude pane can't be confirmed. Every other outcome is a
+// warning.
 func verifyPromptConsumedAfterLaunch(
 	target sendRetryTarget,
 	message string,
 	maxWait, pollInterval time.Duration,
 	warn io.Writer,
-) {
-	verifyPromptConsumedAfterLaunchAttributed(target, message, false, maxWait, pollInterval, warn)
+) error {
+	return verifyPromptConsumedAfterLaunchAttributed(target, message, false, maxWait, pollInterval, warn)
 }
 
 // verifyPromptConsumedAfterLaunchAttributed is verifyPromptConsumedAfterLaunch
@@ -83,16 +91,19 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	ownPasteMarker bool,
 	maxWait, pollInterval time.Duration,
 	warn io.Writer,
-) {
+) error {
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
 	case promptConsumed:
-		return
+		return nil
 	case promptTruncated:
 		warnTruncated(warn)
-		return
+		return nil
 	case promptUnknown:
 		warnUnknown(warn)
-		return
+		return nil
+	case promptAtTrustPrompt:
+		warnTrustPrompt(warn)
+		return tmux.ErrClaudeTrustPromptAfterText
 	}
 	// The retry types the message and presses Enter, so it submits whatever
 	// the composer holds at that moment. If that is content agent-deck cannot
@@ -101,34 +112,53 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	// let the warning below surface the unconsumed prompt instead.
 	attrib := send.EnterAttribution{Message: message, OwnPasteMarker: ownPasteMarker}
 	capture := send.CaptureOutcome(target.CapturePaneFresh())
+	if capture.OK && tmux.ClaudeTrustPromptOpen(capture.Raw) {
+		// The check below would blame the composer.
+		warnTrustPrompt(warn)
+		return tmux.ErrClaudeTrustPromptAfterText
+	}
 	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
 		if warn != nil {
 			fmt.Fprintln(warn, "warning: launch prompt not consumed and the composer holds unattributable content; skipping the retry so nothing unauthored is submitted")
 		}
-		return
+		return nil
 	}
+	var retryErr error
 	if ownPasteMarker && capture.OK && send.ComposerHoldsPasteMarker(capture.Raw, tmux.StripANSI) {
 		// The composer holds our own collapsed paste marker: the body already
 		// arrived and only the Enter was lost. A bare Enter is the whole
 		// recovery — retyping the message would append a second copy of the
 		// prompt behind the marker and submit both.
-		_ = target.SendEnter()
+		retryErr = target.SendEnter()
 	} else {
-		_ = target.SendKeysAndEnter(message)
+		retryErr = target.SendKeysAndEnter(message)
+	}
+	// A refused retry submitted nothing, whatever the pane shows next. Any
+	// other send error is left to the poll.
+	if core.MessageStopped(retryErr) {
+		if tmux.StoppedAtClaudeTrustPrompt(retryErr) {
+			warnTrustPrompt(warn)
+			return tmux.ErrClaudeTrustPromptAfterText
+		}
+		return retryErr
 	}
 	switch pollPromptConsumed(target, message, maxWait, pollInterval) {
 	case promptConsumed:
-		return
+		return nil
 	case promptTruncated:
 		warnTruncated(warn)
-		return
+		return nil
 	case promptUnknown:
 		warnUnknown(warn)
-		return
+		return nil
+	case promptAtTrustPrompt:
+		warnTrustPrompt(warn)
+		return tmux.ErrClaudeTrustPromptAfterText
 	}
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt may not have been consumed by claude after retry; session may still be on the welcome screen")
 	}
+	return nil
 }
 
 // warnTruncated reports issue #2079's truncated-paste outcome: the composer
@@ -147,6 +177,13 @@ func warnTruncated(warn io.Writer) {
 func warnUnknown(warn io.Writer) {
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: composer appears clear but no paste marker was visible to confirm the message arrived intact")
+	}
+}
+
+// warnTrustPrompt reports that the folder-trust prompt is in the way.
+func warnTrustPrompt(warn io.Writer) {
+	if warn != nil {
+		fmt.Fprintln(warn, "warning: launch message not delivered: the session is at Claude's folder-trust prompt, and a person has to answer it")
 	}
 }
 
@@ -181,7 +218,8 @@ func warnUnknown(warn io.Writer) {
 // held as a candidate (render lag: the marker may not have painted yet) and
 // only classified promptUnknown if the budget expires without one ever
 // appearing; a pane that never even reaches the consumed shape times out as
-// promptNotConsumed, unchanged from before #2079.
+// promptNotConsumed, unchanged from before #2079. Claude's folder-trust prompt
+// ends the poll at once, as promptAtTrustPrompt.
 func pollPromptConsumed(target sendRetryTarget, message string, maxWait, pollInterval time.Duration) promptConsumeOutcome {
 	if pollInterval <= 0 {
 		pollInterval = 100 * time.Millisecond
@@ -191,6 +229,9 @@ func pollPromptConsumed(target sendRetryTarget, message string, maxWait, pollInt
 	sawConsumedWithoutMarker := false
 	for {
 		if raw, err := target.CapturePaneFresh(); err == nil {
+			if tmux.ClaudeTrustPromptOpen(raw) {
+				return promptAtTrustPrompt
+			}
 			content := tmux.StripANSI(raw)
 			if send.HasCurrentComposerPrompt(content) && !send.ComposerHasDraft(raw, tmux.StripANSI) {
 				if expectedBreaks == 0 {

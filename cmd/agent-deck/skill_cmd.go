@@ -44,7 +44,10 @@ func restartProjectSkillsSession(inst *session.Instance, jsonOutput, quietMode b
 	if session.IsClaudeCompatible(inst.Tool) {
 		time.Sleep(2 * time.Second)
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
-			_ = tmuxSess.SendKeysAndEnter("continue")
+			outcome.ContinueErr = tmuxSess.SendKeysAndEnter("continue")
+		}
+		if !jsonOutput {
+			outcome.warnContinue(os.Stderr)
 		}
 	}
 	return outcome
@@ -395,6 +398,8 @@ func handleSkillAttach(profile string, args []string) {
 	outcome := restartOutcomeFor(nil, false)
 	if *restart {
 		outcome = restartProjectSkillsSession(inst, *jsonOutput, quietMode)
+		// Runs after the result is printed.
+		defer journalTrustPromptStop(profile, inst.ID, outcome.ContinueErr)
 	}
 
 	if *jsonOutput {
@@ -488,6 +493,8 @@ func handleSkillDetach(profile string, args []string) {
 	outcome := restartOutcomeFor(nil, false)
 	if *restart {
 		outcome = restartProjectSkillsSession(inst, *jsonOutput, quietMode)
+		// Runs after the result is printed.
+		defer journalTrustPromptStop(profile, inst.ID, outcome.ContinueErr)
 	}
 
 	if *jsonOutput {

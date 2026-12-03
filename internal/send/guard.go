@@ -3,6 +3,8 @@ package send
 import (
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // IsComposerPlaceholder reports whether the visible composer text is Claude's
@@ -91,6 +93,10 @@ type ComposerGuardResult struct {
 	// Refused means the composer remains occupied or could not be captured.
 	// Callers must return without typing or pressing Enter.
 	Refused bool
+	// TrustPrompt means the refusal is Claude's folder-trust prompt, not a
+	// draft. Refused is set with it, and callers report
+	// tmux.ErrClaudeTrustPrompt.
+	TrustPrompt bool
 	// Legacy delivery metadata remains zero: operator input is preserved in
 	// place, never saved, cleared, or restored by automated delivery.
 	SavedDraft   string
@@ -160,6 +166,12 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 			// An unreadable pane cannot authorize input.
 			return ComposerGuardResult{Held: time.Since(start), Refused: true}
 		}
+		if tmux.ClaudeTrustPromptOpen(raw) {
+			// Holding cannot clear this. It comes first because the prompt's
+			// "❯ No, exit" row reads as a draft, and its "> No, exit" row as
+			// no composer at all.
+			return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
+		}
 		if composerProvenanceFree(raw, strip) {
 			return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 		}
@@ -179,6 +191,11 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 	// Reclassify one settled frame without modifying the composer.
 	time.Sleep(saveReconfirmDelay)
 	raw, err := t.CapturePaneFresh()
+	if err == nil && tmux.ClaudeTrustPromptOpen(raw) {
+		// The prompt can be up by now. Its "> No, exit" row would pass as no
+		// composer at all.
+		return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
+	}
 	if err == nil && composerProvenanceFree(raw, strip) {
 		return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 	}

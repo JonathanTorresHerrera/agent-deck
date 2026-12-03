@@ -58,6 +58,9 @@ type PromptGates struct {
 // return "starting" without re-capturing the pane when window_activity is flat,
 // even though the tool prompt is already on screen and the user can type.
 // When status is "starting", probe CapturePaneFresh directly for a tool prompt.
+//
+// Returns tmux.ErrClaudeTrustPrompt when it finds a Claude target at its
+// folder-trust prompt: no input box appears until that is answered.
 func WaitForAgentReady(target AgentReadyChecker, tool string, timeout time.Duration, gates PromptGates) error {
 	const pollInterval = 200 * time.Millisecond
 	if timeout <= 0 {
@@ -101,6 +104,11 @@ func WaitForAgentReady(target AgentReadyChecker, tool string, timeout time.Durat
 			// tool waiting for input. Start counting again.
 			startupPromptSeen = 0
 			readyCount = 0
+			if gates.ClaudeComposer {
+				if rawContent, captureErr := target.CapturePaneFresh(); captureErr == nil && tmux.ClaudeTrustPromptOpen(rawContent) {
+					return tmux.ErrClaudeTrustPrompt
+				}
+			}
 			continue
 		}
 
@@ -123,8 +131,13 @@ func WaitForAgentReady(target AgentReadyChecker, tool string, timeout time.Durat
 		alreadyReady := readyCount >= 10 && attempt >= 15
 		if (sawActive && (status == "waiting" || status == "idle")) || alreadyReady {
 			if gates.ClaudeComposer {
-				if rawContent, captureErr := target.CapturePaneFresh(); captureErr == nil && !HasCurrentComposerPrompt(tmux.StripANSI(rawContent)) {
-					continue
+				if rawContent, captureErr := target.CapturePaneFresh(); captureErr == nil {
+					if tmux.ClaudeTrustPromptOpen(rawContent) {
+						return tmux.ErrClaudeTrustPrompt
+					}
+					if !HasCurrentComposerPrompt(tmux.StripANSI(rawContent)) {
+						continue
+					}
 				}
 			}
 			if gates.CodexPrompt {
@@ -166,7 +179,8 @@ func paneShowsReadyPrompt(target AgentReadyChecker, tool string, gates PromptGat
 		return false
 	}
 	if gates.ClaudeComposer {
-		return HasCurrentComposerPrompt(content)
+		// The trust prompt's "❯ No, exit" row reads as a composer prompt.
+		return HasCurrentComposerPrompt(content) && !tmux.ClaudeTrustPromptOpen(content)
 	}
 	return tmux.NewPromptDetector(tool).HasPrompt(content)
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
@@ -61,9 +62,11 @@ func launchReplayAlive(inst *session.Instance) bool {
 // replayKeyedLaunch answers a launch retried with an idempotency key that an
 // earlier call already used: it prints that session (with its account) and
 // returns true. The same key for a different request (another fingerprint),
-// or for a session that is not running, exits with an error; an unused key
-// returns false and the launch proceeds. The caller holds the registration
-// lock, so a concurrent first call cannot insert in between.
+// or for a session that is not running, exits with an error. So does a launch
+// whose message was stopped (its row records that the message was not sent):
+// that error repeats the refusal and still names the session.
+// An unused key returns false and the launch proceeds. The caller holds the
+// registration lock, so a concurrent first call cannot insert in between.
 func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	storage, instances, _, err := loadSessionData(profile)
 	if err != nil {
@@ -105,6 +108,18 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	if existing.WorktreePath != "" {
 		data["worktree_path"] = existing.WorktreePath
 		data["worktree_branch"] = existing.WorktreeBranch
+	}
+	if existing.LaunchMessageStatus == session.LaunchMessageNotSent {
+		// Fail as the refused launch did (exitMessageNotSent): same code, same
+		// "started, message not sent", and the fields above, so that the caller
+		// finds the session. There is no "delivery": the prompt may have come up
+		// after the text was typed. The text never points to a new key, which
+		// would launch a twin.
+		data["started"] = true
+		data["message_sent"] = false
+		cause := fmt.Errorf("the session exists, but its launch message was stopped (by Claude's folder-trust prompt, or because its Claude pane could not be confirmed), and a retry does not send it. Check the session, answer the prompt if it is waiting, then use `agent-deck session send %s`", existing.ID)
+		out.ErrorWithData(core.MessageNotSentText(existing.ID, existing.Title, cause), ErrCodeDeliveryFailed, data)
+		os.Exit(1)
 	}
 	out.Success(fmt.Sprintf("Launch already done for idempotency key %s: %s", key, existing.Title), data)
 	return true

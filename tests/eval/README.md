@@ -131,7 +131,7 @@ func TestEval_MyTmuxCase(t *testing.T) {
 | Platform | your dev box | Ubuntu latest | Ubuntu latest |
 | Trigger | manual | every PR (paths-filtered) | every tag push |
 | Tags | you choose | `eval_smoke` | `eval_smoke eval_full` |
-| Timeout | your patience | 3m per `go test` | 6m per `go test` |
+| Timeout | your patience | 5m for `./tests/eval/...`, 3m for `internal/ui` | 6m per `go test` |
 | `-race` | opt-in | always on | always on |
 | macOS | works | n/a | n/a |
 

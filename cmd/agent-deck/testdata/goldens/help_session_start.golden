@@ -2,6 +2,11 @@ Usage: agent-deck session start <id|title> [options]
 
 Start a session's tmux process.
 
+A refused initial message leaves the session started: Claude's folder-trust
+prompt refuses it, and so does a Claude pane that tmux can't confirm. The
+command then says "started, message not sent" and exits 1 (with --json,
+"message_sent" is false).
+
 Options:
 
 Examples:

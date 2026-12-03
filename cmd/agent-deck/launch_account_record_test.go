@@ -4,11 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01. The deck daemon's environment carried
@@ -315,6 +318,230 @@ func TestLaunchIdempotencyKeyIsValidated(t *testing.T) {
 	if n := len(launchedSessions(t)); n != 0 {
 		t.Fatalf("rows after an invalid key = %d, want 0", n)
 	}
+}
+
+// savedKeyedLaunch saves the row that a keyed launch with a message leaves
+// behind, with its session alive, and returns the arguments of its retry.
+func savedKeyedLaunch(t *testing.T) (home string, inst *session.Instance, retry []string) {
+	t.Helper()
+	home, _ = launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inst = session.NewInstanceWithTool("refused launch", project, "claude")
+	inst.Status = session.StatusRunning
+	inst.LaunchIdempotencyKey = "refused-launch-1"
+	inst.ClaudeSessionID = "91fd7978-1a2b-3c4d-5e6f-7a8b9c0d1e2f"
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storage.Close() }()
+	if err := storage.SaveWithGroups([]*session.Instance{inst}, nil); err != nil {
+		t.Fatal(err)
+	}
+	markLaunchedSessionsAlive(t, home)
+	return home, inst, []string{"launch", project, "-t", "refused launch", "-c", "claude", "--no-parent", "--no-wait",
+		"-m", "run the tests", "--idempotency-key", "refused-launch-1"}
+}
+
+// recordMessageNotSent writes what a launch that Claude's folder-trust prompt
+// refused records in its row. It writes the stored key and value directly:
+// rows saved by one version are read by the next.
+func recordMessageNotSent(t *testing.T, id string) {
+	t.Helper()
+	storage, err := session.NewStorageWithProfile("ch_support_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storage.Close() }()
+	if err := storage.GetDB().WriteToolDataExtra(id, "launch_message_status", json.RawMessage(`"not_sent"`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A launch that Claude's folder-trust prompt refused keeps its session, says
+// "started, message not sent" and exits 1. agent-deck-mcp retries launches with
+// the same key, and that retry reported the launch as done, so the caller took
+// the message as delivered. It must fail as the launch did, still naming the
+// session, and must not point to a new key: that launches a twin.
+func TestLaunchIdempotencyKeyReplayOfARefusedLaunchFails(t *testing.T) {
+	home, inst, retry := savedKeyedLaunch(t)
+	recordMessageNotSent(t, inst.ID)
+
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil, append(retry, "--json")...)
+	if code != 1 {
+		t.Fatalf("retry exit %d, want 1 like the refused launch\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	got := launchJSON(t, stdout)
+	if got["success"] != false || got["replayed"] != true || got["code"] != ErrCodeDeliveryFailed ||
+		got["started"] != true || got["message_sent"] != false {
+		t.Errorf("retry = %v; want a failed replay with code %s, started true and message_sent false", got, ErrCodeDeliveryFailed)
+	}
+	if got["session_id"] != inst.ID || got["claude_session_id"] != inst.ClaudeSessionID {
+		t.Errorf("retry names session %v (Claude session %v), want %s (%s)", got["session_id"], got["claude_session_id"], inst.ID, inst.ClaudeSessionID)
+	}
+	text, _ := got["error"].(string)
+	for _, want := range []string{"started, message not sent", "folder-trust prompt"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("error %q does not say %q", text, want)
+		}
+	}
+	if strings.Contains(text, "key") {
+		t.Errorf("error %q mentions the key, which could lead to a second launch", text)
+	}
+
+	_, stderr, code = runAgentDeckEnv(t, home, "", nil, retry...)
+	if code != 1 || !strings.Contains(stderr, "started, message not sent") {
+		t.Errorf("text retry: exit %d, stderr %q; want 1 and \"started, message not sent\"", code, stderr)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// Keyed launches made before that record existed have none, and neither does
+// a launch whose message was sent. Their retries still replay as a success.
+func TestLaunchIdempotencyKeyReplayWithoutARecordStillSucceeds(t *testing.T) {
+	home, inst, retry := savedKeyedLaunch(t)
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil, append(retry, "--json")...)
+	if code != 0 {
+		t.Fatalf("retry exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if got := launchJSON(t, stdout); got["success"] != true || got["replayed"] != true || got["session_id"] != inst.ID {
+		t.Errorf("retry = %v, want a successful replay of %s", got, inst.ID)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// keyedStopGateEnv names the folder that TestKeyedLaunchStopHelperProcess
+// signals and waits on. keyedStopArgsEnv carries its launch arguments, joined
+// by \x1f.
+const (
+	keyedStopGateEnv = "AGENT_DECK_KEYED_STOP_GATE"
+	keyedStopArgsEnv = "AGENT_DECK_KEYED_STOP_ARGS"
+)
+
+// A launch whose message was stopped still waits for Claude's session ID and
+// saves its session again before it exits, and agent-deck-mcp can retry in
+// that time. The retry must fail as the launch will, not replay it as done.
+func TestLaunchIdempotencyKeyRetryBeforeARefusedLaunchEnds(t *testing.T) {
+	home, _ := launchAccountFixture(t)
+	project := filepath.Join(home, "proj")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"launch", project, "-t", "refused early", "-c", "claude", "--no-parent",
+		"-m", "run the tests", "--json", "--idempotency-key", "refused-early-1"}
+
+	gate := t.TempDir()
+	stopped, release := filepath.Join(gate, "stopped"), filepath.Join(gate, "release")
+	// A file, not a buffer: it can be read while the launch still runs.
+	firstOut, err := os.Create(filepath.Join(gate, "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = firstOut.Close() }()
+	output := func() string {
+		out, _ := os.ReadFile(firstOut.Name())
+		return string(out)
+	}
+	first := exec.Command(os.Args[0], "-test.run=^TestKeyedLaunchStopHelperProcess$")
+	first.Env = append(agentDeckTestEnv(home, nil),
+		// TestMain keeps this HOME and XDG instead of making new ones.
+		"AGENT_DECK_TASK6_HELPER_PROCESS=1",
+		keyedStopGateEnv+"="+gate,
+		keyedStopArgsEnv+"="+strings.Join(args[1:], "\x1f"))
+	first.Stdout, first.Stderr = firstOut, firstOut
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = first.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0o600)
+		select {
+		case <-exited:
+		case <-time.After(30 * time.Second):
+			_ = first.Process.Kill()
+			<-exited
+		}
+	})
+
+	deadline := time.After(60 * time.Second)
+	for {
+		if _, err := os.Stat(stopped); err == nil {
+			break
+		}
+		select {
+		case <-exited:
+			t.Fatalf("the first launch ended before its message was stopped:\n%s", output())
+		case <-deadline:
+			t.Fatalf("the first launch never stopped its message:\n%s", output())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	markLaunchedSessionsAlive(t, home)
+	stdout, stderr, code := runAgentDeckEnv(t, home, "", nil, args...)
+	if code != 1 {
+		t.Fatalf("a retry while the refused launch finishes: exit %d, want 1\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if got := launchJSON(t, stdout); got["success"] != false || got["replayed"] != true ||
+		got["code"] != ErrCodeDeliveryFailed || got["message_sent"] != false {
+		t.Errorf("retry = %v; want a failed replay with code %s and message_sent false", got, ErrCodeDeliveryFailed)
+	}
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the first launch did not end:\n%s", output())
+	}
+	if code := first.ProcessState.ExitCode(); code != 1 {
+		t.Errorf("the first launch: exit %d, want 1 (started, message not sent):\n%s", code, output())
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// TestKeyedLaunchStopHelperProcess is the first launch of
+// TestLaunchIdempotencyKeyRetryBeforeARefusedLaunchEnds, in its own process
+// because a refused launch ends with os.Exit. Its message is stopped the way
+// Claude's folder-trust prompt stops it, and it waits there until the test
+// has retried.
+func TestKeyedLaunchStopHelperProcess(t *testing.T) {
+	gate := os.Getenv(keyedStopGateEnv)
+	if gate == "" {
+		return
+	}
+	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	launchStartWithMessage = func(inst *session.Instance, _ string) error {
+		if err := inst.Start(); err != nil {
+			return err
+		}
+		return tmux.ErrClaudeTrustPrompt
+	}
+	afterLaunchMessageStopped = func() {
+		if err := os.WriteFile(filepath.Join(gate, "stopped"), nil, 0o600); err != nil {
+			return
+		}
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(gate, "release")); err == nil {
+				return
+			}
+		}
+	}
+	handleLaunch("ch_support_test", strings.Split(os.Getenv(keyedStopArgsEnv), "\x1f"))
 }
 
 func firstAccount(sessions []*session.Instance) string {

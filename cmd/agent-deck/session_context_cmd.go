@@ -252,6 +252,7 @@ func handleSessionContext(profile string, args []string) {
 
 	if *verifyLive {
 		os.Exit(runContextVerify(out, view, contextLivePane(inst), contextVerifyOptions{
+			SessionID: inst.ID,
 			Yes:       *verifyYes,
 			Timeout:   *verifyTimeout,
 			ReadyWait: *verifyReadyWait,

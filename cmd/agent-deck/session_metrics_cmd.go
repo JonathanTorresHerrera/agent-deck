@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // journalWindow is one read of the profile's journal for [since, until).
@@ -238,11 +240,19 @@ func journalSendOutcome(delivery string, sendErr error) string {
 // acceptance. Computed once, right after performSend returns, so the moved
 // journal write (recordSendEvent, run after the verdict) still measures the
 // real send latency rather than however long the verdict took to print.
+// stopped_by names what stopped a message with nothing wrong with its session:
+// Claude's folder-trust prompt, or a Claude pane that could not be confirmed.
 func sendEventDetail(res sendDeliveryResult, sendErr error, sentAt time.Time) map[string]any {
 	outcome := journalSendOutcome(res.delivery, sendErr)
 	detail := map[string]any{"outcome": outcome, "delivery": res.delivery, "transport": res.transport}
 	if outcome == health.SendConfirmed {
 		detail["ack_ms"] = health.Milliseconds(time.Since(sentAt))
+	}
+	switch {
+	case tmux.StoppedAtClaudeTrustPrompt(sendErr):
+		detail["stopped_by"] = reasonTrustPrompt
+	case errors.Is(sendErr, tmux.ErrAgentPaneUnconfirmed):
+		detail["stopped_by"] = reasonAgentPaneUnconfirmed
 	}
 	return detail
 }
