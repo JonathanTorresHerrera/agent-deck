@@ -204,7 +204,7 @@ func TestCLISessionSetAccountOtherToolsKeepThePlainField(t *testing.T) {
 	home, _, _ := setAccountCLIHome(t)
 	project := filepath.Join(home, "src", "set-acct-other")
 	require.NoError(t, os.MkdirAll(project, 0o755))
-	stdout, stderr, code := runAgentDeck(t, home, "add", "-t", "set-acct-other", "-c", "gemini", "--no-parent", "--json", project)
+	stdout, stderr, code := runAgentDeck(t, home, "add", "-t", "set-acct-other", "-c", "shell", "--no-parent", "--json", project)
 	require.Zero(t, code, "stdout=%s stderr=%s", stdout, stderr)
 	var added map[string]any
 	require.NoError(t, json.Unmarshal([]byte(stdout), &added), "stdout=%s stderr=%s", stdout, stderr)

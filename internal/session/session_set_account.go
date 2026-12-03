@@ -92,11 +92,11 @@ type SetAccountResult struct {
 //     running one is refused with ErrSwitchSourceRunning. The executor
 //     writes the receipt.
 //
-// A refusal changes nothing. A non-nil result means storage holds the new
-// account (or already did: NoOp); an error that comes with one says what
-// failed after that commit, such as writing the receipt. Without a result,
-// the error carries the receipt (SwitchAttemptID) and, when the switch ran,
-// its progress (HarnessSwitchProgressFor).
+// An error means nothing changed: the result is nil, and the error carries
+// the receipt (SwitchAttemptID) and, when the switch ran, its progress
+// (HarnessSwitchProgressFor). A result means storage holds the new account
+// (or already did: NoOp). Anything that fails after that commit, such as
+// writing the receipt, is one of its Warnings.
 //
 //	func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error)
 func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error) {
@@ -143,7 +143,7 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 		RequireStopped:     true,
 		ArchiveDestination: opts.ArchiveDestination,
 	})
-	if result == nil || !result.Committed || (err != nil && !result.AccountCommitted) {
+	if result == nil || !result.Committed || !result.AccountCommitted {
 		if err == nil {
 			err = fmt.Errorf("the switch of session %s did not commit account %q", inst.ID, account)
 		}
@@ -162,9 +162,13 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 	if result.Progress != nil {
 		out.OperationID = result.Progress.OperationID
 	}
-	// A non-nil err here failed after storage took the new account: the
-	// journal acknowledgement, or the receipt.
-	return out, err
+	if err != nil {
+		// It failed after storage took the new account, with the conversation
+		// already in place: the journal acknowledgement or the receipt. The
+		// move is done, so it is not reported as a failure.
+		out.Warnings = append(out.Warnings, "the account moved, but: "+err.Error())
+	}
+	return out, nil
 }
 
 // setAccountDecision is what SetAccount does with a request, decided under
@@ -240,8 +244,11 @@ func commitSetAccountRecordOnly(inst *Instance, account string, decision setAcco
 	out := &SetAccountResult{OldAccount: oldAccount, NewAccount: inst.Account, RecordOnly: true, Proof: decision.proof.String(),
 		AccountCommitted: result.AccountCommitted, Destination: decision.transcriptPath, AttemptID: attempt.ID,
 		Conversation: result.Conversation}
-	// An error here is the receipt's own: the record has changed.
-	return out, attempt.Finish("success", "record_repair", nil)
+	if err := attempt.Finish("success", "record_repair", nil); err != nil {
+		// The record has changed; only its receipt is missing.
+		out.Warnings = append(out.Warnings, "the account moved, but: "+err.Error())
+	}
+	return out, nil
 }
 
 // blankClaudeRecordUndecided reports whether inst is a Claude session whose

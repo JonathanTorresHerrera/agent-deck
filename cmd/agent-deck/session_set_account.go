@@ -20,20 +20,23 @@ const ErrCodeSessionRunning = "SESSION_RUNNING"
 // the instance list: session.SetAccount commits to storage itself, either the
 // record alone when that provably loses nothing, or through the real switch,
 // which moves a stopped session's conversation and refuses a running one.
-// Nothing changes when it fails. It prints the outcome and returns the exit
-// code.
+// Nothing changes when it fails (a non-zero exit); a step that fails after
+// the account moved, such as writing its receipt, is a warning. It prints the
+// outcome and returns the exit code.
 func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.Instance, account string, archiveDestination bool) int {
 	cfg, cfgErr := session.LoadUserConfig()
 	if cfgErr != nil {
-		out.ErrorWithData(fmt.Sprintf("load the account configuration: %v", cfgErr), ErrCodeInvalidOperation, map[string]interface{}{
-			"id": inst.ID, "title": inst.Title, "field": session.FieldAccount, "account_committed": false,
-		})
-		return 1
+		// The account the session already has is still a no-op; any other
+		// request fails on the missing configuration.
+		cfg = nil
 	}
 	oldAccount := inst.Account
 	result, err := session.SetAccount(cfg, inst, account, session.SetAccountOptions{Storage: storage, ArchiveDestination: archiveDestination})
 	if err != nil {
 		code, message := ErrCodeInvalidOperation, err.Error()
+		if cfgErr != nil {
+			message = fmt.Sprintf("load the account configuration: %v (%s)", cfgErr, message)
+		}
 		switch {
 		case errors.Is(err, session.ErrSwitchSourceRunning):
 			code = ErrCodeSessionRunning
@@ -54,27 +57,13 @@ func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.
 			data["record_only"] = progress.RecordOnly
 			data["transcript_installed"] = progress.TranscriptInstalled
 		}
-		if result != nil {
-			// Storage took the new account; what failed came after that.
-			message = fmt.Sprintf("account set to %q, but: %s", result.NewAccount, message)
-			data["account_committed"] = result.AccountCommitted
-			data["record_only"] = result.RecordOnly
-			data["transcript_installed"] = result.TranscriptInstalled
-			data["destination"] = result.Destination
-			if result.AttemptID != "" {
-				data["attempt_id"] = result.AttemptID
-			}
-			if result.OperationID != "" {
-				data["operation_id"] = result.OperationID
-			}
-		}
 		out.ErrorWithData(message, code, data)
 		return 1
 	}
 	for _, warning := range result.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 	}
-	out.Success(setAccountSummary(result), map[string]interface{}{
+	data := map[string]interface{}{
 		"success":              true,
 		"id":                   inst.ID,
 		"title":                inst.Title,
@@ -90,7 +79,11 @@ func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.
 		"destination_archived": result.DestinationArchived,
 		"attempt_id":           result.AttemptID,
 		"operation_id":         result.OperationID,
-	})
+	}
+	if len(result.Warnings) > 0 {
+		data["warnings"] = result.Warnings
+	}
+	out.Success(setAccountSummary(result), data)
 	return 0
 }
 
