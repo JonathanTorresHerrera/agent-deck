@@ -20,9 +20,11 @@ const ErrCodeSessionRunning = "SESSION_RUNNING"
 // the instance list: session.SetAccount commits to storage itself, either the
 // record alone when that provably loses nothing, or through the real switch,
 // which moves a stopped session's conversation and refuses a running one.
-// Nothing changes when it fails (a non-zero exit); a step that fails after
-// the account moved, such as writing its receipt, is a warning. It prints the
-// outcome and returns the exit code.
+// When it fails (a non-zero exit) the account has not moved; a switch that
+// copied the conversation into the target account before it failed says so
+// in a warning. A step that fails after the account moved, such as writing
+// its receipt, is a warning too. It prints the outcome and returns the exit
+// code.
 func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.Instance, account string, archiveDestination bool) int {
 	cfg, cfgErr := session.LoadUserConfig()
 	if cfgErr != nil {
@@ -49,11 +51,15 @@ func setAccountBySwitch(out *CLIOutput, storage *session.Storage, inst *session.
 			"attempt_id": session.SwitchAttemptID(err), "account_committed": false,
 			"record_only": false, "transcript_installed": false,
 		}
-		if progress := session.HarnessSwitchProgressFor(nil, err); progress != nil {
+		progress := session.HarnessSwitchProgressFor(nil, err)
+		if progress != nil {
 			data["operation_id"] = progress.OperationID
 			data["account_committed"] = progress.AccountCommitted
 			data["record_only"] = progress.RecordOnly
 			data["transcript_installed"] = progress.TranscriptInstalled
+		}
+		if warning := setAccountInstalledCopyWarning(progress, account, oldAccount); warning != "" {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 		}
 		out.ErrorWithData(message, code, data)
 		return 1
@@ -98,4 +104,15 @@ func setAccountSummary(result *session.SetAccountResult) string {
 	default:
 		return head + "; no conversation to copy"
 	}
+}
+
+// setAccountInstalledCopyWarning is the warning for a failed switch that had
+// already installed the conversation in the target account: that copy stays
+// (the install only adds to or archives the target's copy), and the session
+// still uses its old account. It is empty otherwise.
+func setAccountInstalledCopyWarning(progress *session.HarnessSwitchProgress, account, oldAccount string) string {
+	if progress == nil || !progress.TranscriptInstalled || progress.AccountCommitted {
+		return ""
+	}
+	return fmt.Sprintf("the conversation was copied into account %q before the switch failed (attempt %s); the session still uses account %q", account, progress.AttemptID, oldAccount)
 }

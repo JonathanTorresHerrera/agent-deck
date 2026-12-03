@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,6 +115,69 @@ config_dir = "{home}/codex-b"
 	require.NoError(t, err, "the rollout is installed in the target's home")
 	require.Zero(t, f.stops, "session set never stops a session")
 	require.Zero(t, f.starts, "session set never starts a session")
+}
+
+// A same-account request is a no-op only while storage still holds that
+// account: another process may have moved the record since this copy of the
+// session was loaded.
+func TestSessionSetAccount_NoOpChecksTheStoredRecord(t *testing.T) {
+	f := newSetAccountFixture(t, `[profiles.acct-alias.claude]
+config_dir = "{home}/accounts/acct-a"
+`)
+	f.write(t, "acct-a", setAccountTurn("first", "03:00:00"))
+	stale := f.session(t, "noop-stale", "acct-a", "")
+	current := f.session(t, "noop-stale", "acct-a", "")
+	moved, err := SetAccount(f.cfg, current, "acct-alias", SetAccountOptions{Storage: f.storage})
+	require.NoError(t, err)
+	require.Equal(t, "same_config_dir", moved.Proof)
+	require.Equal(t, "acct-alias", recordOnlyStoredRow(t, f.storage, current.ID).Account)
+
+	_, err = SetAccount(f.cfg, stale, "acct-a", SetAccountOptions{Storage: f.storage})
+	require.ErrorIs(t, err, ErrStaleSessionRecord, "storage holds acct-alias now")
+	require.Equal(t, "acct-alias", recordOnlyStoredRow(t, f.storage, current.ID).Account)
+
+	result, err := SetAccount(f.cfg, current, "acct-alias", SetAccountOptions{Storage: f.storage})
+	require.NoError(t, err)
+	require.True(t, result.NoOp)
+	require.Empty(t, result.AttemptID, "a no-op writes no receipt")
+}
+
+// A switch that fails after installing the conversation leaves that copy in
+// the target account and the record on the old one. The error's progress
+// says so, and the same request run again records the move without copying.
+func TestSessionSetAccount_FailureAfterInstallKeepsTheCopy(t *testing.T) {
+	f := newSetAccountFixture(t, "")
+	first, second := setAccountTurn("first", "03:00:00"), setAccountTurn("second", "03:01:00")
+	f.write(t, "acct-a", first, second)
+	f.write(t, "acct-b", first)
+	inst := f.session(t, "fail-after-install", "acct-a", "")
+
+	original := harnessSwitchJournalWrite
+	t.Cleanup(func() { harnessSwitchJournalWrite = original })
+	harnessSwitchJournalWrite = func(path string, j *switchJournal) error {
+		if j.State == switchCommitted {
+			return fmt.Errorf("the committed journal write fails in this test")
+		}
+		return original(path, j)
+	}
+	_, err := SetAccount(f.cfg, inst, "acct-b", SetAccountOptions{Storage: f.storage})
+	require.Error(t, err)
+	progress := HarnessSwitchProgressFor(nil, err)
+	require.NotNil(t, progress)
+	require.True(t, progress.TranscriptInstalled, "the copy was installed before the failure")
+	require.False(t, progress.AccountCommitted)
+	require.Equal(t, "acct-a", inst.Account)
+	require.Equal(t, "acct-a", recordOnlyStoredRow(t, f.storage, inst.ID).Account)
+	installed, err := os.ReadFile(f.copyIn("acct-b"))
+	require.NoError(t, err)
+	require.Equal(t, first+second, string(installed), "the target keeps the installed copy")
+
+	harnessSwitchJournalWrite = original
+	result, err := SetAccount(f.cfg, inst, "acct-b", SetAccountOptions{Storage: f.storage})
+	require.NoError(t, err)
+	require.True(t, result.RecordOnly, "nothing is copied again")
+	require.Equal(t, "verified_superset", result.Proof)
+	require.Equal(t, "acct-b", recordOnlyStoredRow(t, f.storage, inst.ID).Account)
 }
 
 // session saves and returns a stopped Claude session on account ("" blank).
@@ -257,28 +321,35 @@ func TestSessionSetAccount_WaitsForTheSwitchLock(t *testing.T) {
 	f.running = true
 	f.write(t, "acct-a", setAccountTurn("first", "03:00:00"))
 	inst := f.session(t, "set-waits", "acct-a", "")
-	lock, err := AcquireSwitchSourceLock(inst.ID)
-	require.NoError(t, err)
+	// Cleanups run last-in first-out: the call's releases the lock and joins
+	// it, then the seam is restored.
+	attempted := make(chan struct{})
+	var once sync.Once
+	prevAcquire := setAccountAcquireSourceLock
+	setAccountAcquireSourceLock = func(id string) (*ConfigFileLock, error) {
+		once.Do(func() { close(attempted) })
+		return prevAcquire(id)
+	}
+	t.Cleanup(func() { setAccountAcquireSourceLock = prevAcquire })
+	release := holdSwitchLock(t, inst.ID)
 
-	done := make(chan error, 1)
-	go func() {
+	call := goSwitchLockCall(t, release, func() error {
 		_, err := SetAccount(f.cfg, inst, "acct-b", SetAccountOptions{Storage: f.storage})
-		done <- err
-	}()
+		return err
+	})
 	select {
-	case err := <-done:
-		lock.Release()
-		t.Fatalf("SetAccount returned while another holder had the switch lock: %v", err)
+	case <-attempted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetAccount never asked for the switch lock")
+	}
+	select {
+	case <-call.finished:
+		t.Fatalf("SetAccount returned while another holder had the switch lock: %v", call.err)
 	case <-time.After(300 * time.Millisecond):
 	}
 	require.Empty(t, setAccountReceipts(t, f.home), "nothing is decided while the lock is held")
-	lock.Release()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, ErrSwitchSourceRunning)
-	case <-time.After(30 * time.Second):
-		t.Fatal("SetAccount did not finish after the lock was released")
-	}
+	release()
+	require.ErrorIs(t, call.result(t), ErrSwitchSourceRunning)
 	require.Equal(t, "acct-a", recordOnlyStoredRow(t, f.storage, inst.ID).Account)
 }
 
@@ -479,6 +550,14 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 				return f.session(t, "blank-pane", "", "")
 			},
 			want: want{account: "", errContains: []string{"runs on config dir"}},
+		},
+		"a blank record whose running pane does not say where it runs": {
+			target: "acct-a", running: true,
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", first)
+				return f.session(t, "blank-silent-pane", "", "")
+			},
+			want: want{err: ErrSwitchSourceRunning, account: "", errContains: []string{"does not show which config dir"}},
 		},
 		"two accounts with one config dir, while the session runs": {
 			extra: "[profiles.acct-alias.claude]\nconfig_dir = \"{home}/accounts/acct-a\"\n", target: "acct-alias", running: true,

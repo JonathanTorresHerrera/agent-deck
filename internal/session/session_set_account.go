@@ -75,6 +75,10 @@ type SetAccountResult struct {
 	Warnings            []string
 }
 
+// setAccountAcquireSourceLock takes the switch source lock for SetAccount;
+// tests replace it to see when SetAccount starts to wait for the lock.
+var setAccountAcquireSourceLock = AcquireSwitchSourceLock
+
 // SetAccount gives inst, a Claude- or Codex-compatible session, the named
 // account ("" is the inherited default).
 //
@@ -98,11 +102,15 @@ type SetAccountResult struct {
 //     running one is refused with ErrSwitchSourceRunning. The executor
 //     writes the receipt.
 //
-// An error means nothing changed: the result is nil, and the error carries
-// the receipt (SwitchAttemptID) and, when the switch ran, its progress
-// (HarnessSwitchProgressFor). A result means storage holds the new account
-// (or already did: NoOp). Anything that fails after that commit, such as
-// writing the receipt, is one of its Warnings.
+// An error means the account did not move: the result is nil, and the error
+// carries the receipt (SwitchAttemptID) and, when the switch ran, its
+// progress (HarnessSwitchProgressFor). A switch that fails after installing
+// the conversation in the target account leaves that copy there (progress
+// TranscriptInstalled): the install only adds to or archives the target's
+// copy, and the record still names the old account. A result means storage
+// holds the new account (or already did: NoOp, checked against storage under
+// the lock). Anything that fails after that commit, such as writing the
+// receipt, is one of its Warnings.
 //
 //	func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error)
 func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error) {
@@ -118,6 +126,16 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 	account = strings.TrimSpace(account)
 	oldAccount := inst.Account
 	if account == strings.TrimSpace(oldAccount) {
+		// Another process may have moved the record since inst was loaded:
+		// the request is a no-op only while storage still holds the account.
+		lock, err := setAccountAcquireSourceLock(inst.ID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
+		}
+		defer lock.Release()
+		if err := inst.checkStoredRecordUnchanged(); err != nil {
+			return nil, err
+		}
 		return &SetAccountResult{OldAccount: oldAccount, NewAccount: oldAccount, NoOp: true}, nil
 	}
 	target := SwitchPreviewTarget{Harness: inst.Tool, Account: account}
@@ -126,7 +144,7 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 	if cfg == nil {
 		return nil, attempt.Finish("failed", "preflight", fmt.Errorf("the account configuration is unavailable"))
 	}
-	lock, err := AcquireSwitchSourceLock(inst.ID)
+	lock, err := setAccountAcquireSourceLock(inst.ID)
 	if err != nil {
 		return nil, attempt.Finish("failed", "preflight", fmt.Errorf("%w: %v", ErrSwitchBusy, err))
 	}
@@ -288,9 +306,10 @@ func blankClaudeRecordUndecided(cfg *UserConfig, inst *Instance) bool {
 // session whose record names none (blankClaudeRecordUndecided). Recording the
 // account the session already runs under copies nothing (blank_record). That
 // holds only while no other account holds its exact transcript, and neither
-// Claude's hook nor a running pane shows that it writes somewhere else.
-// Anything else is refused: the record would name an account whose copy may
-// be stale or missing, under a receipt that looks clean.
+// Claude's hook nor a running pane shows that it writes somewhere else; a
+// running session's pane must also show that it runs on the target's config
+// dir. Anything else is refused: the record would name an account whose copy
+// may be stale or missing, under a receipt that looks clean.
 func blankRecordDecision(cfg *UserConfig, inst *Instance, preview *SwitchPreview) (setAccountDecision, error) {
 	target := preview.TargetAccount
 	targetDir := cleanConfigDir(preview.TargetAccountDir)
@@ -353,12 +372,18 @@ func blankRecordDecision(cfg *UserConfig, inst *Instance, preview *SwitchPreview
 		}
 	}
 	if nativeSwitchRunning(inst) {
-		if paneDir, ok := nativeSwitchPaneConfigDir(inst); ok {
-			paneDir = cleanConfigDir(paneDir)
-			if !sameConfigDir(paneDir, targetDir) && !sameConfigDir(filepath.Join(paneDir, "projects"), filepath.Join(targetDir, "projects")) {
-				return setAccountDecision{}, fmt.Errorf("session %s runs on config dir %s (its pane's CLAUDE_CONFIG_DIR), not on account %s's %s; record the account it runs under. Nothing was changed",
-					inst.ID, paneDir, target, targetDir)
-			}
+		// The checks above only rule other copies out. The pane is the one
+		// positive evidence of where a running session writes, as for a
+		// verified superset (runsOnRepairTarget).
+		paneDir, ok := nativeSwitchPaneConfigDir(inst)
+		if !ok {
+			return setAccountDecision{}, fmt.Errorf("%w: session %s runs and its pane does not show which config dir it runs on, so it can't be shown to write under account %s; stop it and run this again. Nothing was changed",
+				ErrSwitchSourceRunning, inst.ID, target)
+		}
+		paneDir = cleanConfigDir(paneDir)
+		if !sameConfigDir(paneDir, targetDir) && !sameConfigDir(filepath.Join(paneDir, "projects"), filepath.Join(targetDir, "projects")) {
+			return setAccountDecision{}, fmt.Errorf("session %s runs on config dir %s (its pane's CLAUDE_CONFIG_DIR), not on account %s's %s; record the account it runs under. Nothing was changed",
+				inst.ID, paneDir, target, targetDir)
 		}
 	}
 	return setAccountDecision{proof: ProofBlankRecord, transcriptPath: transcriptPath}, nil
