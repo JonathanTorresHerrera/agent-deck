@@ -1169,6 +1169,9 @@ func codexSnapshotPreResume(dst string) (string, error) {
 			return "", fmt.Errorf("reserve Codex rollout backup: %w", err)
 		}
 		if err := f.Close(); err != nil {
+			// The reservation holds no data yet and no backup path is
+			// returned: remove it rather than leave an empty file.
+			_ = os.Remove(backup)
 			return "", err
 		}
 		if err := copyFileVerified(dst, backup); err != nil {
