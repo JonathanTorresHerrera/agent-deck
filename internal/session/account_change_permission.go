@@ -130,13 +130,18 @@ func AcquireSwitchSourceLock(id string) (*ConfigFileLock, error) {
 
 // CommitRecordOnlyAccountChange moves inst's account in storage without
 // copying a conversation, through the scoped compare-and-swap a native switch
-// commits with: it binds inst's current identity and writes only the account
-// and, for a Claude session, transcriptPath as its transcript path ("" clears
-// it). proof says why nothing is lost; only ProofSameConfigDir,
-// ProofBlankRecord and ProofVerifiedSuperset are accepted, and storage trusts
-// the caller to have verified it under AcquireSwitchSourceLock. On success
-// inst names the new account, and the result reports RecordOnly and
-// AccountCommitted.
+// commits with: it binds inst's current identity (another writer's change to
+// it refuses the commit) and writes only the account and, for a Claude session
+// when transcriptPath is not empty, transcriptPath as its recorded transcript
+// path; "" leaves that path as it is. With ProofVerifiedSuperset, pass the new
+// account's copy, so the record does not name the old one (see
+// claudeTranscriptElsewhere).
+//
+// proof says why nothing is lost; only ProofSameConfigDir, ProofBlankRecord
+// and ProofVerifiedSuperset are accepted, and storage trusts the caller to
+// have verified it under AcquireSwitchSourceLock. On success inst names the
+// new account, and the result reports RecordOnly and AccountCommitted. It
+// writes no switch receipt.
 //
 //	func (s *Storage) CommitRecordOnlyAccountChange(inst *Instance, account string, proof AccountChangeProof, transcriptPath string) (*HarnessSwitchResult, error)
 func (s *Storage) CommitRecordOnlyAccountChange(inst *Instance, account string, proof AccountChangeProof, transcriptPath string) (*HarnessSwitchResult, error) {
@@ -155,8 +160,8 @@ func (s *Storage) CommitRecordOnlyAccountChange(inst *Instance, account string, 
 	result := nativeHarnessSwitchResult(&HarnessSwitchResult{OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: inst.Account, NewAccount: target.Account,
 		Continuity: "native", Conversation: "record repaired, nothing copied", Committed: true, RecordOnly: true}, source, target)
 	result.transcriptProof = proof
-	if IsClaudeCompatible(inst.Tool) {
-		result.transcriptPath, result.transcriptPathSet = cleanJournalTranscript(transcriptPath), true
+	if path := cleanJournalTranscript(transcriptPath); path != "" && IsClaudeCompatible(inst.Tool) {
+		result.transcriptPath, result.transcriptPathSet = path, true
 	}
 	if err := s.CommitNativeHarnessSwitch(inst, result); err != nil {
 		return nil, fmt.Errorf("record-only account change for %s: %w", inst.ID, err)
