@@ -31,9 +31,17 @@ func (h *Home) providerCounts() []providerCount {
 			continue
 		}
 		// Patch 55: an archived row in the All scope is stopped, not live.
-		switch statusBucket(h.scopeStatus(state.archived, state.status)) {
+		bucket := statusBucket(h.scopeStatus(state.archived, state.status))
+		live := false
+		switch bucket {
 		case session.StatusRunning, session.StatusWaiting, session.StatusIdle:
-		default:
+			live = true
+		}
+		// Patch 56 (header legend): a provider whose rows are all stopped or
+		// errored still draws its badge on each of them, so the legend still has
+		// to name it. It is listed with no live sessions. Rows hidden by a
+		// toggled-off status chip draw nothing and do not count.
+		if !live && (!h.headerLegend || h.statusHidden(bucket)) {
 			continue
 		}
 		tool := strings.TrimSpace(state.tool)
@@ -44,6 +52,9 @@ func (h *Home) providerCounts() []providerCount {
 		if pc == nil {
 			pc = &providerCount{tool: tool}
 			byTool[tool] = pc
+		}
+		if !live {
+			continue
 		}
 		pc.live++
 		if state.status == session.StatusRunning {
@@ -64,9 +75,9 @@ func (h *Home) providerCounts() []providerCount {
 }
 
 // renderProviderCounts renders the segment at a detail level:
-// 0 = "C Claude 65 (7>) . G ChatGPT 2", 1 = without the running figure,
+// 0 = "✻ Claude 65 (7>) . ⌬ ChatGPT 2", 1 = without the running figure,
 // 2 = nothing. Returns "" when there are no live sessions. Patch 45 added the
-// badge letters and display names (renderProviderCountsSel).
+// badge symbols and display names (renderProviderCountsSel).
 func renderProviderCounts(counts []providerCount, level int) string {
 	return renderProviderCountsSel(counts, level, "")
 }

@@ -3898,14 +3898,28 @@ type DisplaySettings struct {
 	ShowEmptyGroups bool `toml:"show_empty_groups,omitempty"`
 
 	// Patch 45 (provider badge): a one-letter, provider-coloured badge right
-	// after each row's status glyph (C Claude, G ChatGPT, X Grok, ...). The
+	// after each row's status glyph (✻ Claude, ⌬ ChatGPT, ⨯ Grok, ...). The
 	// provider counts on the filter bar double as its legend. Default: false.
 	ShowProviderBadge bool `toml:"show_provider_badge,omitempty"`
+
+	// Patch 56 (header legend): the filter bar (header line 2) becomes a full
+	// legend for the provider badges. It names every provider that has a row in
+	// the list, not only those with a live session, and it stops repeating the
+	// per-status counts that header line 1 already draws as clickable chips,
+	// which is where the room comes from. Config-only (not panel-managed), so a
+	// Settings save keeps the on-disk value. Default: false.
+	HeaderLegend bool `toml:"header_legend,omitempty"`
 
 	// WrapRows (patch 48) draws each session on two lines in the classic
 	// list: the title alone on the first, its seat, age, branch and other
 	// badges on the second. Default: false (one line per session).
 	WrapRows bool `toml:"wrap_rows,omitempty"`
+
+	// ModernStyle (patch 57) restyles the main screen without moving anything:
+	// a full-width selection bar, receding stopped rows, no tree connector
+	// lines, muted pane titles on one rule, left-aligned section headings and
+	// labelled preview rows. Default: false (the historical look).
+	ModernStyle bool `toml:"modern_style,omitempty"`
 
 	// ShowAidaSuffix shows the literal " (Aida)" suffix that sessions launched
 	// by Aida via agent-deck-mcp carry on their title. Default: false (hidden

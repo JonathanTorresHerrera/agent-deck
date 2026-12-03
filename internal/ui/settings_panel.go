@@ -60,6 +60,7 @@ const (
 	SettingShowAidaSuffix    // Patch 38 (responsive)
 	SettingShowProviderBadge // Patch 45
 	SettingWrapRows          // Patch 48
+	SettingModernStyle       // Patch 57
 	SettingPreviewPct
 	SettingPreviewOrientation
 	SettingShowOnlyInstalledTools
@@ -70,7 +71,7 @@ const (
 )
 
 // Total number of navigable settings.
-const settingsCount = 48 // Patch 45: +1 (show provider badge); patch 48: +1 (wrap rows)
+const settingsCount = 49 // patch 57: +1 (modern style); Patch 45: +1 (show provider badge); patch 48: +1 (wrap rows)
 
 // SettingsPanel displays and edits user configuration
 type SettingsPanel struct {
@@ -138,6 +139,7 @@ type SettingsPanel struct {
 	showAidaSuffix       bool // Patch 38 (responsive)
 	showProviderBadge    bool // Patch 45
 	wrapRows             bool // Patch 48
+	modernStyle          bool // Patch 57
 	previewPct           int  // 10-90, step 5
 	previewOrientation   int  // index into previewOrientationValues
 
@@ -430,6 +432,7 @@ func (s *SettingsPanel) LoadConfig(config *session.UserConfig) {
 	s.showAidaSuffix = config.Display.ShowAidaSuffix
 	s.showProviderBadge = config.Display.ShowProviderBadge
 	s.wrapRows = config.Display.WrapRows
+	s.modernStyle = config.Display.ModernStyle
 	s.previewPct = config.UI.GetPreviewPct()
 	s.previewOrientation = 0
 	for i, val := range previewOrientationValues {
@@ -599,6 +602,7 @@ func (s *SettingsPanel) GetConfig() *session.UserConfig {
 	config.Display.ShowAidaSuffix = s.showAidaSuffix
 	config.Display.ShowProviderBadge = s.showProviderBadge
 	config.Display.WrapRows = s.wrapRows
+	config.Display.ModernStyle = s.modernStyle
 	config.UI.PreviewPct = s.previewPct
 	if s.previewOrientation >= 0 && s.previewOrientation < len(previewOrientationValues) {
 		config.UI.PreviewOrientation = previewOrientationValues[s.previewOrientation]
@@ -981,6 +985,10 @@ func (s *SettingsPanel) toggleValue() bool {
 
 	case SettingWrapRows: // Patch 48
 		s.wrapRows = !s.wrapRows
+		return true
+
+	case SettingModernStyle: // Patch 57
+		s.modernStyle = !s.modernStyle
 		return true
 
 	case SettingEmbeddedTerminal:
@@ -1415,7 +1423,7 @@ func (s *SettingsPanel) View() string {
 	}
 	content.WriteString("  " + labelStyle.Render(line) + "\n")
 
-	line = s.renderCheckbox("Show provider badge", s.showProviderBadge) + " - C/G/X letter after the status icon" // Patch 45
+	line = s.renderCheckbox("Show provider badge", s.showProviderBadge) + " - provider symbol after the status icon" // Patch 45
 	if s.cursor == int(SettingShowProviderBadge) {
 		line = highlightStyle.Render(line)
 	}
@@ -1423,6 +1431,12 @@ func (s *SettingsPanel) View() string {
 
 	line = s.renderCheckbox("Wrap rows", s.wrapRows) + " - title on its own line, seat/age/branch below" // Patch 48
 	if s.cursor == int(SettingWrapRows) {
+		line = highlightStyle.Render(line)
+	}
+	content.WriteString("  " + labelStyle.Render(line) + "\n")
+
+	line = s.renderCheckbox("Modern style", s.modernStyle) + " - selection bar, quiet stopped rows, no tree lines" // Patch 57
+	if s.cursor == int(SettingModernStyle) {
 		line = highlightStyle.Render(line)
 	}
 	content.WriteString("  " + labelStyle.Render(line) + "\n")
@@ -1581,13 +1595,14 @@ func (s *SettingsPanel) View() string {
 			65, // SettingShowAidaSuffix (Patch 38)
 			66, // SettingShowProviderBadge (Patch 45)
 			67, // SettingWrapRows (Patch 48)
-			68, // SettingPreviewPct
-			69, // SettingPreviewOrientation
-			72, // SettingShowOnlyInstalledTools (TOOL PICKER section)
-			73, // SettingVisibleTools
-			76, // SettingEmbeddedTerminal (INTERFACE section)
-			77, // SettingSidebarDensity
-			82, // SettingPrivacy (PRIVACY section)
+			68, // SettingModernStyle (Patch 57)
+			69, // SettingPreviewPct
+			70, // SettingPreviewOrientation
+			73, // SettingShowOnlyInstalledTools (TOOL PICKER section)
+			74, // SettingVisibleTools
+			77, // SettingEmbeddedTerminal (INTERFACE section)
+			78, // SettingSidebarDensity
+			83, // SettingPrivacy (PRIVACY section)
 		}
 		cursorLine := rowOf[cursorToLine[s.cursor]]
 
