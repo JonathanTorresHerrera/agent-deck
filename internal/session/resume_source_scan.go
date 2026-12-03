@@ -179,7 +179,8 @@ func scanTopLevelUUIDs(path string, size int64, want map[string]bool) (found map
 
 	uuidKey := []byte(`"uuid"`)
 	skippedLong := false
-	err = forEachResumeLine(io.NewSectionReader(f, 0, size), resumeScanMaxLine, func(line []byte, terminated bool) bool {
+	cr := &countingReader{r: io.NewSectionReader(f, 0, size)}
+	err = forEachResumeLine(cr, resumeScanMaxLine, func(line []byte, terminated bool) bool {
 		if line == nil {
 			skippedLong = true
 			return true
@@ -216,8 +217,13 @@ func scanTopLevelUUIDs(path string, size int64, want map[string]bool) (found map
 	if err != nil {
 		return found, sawAnyUUID, fmt.Errorf("scan %s: %w", path, err)
 	}
-	if skippedLong && len(found) < len(needles) {
-		return found, sawAnyUUID, fmt.Errorf("%w: %s has a line over %d bytes that may hold a wanted record", errResumeScanUndecidable, path, resumeScanMaxLine)
+	if len(found) < len(needles) {
+		if cr.n < size {
+			return found, sawAnyUUID, shortScanError(path, cr.n, size)
+		}
+		if skippedLong {
+			return found, sawAnyUUID, fmt.Errorf("%w: %s has a line over %d bytes that may hold a wanted record", errResumeScanUndecidable, path, resumeScanMaxLine)
+		}
 	}
 	return found, sawAnyUUID, nil
 }
@@ -249,7 +255,8 @@ func scanForLines(path string, size int64, want map[[32]byte]int) (found map[[32
 	}
 	defer f.Close()
 
-	err = forEachResumeLine(io.NewSectionReader(f, 0, size), maxLen, func(line []byte, terminated bool) bool {
+	cr := &countingReader{r: io.NewSectionReader(f, 0, size)}
+	err = forEachResumeLine(cr, maxLen, func(line []byte, terminated bool) bool {
 		if line == nil || !lengths[len(line)] {
 			return true
 		}
@@ -265,7 +272,29 @@ func scanForLines(path string, size int64, want map[[32]byte]int) (found map[[32
 	if err != nil {
 		return found, fmt.Errorf("scan %s: %w", path, err)
 	}
+	if len(found) < len(want) && cr.n < size {
+		return found, shortScanError(path, cr.n, size)
+	}
 	return found, nil
+}
+
+// countingReader counts the bytes read through it, so a scan can tell a file
+// that ended before its captured size from one it read to the end.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// shortScanError reports a file that ended before the size captured for it,
+// which means it shrank after the capture. Its content can no longer be judged.
+func shortScanError(path string, got, size int64) error {
+	return fmt.Errorf("%w: %s ended at %d bytes, before the %d captured", errResumeScanUndecidable, path, got, size)
 }
 
 // alignedLineProbe reports whether candidate holds exactly line (without its
@@ -326,8 +355,10 @@ func resumeScanFileContains(path string, size int64, needle []byte) (bool, error
 	r := io.NewSectionReader(f, 0, size)
 	buf := make([]byte, resumeScanBuffer+len(needle))
 	carry := 0
+	var total int64
 	for {
 		n, rerr := r.Read(buf[carry:])
+		total += int64(n)
 		if n > 0 {
 			window := buf[:carry+n]
 			if bytes.Contains(window, needle) {
@@ -341,6 +372,9 @@ func resumeScanFileContains(path string, size int64, needle []byte) (bool, error
 			carry = keep
 		}
 		if rerr == io.EOF {
+			if total < size {
+				return false, shortScanError(path, total, size)
+			}
 			return false, nil
 		}
 		if rerr != nil {

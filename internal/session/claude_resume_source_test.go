@@ -863,6 +863,25 @@ func TestResumeSourceScanPrimitives(t *testing.T) {
 	if err != nil || !saw || len(got) != 1 || !got["a1"] {
 		t.Errorf("scanTopLevelUUIDs = %v, saw %v, %v; want only a1", got, saw, err)
 	}
+
+	// A file shorter than the size captured for it (it shrank) can't be judged:
+	// each scan returns an undecidable error rather than reporting "missing".
+	// A wanted record found before the end still counts as found.
+	if _, _, err := scanTopLevelUUIDs(p, n+10, map[string]bool{"zz": true}); !errors.Is(err, errResumeScanUndecidable) {
+		t.Errorf("scanTopLevelUUIDs past the end: err = %v, want errResumeScanUndecidable", err)
+	}
+	if got, _, err := scanTopLevelUUIDs(p, n+10, map[string]bool{"a1": true}); err != nil || !got["a1"] {
+		t.Errorf("scanTopLevelUUIDs past the end with a hit: %v, %v; want a1 found, no error", got, err)
+	}
+	if _, err := scanForLines(p, n+10, map[[32]byte]int{sha256.Sum256([]byte(`{"z":9}`)): 7}); !errors.Is(err, errResumeScanUndecidable) {
+		t.Errorf("scanForLines past the end: err = %v, want errResumeScanUndecidable", err)
+	}
+	if _, err := resumeScanFileContains(p, n+10, []byte(`"sessionId"`)); !errors.Is(err, errResumeScanUndecidable) {
+		t.Errorf("resumeScanFileContains past the end: err = %v, want errResumeScanUndecidable", err)
+	}
+	if has, err := resumeScanFileContains(p, n, []byte(`"a1"`)); err != nil || !has {
+		t.Errorf("resumeScanFileContains = %v, %v; want a hit with no error", has, err)
+	}
 }
 
 // The guard runs first in every start, restart and native switch, and selects
