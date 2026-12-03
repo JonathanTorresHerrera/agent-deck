@@ -48,6 +48,7 @@ type seatUsage struct {
 	CheckedAt       string            `json:"checked_at"`
 	Note            string            `json:"note"`
 	Credits         float64           `json:"credits"`
+	Health          *seatHealth       `json:"health"` // Patch 58
 }
 
 // seatUsageDir is overridable in tests.
@@ -176,7 +177,9 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 	if seatUsageExhausted(u) {
 		style = lipgloss.NewStyle().Foreground(ColorYellow)
 	}
+	usage, style = seatHealthUsage(u, now, usage, style) // Patch 58
 	line("Usage:   ", usage, style)
+	renderSeatHealthLine(u, now, line) // Patch 58
 
 	checked := ""
 	if t, ok := parseSeatTime(u.UsageObservedAt); ok {

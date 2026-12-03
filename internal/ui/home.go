@@ -19557,13 +19557,17 @@ func (h *Home) renderFrame() string {
 	// instead of clipping the version badge or a stats segment. Upstream's opt-in
 	// ssh and accounts segments go first (compact form, then dropped), then patch
 	// 38's order: system stats one by one, the cost, then short status words.
-	hl := h.fitHeaderLine1With(logo, title, versionBadge, running, waiting, idle, stopped, errored, costRendered, headerExtras{
-		statsOn:         headerFieldSet[session.PreviewFieldSessionsByStatus],
-		sysOn:           headerWantsHostStats,
-		accounts:        accountsSegment,
-		accountsCompact: accountsCompactSegment,
-		ssh:             sshSegment,
-		sshCompact:      sshCompactSegment,
+	// Patch 58: a seat badge, when any seat needs attention, sits before the
+	// version badge on the right; headerRight is versionBadge otherwise.
+	hl, headerRight := h.fitHeaderWithSeatBadge(versionBadge, func(right string) headerLine1 {
+		return h.fitHeaderLine1With(logo, title, right, running, waiting, idle, stopped, errored, costRendered, headerExtras{
+			statsOn:         headerFieldSet[session.PreviewFieldSessionsByStatus],
+			sysOn:           headerWantsHostStats,
+			accounts:        accountsSegment,
+			accountsCompact: accountsCompactSegment,
+			ssh:             sshSegment,
+			sshCompact:      sshCompactSegment,
+		})
 	})
 	statsSep := hl.sep
 	statsParts, statsKinds := hl.parts, hl.kinds
@@ -19592,11 +19596,11 @@ func (h *Home) renderFrame() string {
 		}
 	}
 
-	headerPadding := h.width - lipgloss.Width(headerLeft) - lipgloss.Width(versionBadge) - 2
+	headerPadding := h.width - lipgloss.Width(headerLeft) - lipgloss.Width(headerRight) - 2
 	if headerPadding < 1 {
 		headerPadding = 1
 	}
-	headerContent := headerLeft + strings.Repeat(" ", headerPadding) + versionBadge
+	headerContent := headerLeft + strings.Repeat(" ", headerPadding) + headerRight
 
 	headerBar := lipgloss.NewStyle().
 		Background(ColorSurface).

@@ -1,0 +1,351 @@
+package ui
+
+// Patch 58 (seat health). A seat whose login ended kept showing its last usage
+// reading as if it were current, for days. Jev now judges each seat's health
+// (signed in, usage probe working, login age) into <router home>/
+// seat-health.json; seat-usage-refresh copies each seat's entry into its
+// seat-usage file under "health". This patch draws it:
+//
+//   - Preview: a signed-out seat's Usage line says "signed out, run /login"
+//     (Codex: "run codex login") in the error colour instead of any window
+//     "left". A failing usage check or an ageing login gets a "Health:" line in
+//     the warning colour. Health older than seatHealthFreshFor says "(as of …)".
+//   - Header line 1: one badge before the version while any seat needs
+//     attention, from health no older than seatHealthFreshFor.
+//
+// No "health" key, a null one, or alert "ok" without a login warning: every
+// line is byte-for-byte what patch 54 drew, and the header is unchanged.
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+// seatHealth is one seat's entry from Jev's seat-health.json (contract v1),
+// without Jev's internal notified and probe.last_logged_at, plus the file's
+// generated_at. Null and missing fields stay at their zero value.
+type seatHealth struct {
+	Provider        string           `json:"provider"`
+	Enabled         *bool            `json:"enabled"`
+	SignedIn        *bool            `json:"signed_in"`
+	SignInNote      string           `json:"sign_in_note"`
+	SignInChangedAt string           `json:"sign_in_changed_at"`
+	Probe           *seatHealthProbe `json:"probe"`
+	Login           *seatHealthLogin `json:"login"`
+	Alert           string           `json:"alert"`
+	AlertSince      string           `json:"alert_since"`
+	GeneratedAt     string           `json:"generated_at"`
+}
+
+type seatHealthProbe struct {
+	State         string `json:"state"`
+	LastOKAt      string `json:"last_ok_at"`
+	LastAttemptAt string `json:"last_attempt_at"`
+	FailingSince  string `json:"failing_since"`
+	Failures      int    `json:"failures"`
+	Detail        string `json:"detail"`
+}
+
+type seatHealthLogin struct {
+	At      string   `json:"at"`
+	Source  string   `json:"source"`
+	AgeDays *float64 `json:"age_days"`
+	Warn    bool     `json:"warn"`
+}
+
+// UnmarshalJSON keeps whatever fields decode and drops the rest: a wrong type
+// inside "health" must not fail the whole seat file, which would take the
+// Account / Usage / Checked lines with it.
+func (h *seatHealth) UnmarshalJSON(b []byte) error {
+	type plain seatHealth
+	var p plain
+	_ = json.Unmarshal(b, &p)
+	*h = seatHealth(p)
+	return nil
+}
+
+// seatHealthFreshFor is how old health may be before the preview says
+// "(as of …)" and the header stops drawing a badge from it. Jev writes it
+// every 15 minutes, so this is several missed runs.
+const seatHealthFreshFor = 2 * time.Hour
+
+type seatTone int
+
+const (
+	seatToneNone seatTone = iota
+	seatToneWarn
+	seatToneError
+)
+
+// tone is what the seat's health asks of the user: an error for a signed-out
+// seat or a failing usage check, a warning for a login near the end of its
+// life, nothing otherwise (unknown alert values included).
+func (h *seatHealth) tone() seatTone {
+	if h == nil {
+		return seatToneNone
+	}
+	switch h.Alert {
+	case "signed_out", "probe_failing":
+		return seatToneError
+	}
+	if h.loginWarn() {
+		return seatToneWarn
+	}
+	return seatToneNone
+}
+
+func (h *seatHealth) loginWarn() bool { return h.Login != nil && h.Login.Warn }
+
+// generated is when Jev judged this health, and whether that is known.
+func (h *seatHealth) generated() (time.Time, bool) { return parseSeatTime(h.GeneratedAt) }
+
+// fresh: health no older than seatHealthFreshFor. Unknown age is not fresh.
+func (h *seatHealth) fresh(now time.Time) bool {
+	t, ok := h.generated()
+	return ok && now.Sub(t) <= seatHealthFreshFor
+}
+
+// asOf is " (as of <clock>)" for health past seatHealthFreshFor, else "".
+func (h *seatHealth) asOf(now time.Time) string {
+	if t, ok := h.generated(); ok && now.Sub(t) > seatHealthFreshFor {
+		return " (as of " + seatClock(t, now) + ")"
+	}
+	return ""
+}
+
+// seatLoginCommand is how a seat signs in again.
+func seatLoginCommand(u *seatUsage) string {
+	if u.Provider == "codex" || (u.Health != nil && u.Health.Provider == "codex") {
+		return "codex login"
+	}
+	return "/login"
+}
+
+// loginAge is "27 days old", or "near its end" when Jev could not date it.
+func (h *seatHealth) loginAge() string {
+	if h.Login == nil || h.Login.AgeDays == nil {
+		return "near its end"
+	}
+	return strconv.Itoa(int(math.Floor(*h.Login.AgeDays))) + " days old"
+}
+
+// seatHealthUsage replaces the Usage line of a signed-out seat: no window is
+// drawn as left, only when the last reading was. Any other seat keeps the line
+// and style patch 54 built.
+func seatHealthUsage(u *seatUsage, now time.Time, usage string, style lipgloss.Style) (string, lipgloss.Style) {
+	h := u.Health
+	if h == nil || h.Alert != "signed_out" {
+		return usage, style
+	}
+	text := "signed out, run " + seatLoginCommand(u) + h.asOf(now)
+	if t, ok := parseSeatTime(u.UsageObservedAt); ok {
+		text += " · last reading " + seatClock(t, now)
+	}
+	return text, lipgloss.NewStyle().Foreground(ColorRed)
+}
+
+// seatHealthNote is the text of the preview's "Health:" line: a failing usage
+// check and a login warning, or "" when there is nothing to say.
+func seatHealthNote(u *seatUsage, now time.Time) string {
+	h := u.Health
+	if h == nil {
+		return ""
+	}
+	var parts []string
+	if h.Alert == "probe_failing" {
+		p := "usage check failing"
+		if h.Probe != nil {
+			if t, ok := parseSeatTime(h.Probe.FailingSince); ok {
+				p += " since " + seatClock(t, now)
+			}
+		}
+		parts = append(parts, p)
+	}
+	if h.loginWarn() {
+		parts = append(parts, "login "+h.loginAge()+", run "+seatLoginCommand(u)+" soon")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " · ") + h.asOf(now)
+}
+
+// renderSeatHealthLine writes the "Health:" line through patch 54's line
+// helper, in the warning colour.
+func renderSeatHealthLine(u *seatUsage, now time.Time, line func(label, value string, style lipgloss.Style)) {
+	if note := seatHealthNote(u, now); note != "" {
+		line("Health:  ", note, lipgloss.NewStyle().Foreground(ColorYellow))
+	}
+}
+
+// --- header badge -------------------------------------------------------------
+
+// seatHealthScanTTL is how often the header re-lists the seat-usage folder.
+// Each file is then read through loadSeatUsage, which re-parses it only when
+// its mtime changed.
+const seatHealthScanTTL = 5 * time.Second
+
+type seatHealthSeat struct {
+	seat  string
+	usage *seatUsage
+}
+
+var seatHealthScan struct {
+	sync.Mutex
+	dir   string
+	at    time.Time
+	seats []seatHealthSeat
+}
+
+func resetSeatHealthScan() {
+	seatHealthScan.Lock()
+	seatHealthScan.dir, seatHealthScan.at, seatHealthScan.seats = "", time.Time{}, nil
+	seatHealthScan.Unlock()
+}
+
+// seatHealthSeats is every seat file in the folder that carries health,
+// listed at most once per seatHealthScanTTL (real time, not seatUsageNow).
+// The alias records "claude" and "codex" are left out: they carry their
+// owner's health, so counting them would name one login twice.
+func seatHealthSeats() []seatHealthSeat {
+	dir := seatUsageDir()
+	seatHealthScan.Lock()
+	defer seatHealthScan.Unlock()
+	if dir == seatHealthScan.dir && !seatHealthScan.at.IsZero() && time.Since(seatHealthScan.at) < seatHealthScanTTL {
+		return seatHealthScan.seats
+	}
+	seatHealthScan.dir, seatHealthScan.at, seatHealthScan.seats = dir, time.Now(), nil
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		seat := strings.TrimSuffix(name, ".json")
+		if seat == "claude" || seat == "codex" {
+			continue
+		}
+		if u := loadSeatUsage(seat); u != nil && u.Health != nil {
+			seatHealthScan.seats = append(seatHealthScan.seats, seatHealthSeat{seat: seat, usage: u})
+		}
+	}
+	return seatHealthScan.seats
+}
+
+type seatAttentionItem struct {
+	seat, reason string
+	tone         seatTone
+}
+
+// seatAttention is every seat whose fresh health needs the user, errors first,
+// then by name.
+func seatAttention() []seatAttentionItem {
+	now := seatUsageNow()
+	var items []seatAttentionItem
+	for _, s := range seatHealthSeats() {
+		h := s.usage.Health
+		tone := h.tone()
+		if tone == seatToneNone || !h.fresh(now) {
+			continue
+		}
+		reason := "login " + h.loginAge()
+		switch h.Alert {
+		case "signed_out":
+			reason = "signed out"
+		case "probe_failing":
+			reason = "usage check failing"
+		}
+		items = append(items, seatAttentionItem{seat: s.seat, reason: reason, tone: tone})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].tone != items[j].tone {
+			return items[i].tone > items[j].tone
+		}
+		return items[i].seat < items[j].seat
+	})
+	return items
+}
+
+// seatBadgeCandidates is the badge text from longest to shortest, so the
+// header can take the first that fits, and its tone (the worst seat's).
+// No items, no candidates.
+func seatBadgeCandidates(items []seatAttentionItem) ([]string, seatTone) {
+	if len(items) == 0 {
+		return nil, seatToneNone
+	}
+	tone := items[0].tone
+	if len(items) == 1 {
+		return []string{"! " + items[0].seat + " " + items[0].reason, "! " + items[0].seat}, tone
+	}
+	names := make([]string, len(items))
+	for i, it := range items {
+		names[i] = it.seat
+	}
+	n := len(items)
+	out := make([]string, 0, n+1)
+	for k := n; k >= 1; k-- {
+		c := fmt.Sprintf("! %d seats: %s", n, strings.Join(names[:k], ", "))
+		if k < n {
+			c += ", …"
+		}
+		out = append(out, c)
+	}
+	return append(out, fmt.Sprintf("! %d seats", n)), tone
+}
+
+func renderSeatBadge(text string, tone seatTone) string {
+	color := ColorYellow
+	if tone == seatToneError {
+		color = ColorRed
+	}
+	return lipgloss.NewStyle().Foreground(color).Bold(true).Render(text)
+}
+
+// fitHeaderWithSeatBadge fits header line 1 with the seat badge before the
+// version badge. It returns the fitted left part and what goes on the right.
+//
+// The badge first takes the room the header leaves free: the longest text
+// that fits without the left part losing anything it shows without a badge.
+// When even the shortest text needs more, the left part degrades as usual
+// (fit's order: optional segments, then short status words) to make room for
+// the shortest text. When that still does not fit, or there is nothing to
+// show, the right is versionBadge alone and the header is what it was before.
+func (h *Home) fitHeaderWithSeatBadge(versionBadge string, fit func(right string) headerLine1) (headerLine1, string) {
+	base := fit(versionBadge)
+	cands, tone := seatBadgeCandidates(seatAttention())
+	if len(cands) == 0 {
+		return base, versionBadge
+	}
+	try := func(c string) (headerLine1, string, bool) {
+		right := renderSeatBadge(c, tone)
+		if versionBadge != "" {
+			right += "  " + versionBadge
+		}
+		hl := fit(right)
+		return hl, right, h.width <= 0 || lipgloss.Width(hl.left)+lipgloss.Width(right)+2 <= h.width
+	}
+	for _, c := range cands {
+		if hl, right, ok := try(c); ok && hl.left == base.left {
+			return hl, right
+		}
+	}
+	if hl, right, ok := try(cands[len(cands)-1]); ok {
+		return hl, right
+	}
+	return base, versionBadge
+}
