@@ -1,6 +1,9 @@
 package session
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -88,7 +91,8 @@ func processAccountEvents(t *testing.T, id string) []SessionIDLifecycleEvent {
 }
 
 // requireProcessAccountMismatch checks the error a mismatch is reported with:
-// the sentinel, the session, and both dirs and accounts in its text.
+// the sentinel, the session, and a text that says the session is running,
+// where it runs, what its record says, and how to fix it.
 func requireProcessAccountMismatch(t *testing.T, err error, inst *Instance, work, personal string) {
 	t.Helper()
 	if !errors.Is(err, ErrProcessAccountMismatch) {
@@ -98,9 +102,16 @@ func requireProcessAccountMismatch(t *testing.T, err error, inst *Instance, work
 	if !errors.As(err, &mm) || mm.SessionID != inst.ID || !mm.Verdict.Mismatch() {
 		t.Fatalf("err = %#v; want a *ProcessAccountMismatchError for %s carrying the verdict", err, inst.ID)
 	}
-	for _, want := range []string{work, personal, "account work", "account personal", "left running"} {
+	for _, want := range []string{
+		"session " + inst.ID + " ",
+		"is running on " + personal + " (account personal)",
+		"its record says account work",
+		work,
+		"stop it and start it again",
+		"agent-deck session switch-account " + inst.ID + " personal",
+	} {
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("message %q does not name %q", err.Error(), want)
+			t.Errorf("message %q does not contain %q", err.Error(), want)
 		}
 	}
 }
@@ -269,8 +280,10 @@ func TestProcessAccountSpawn_ACallThatSpawnedNothingProbesNothing(t *testing.T) 
 
 // The switch executors and their rollbacks start the session under the switch
 // lock they already hold (startUnderSwitchLock, startWithMessageUnderSwitchLock).
-// What a switch reports is decided by its own checks, so they never probe.
-func TestProcessAccountSpawn_SwitchStartsDoNotProbe(t *testing.T) {
+// A switch is a spawn path too, so they check the process they spawned, but
+// only record a mismatch: what a switch reports is decided by its own checks,
+// and a mismatch never fails it.
+func TestProcessAccountSpawn_SwitchStartsRecordTheProcessAccount(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		start func(*Instance) error
@@ -283,11 +296,15 @@ func TestProcessAccountSpawn_SwitchStartsDoNotProbe(t *testing.T) {
 			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
 
 			if err := tc.start(inst); err != nil {
-				t.Fatal(err)
+				t.Fatalf("%s = %v; a mismatch must not fail a switch start", tc.name, err)
 			}
 			requireStableLivePane(t, inst, time.Second)
-			if len(*waits) != 0 || inst.ProcessAccount() != nil {
-				t.Fatalf("probed %d time(s), stored %+v; a switch start must not probe", len(*waits), inst.ProcessAccount())
+			if len(*waits) != 1 || (*waits)[0] != processAccountSpawnWait {
+				t.Fatalf("probe waits = %v; want one probe that waits %v for the new process", *waits, processAccountSpawnWait)
+			}
+			requireProcessAccountMismatch(t, inst.ProcessAccountMismatch(), inst, work, personal)
+			if n := len(processAccountEvents(t, inst.ID)); n != 1 {
+				t.Fatalf("lifecycle events = %d; want 1", n)
 			}
 		})
 	}
@@ -308,5 +325,157 @@ func TestProcessAccountSpawn_AFailedStartProbesNothing(t *testing.T) {
 	}
 	if len(*waits) != 0 || inst.ProcessAccount() != nil {
 		t.Fatalf("probed %d time(s); a failed start must not probe", len(*waits))
+	}
+}
+
+// A cross-harness switch starts its Claude target from an immutable plan
+// (InstanceCrossHarnessLifecycle.StartTarget). A target bound to an account
+// gets that account's dir from the plan, the dir the check expects, so it is
+// checked like any start and a mismatch is only recorded: StartTarget still
+// returns nil. A target with no account gets no dir the check could hold its
+// process to, so it is not checked.
+func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		account string
+		probes  int
+	}{
+		{"bound to an account", "work", 1},
+		{"with no account", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst, work, personal := processAccountSpawnFixture(t, standInThatStaysUp)
+			inst.Account = tc.account
+			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
+
+			if err := (InstanceCrossHarnessLifecycle{}).StartTarget(context.Background(), inst, crossHarnessTargetPlan(t, inst, work)); err != nil {
+				t.Fatalf("StartTarget = %v; a mismatch must not fail a target start", err)
+			}
+			requireStableLivePane(t, inst, time.Second)
+			if len(*waits) != tc.probes {
+				t.Fatalf("probe waits = %v; want %d probe(s)", *waits, tc.probes)
+			}
+			if tc.probes == 0 {
+				if v := inst.ProcessAccount(); v != nil {
+					t.Fatalf("ProcessAccount() = %+v; a target with no account is not checked", v)
+				}
+				return
+			}
+			if (*waits)[0] != processAccountSpawnWait {
+				t.Fatalf("probe waits = %v; want one probe that waits %v", *waits, processAccountSpawnWait)
+			}
+			requireProcessAccountMismatch(t, inst.ProcessAccountMismatch(), inst, work, personal)
+			if n := len(processAccountEvents(t, inst.ID)); n != 1 {
+				t.Fatalf("lifecycle events = %d; want 1", n)
+			}
+		})
+	}
+}
+
+// crossHarnessTargetPlan is the plan a cross-harness switch would start inst
+// from as its Claude target: bound to inst's identity and account, exporting
+// home as the account's dir when inst has an account, with a staged private
+// payload. The payload dir is resolved so no part of its path is a symlink.
+func crossHarnessTargetPlan(t *testing.T, inst *Instance, home string) *FreshTargetLaunchPlan {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("pm-cross-harness-context")
+	path := filepath.Join(dir, "handoff")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	const sessionID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+	plan := &FreshTargetLaunchPlan{
+		Target: FreshTargetIdentity{InstanceID: inst.ID, Tool: "claude", SessionID: sessionID, Account: inst.Account,
+			ProjectPath: inst.ProjectPath, Title: inst.Title, GroupPath: inst.GroupPath},
+		NativeCommand: "claude",
+		NativeArgs:    []string{"--session-id", sessionID},
+		PayloadPath:   path,
+		PayloadSHA256: hex.EncodeToString(sum[:]),
+	}
+	if inst.Account != "" {
+		plan.TargetHome = home
+		plan.Environment = map[string]string{"CLAUDE_CONFIG_DIR": home}
+	}
+	return plan
+}
+
+// The mismatch error says that the session is running, on which config dir,
+// what its record says, and both ways out, with the session's full id. A
+// record with no account is said so, never shown as an empty account.
+func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.T) {
+	const (
+		work     = "/srv/claude/work"
+		personal = "/srv/claude/personal"
+		spare    = "/srv/claude/spare"
+	)
+	onEnv := func(dir string, accounts ...string) ProcessAccountVerdict {
+		return ProcessAccountVerdict{Known: true, PID: 7,
+			ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
+			EffectiveConfigDir: dir, EffectiveSource: ProcessAccountEffectiveFromEnv, EffectiveAccounts: accounts}
+	}
+	onDefault := onEnv("/srv/user/.claude")
+	onDefault.EffectiveSource = ProcessAccountEffectiveDefault
+	onWindows := onEnv("")
+	onWindows.EffectiveSource = ProcessAccountEffectiveWindowsDefault
+	noAccount := onEnv(personal, "personal")
+	noAccount.ExpectedSource = "config"
+
+	for _, tc := range []struct {
+		name    string
+		account string
+		verdict ProcessAccountVerdict
+		want    []string
+	}{
+		{"another account's dir", "work", onEnv(personal, "personal"), []string{
+			`session s-0001 ("pm-text") is running on /srv/claude/personal (account personal), but its record says account work (agent-deck launched it with /srv/claude/work)`,
+			"switch it to the account it runs on (agent-deck session switch-account s-0001 personal)",
+		}},
+		{"Claude's default dir", "work", onDefault, []string{
+			"is running on the default seat /srv/user/.claude (no CLAUDE_CONFIG_DIR; no configured account), but its record says account work",
+			"switch it to another account (agent-deck session switch-account s-0001 <account>)",
+		}},
+		{"the Windows default", "work", onWindows, []string{
+			"is running on the Windows default seat (no CLAUDE_CONFIG_DIR reached it), but its record says account work",
+			"agent-deck session switch-account s-0001 <account>",
+		}},
+		{"a dir two accounts share", "work", onEnv(spare, "personal", "spare"), []string{
+			"is running on /srv/claude/spare (accounts personal, spare)",
+			"agent-deck session switch-account s-0001 <account>",
+		}},
+		{"a record with no account", "", noAccount, []string{
+			"is running on /srv/claude/personal (account personal), but its record names no account and agent-deck launched it with /srv/claude/work (account work)",
+			"agent-deck session switch-account s-0001 personal",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &Instance{ID: "s-0001", Title: "pm-text", Account: tc.account}
+			v := tc.verdict
+			inst.processAccount.Store(&v)
+
+			err := inst.ProcessAccountMismatch()
+			if !errors.Is(err, ErrProcessAccountMismatch) {
+				t.Fatalf("ProcessAccountMismatch() = %v; want ErrProcessAccountMismatch", err)
+			}
+			msg := err.Error()
+			if !strings.HasPrefix(msg, "process account mismatch: ") {
+				t.Errorf("message %q does not start with the sentinel", msg)
+			}
+			want := append([]string{"stop it and start it again (agent-deck session stop s-0001, then agent-deck session start s-0001)"}, tc.want...)
+			for _, piece := range want {
+				if !strings.Contains(msg, piece) {
+					t.Errorf("message %q does not contain %q", msg, piece)
+				}
+			}
+			for _, empty := range []string{"''", "account ,", "account )", "account  "} {
+				if strings.Contains(msg, empty) {
+					t.Errorf("message %q names an empty account (%q)", msg, empty)
+				}
+			}
+		})
 	}
 }

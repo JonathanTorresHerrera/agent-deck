@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
@@ -57,6 +59,101 @@ func coreProcessAccountHome(t *testing.T) (work, personal string) {
 	return work, personal
 }
 
+// A synthetic Claude session id: it has no transcript on disk, which does not
+// stop a start or a restart.
+const corePMClaudeSessionID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+// pmMismatchVerdict is the probe's answer when the process runs on personal
+// although the session was launched for work.
+func pmMismatchVerdict(work, personal string) session.ProcessAccountVerdict {
+	return session.ProcessAccountVerdict{Known: true, PID: 4242,
+		ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
+		EffectiveConfigDir: personal, EffectiveSource: session.ProcessAccountEffectiveFromEnv, EffectiveAccounts: []string{"personal"}}
+}
+
+// pmSeed stores one claude session (account work, a synthetic Claude session
+// id) in its own profile, and kills whatever tmux sessions the test started.
+func pmSeed(t *testing.T, title string) (profile string, inst *session.Instance) {
+	t.Helper()
+	profile = fmt.Sprintf("_core_pm_%s_%d", strings.ReplaceAll(title, "-", "_"), time.Now().UnixNano())
+	inst = session.NewInstanceWithTool(title, t.TempDir(), "claude")
+	inst.Account = "work"
+	inst.ClaudeSessionID = corePMClaudeSessionID
+	seedStore(t, profile, nil, inst)
+	t.Cleanup(func() {
+		for _, stored := range loadStore(t, profile) {
+			_ = stored.Kill()
+		}
+	})
+	return profile, inst
+}
+
+// pmWantRunningMessage checks what the error says about a session left running
+// on another account: the full id, the account in its record, the dir it runs
+// on, and the remedy.
+func pmWantRunningMessage(t *testing.T, label string, ce *Error, inst *session.Instance, work, personal string) {
+	t.Helper()
+	for _, want := range []string{
+		inst.ID,
+		"is running on " + personal + " (account personal)",
+		"its record says account work",
+		work,
+		"stop it and start it again",
+		"agent-deck session switch-account " + inst.ID + " personal",
+	} {
+		if !strings.Contains(ce.Message, want) {
+			t.Errorf("%s: message %q does not say %q", label, ce.Message, want)
+		}
+	}
+}
+
+// pmErrorData returns the error's Data as the JSON object a client reads.
+func pmErrorData(t *testing.T, label string, ce *Error) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(ce.Data)
+	if err != nil {
+		t.Fatalf("%s: marshal data: %v", label, err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatalf("%s: data %s is not a JSON object: %v", label, raw, err)
+	}
+	return data
+}
+
+// pmWantData checks the fields of the error data every mismatch carries.
+func pmWantData(t *testing.T, label string, data map[string]any, inst *session.Instance, title string) {
+	t.Helper()
+	if data["id"] != inst.ID {
+		t.Errorf("%s: data id = %v; want %s", label, data["id"], inst.ID)
+	}
+	if data["title"] != title {
+		t.Errorf("%s: data title = %v; want %s", label, data["title"], title)
+	}
+	if data["account"] != "work" {
+		t.Errorf("%s: data account = %v; want work", label, data["account"])
+	}
+	if data["running"] != true {
+		t.Errorf("%s: data running = %v; want true", label, data["running"])
+	}
+	if data["claude_session_id"] != corePMClaudeSessionID {
+		t.Errorf("%s: data claude_session_id = %v; want %s", label, data["claude_session_id"], corePMClaudeSessionID)
+	}
+	verdict, ok := data["process_account"].(map[string]any)
+	if !ok || verdict["known"] != true || verdict["match"] != false {
+		t.Errorf("%s: data process_account = %v; want known true, match false", label, data["process_account"])
+	}
+}
+
+// pmWantAlive checks that the session was saved and left running.
+func pmWantAlive(t *testing.T, label, profile, title string) {
+	t.Helper()
+	stored := findByTitle(loadStore(t, profile), title)
+	if stored == nil || stored.GetTmuxSession() == nil || !stored.GetTmuxSession().Exists() {
+		t.Fatalf("%s: the session was not saved or not left running: %+v", label, stored)
+	}
+}
+
 // A start or restart whose new Claude process runs on another account than
 // the one it was launched with reports PROCESS_ACCOUNT_MISMATCH. The session
 // itself started: it is saved and left running, and nothing is retried.
@@ -65,21 +162,11 @@ func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 	probes := 0
 	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
 		probes++
-		return session.ProcessAccountVerdict{Known: true, PID: 4242,
-			ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
-			EffectiveConfigDir: personal, EffectiveSource: session.ProcessAccountEffectiveFromEnv, EffectiveAccounts: []string{"personal"}}
+		return pmMismatchVerdict(work, personal)
 	})
 	t.Cleanup(restore)
 
-	profile := fmt.Sprintf("_core_pm_%d", time.Now().UnixNano())
-	inst := session.NewInstanceWithTool("pm-core", t.TempDir(), "claude")
-	inst.Account = "work"
-	seedStore(t, profile, nil, inst)
-	t.Cleanup(func() {
-		for _, stored := range loadStore(t, profile) {
-			_ = stored.Kill()
-		}
-	})
+	profile, inst := pmSeed(t, "pm-core")
 	reg := testRegistry(t, Deps{})
 
 	for _, step := range []struct {
@@ -101,21 +188,120 @@ func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 		if !errors.Is(res.Err, session.ErrProcessAccountMismatch) {
 			t.Fatalf("%s: err = %v; want it to wrap session.ErrProcessAccountMismatch", step.verb, res.Err)
 		}
-		for _, want := range []string{step.verb, work, personal, "account work", "account personal", "left running"} {
-			if !strings.Contains(ce.Message, want) {
-				t.Errorf("%s: message %q does not say %q", step.verb, ce.Message, want)
-			}
+		pmWantRunningMessage(t, step.verb, ce, inst, work, personal)
+		if strings.Contains(ce.Message, "left running") {
+			t.Errorf("%s: message %q still says \"left running\"", step.verb, ce.Message)
 		}
-		data, ok := ce.Data.(*ProcessAccountMismatch)
-		if !ok || data.ID != inst.ID || data.Title != "pm-core" || data.Verb != step.verb || data.Tmux == "" || !data.Verdict.Mismatch() {
-			t.Fatalf("%s: data = %#v; want the session, its tmux session and the verdict", step.verb, ce.Data)
-		}
+		pmWantData(t, step.verb, pmErrorData(t, step.verb, ce), inst, "pm-core")
 		if probes-probed != 1 {
 			t.Fatalf("%s: probed %d time(s); want 1 (no retry)", step.verb, probes-probed)
 		}
-		stored := findByTitle(loadStore(t, profile), "pm-core")
-		if stored == nil || stored.GetTmuxSession() == nil || stored.GetTmuxSession().Name != data.Tmux || !stored.GetTmuxSession().Exists() {
-			t.Fatalf("%s: the session was not saved or not left running: %+v", step.verb, stored)
+		pmWantAlive(t, step.verb, profile, "pm-core")
+	}
+}
+
+// A start with a message on a mismatch is the same mismatch, not a message
+// that was not sent: the code is PROCESS_ACCOUNT_MISMATCH, the data says the
+// message was held, and the held message is still journaled.
+func TestSessionStartWithMessageReportsAProcessAccountMismatch(t *testing.T) {
+	work, personal := coreProcessAccountHome(t)
+	probes := 0
+	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
+		probes++
+		return pmMismatchVerdict(work, personal)
+	})
+	t.Cleanup(restore)
+
+	profile, inst := pmSeed(t, "pm-core-msg")
+	reg := testRegistry(t, Deps{})
+
+	res := reg.Run(context.Background(), IDSessionStart,
+		SessionStartIn{Profile: profile, Session: "pm-core-msg", Message: "pm-core-message-1", NoWait: true})
+	res.Finish()
+
+	ce := AsError(res.Err)
+	if ce == nil || ce.Code != CodeProcessAccountMismatch {
+		t.Fatalf("err = %v; want %s", res.Err, CodeProcessAccountMismatch)
+	}
+	if !errors.Is(res.Err, session.ErrProcessAccountMismatch) {
+		t.Fatalf("err = %v; want it to wrap session.ErrProcessAccountMismatch", res.Err)
+	}
+	pmWantRunningMessage(t, "start with message", ce, inst, work, personal)
+	if !strings.Contains(ce.Message, "message was not sent") {
+		t.Errorf("message %q does not say \"message was not sent\"", ce.Message)
+	}
+	data := pmErrorData(t, "start with message", ce)
+	pmWantData(t, "start with message", data, inst, "pm-core-msg")
+	if data["message_sent"] != false {
+		t.Errorf("data message_sent = %v; want false", data["message_sent"])
+	}
+	if data["delivery"] != "composer_blocked" {
+		t.Errorf("data delivery = %v; want composer_blocked", data["delivery"])
+	}
+	if data["reason_code"] != "process_account_mismatch" {
+		t.Errorf("data reason_code = %v; want process_account_mismatch", data["reason_code"])
+	}
+	if probes != 1 {
+		t.Fatalf("probed %d time(s); want 1", probes)
+	}
+	pmWantAlive(t, "start with message", profile, "pm-core-msg")
+
+	// The held message is journaled once the command has finished (AfterFunc).
+	dir, err := session.HealthLogDir(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := health.ReadEvents(dir, time.Unix(0, 0), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, e := range events {
+		if e.SessionID != inst.ID || e.Kind != health.KindSend {
+			continue
 		}
+		// The journal's outcome for a failed send is health.SendFailed.
+		if e.Detail["outcome"] == health.SendFailed && e.Detail["delivery"] == "composer_blocked" && e.Detail["stopped_by"] == "process_account_mismatch" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no send event with outcome %q, delivery composer_blocked, stopped_by process_account_mismatch for %s in %s: %+v",
+			health.SendFailed, inst.ID, dir, events)
+	}
+}
+
+// A probe that cannot say which account the process runs on is no mismatch: a
+// start and a restart succeed and the session is running.
+func TestSessionStartAndRestartIgnoreAnUnknownProcessAccount(t *testing.T) {
+	work, _ := coreProcessAccountHome(t)
+	probes := 0
+	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
+		probes++
+		return session.ProcessAccountVerdict{Reason: session.ProcessAccountNoClaudeProcess, ExpectedConfigDir: work, ExpectedSource: "account"}
+	})
+	t.Cleanup(restore)
+
+	profile, _ := pmSeed(t, "pm-core-unknown")
+	reg := testRegistry(t, Deps{})
+
+	for _, step := range []struct {
+		verb string
+		in   any
+		id   string
+	}{
+		{"start", SessionStartIn{Profile: profile, Session: "pm-core-unknown", NoWait: true}, IDSessionStart},
+		{"restart", SessionRestartIn{Profile: profile, Session: "pm-core-unknown", Force: true}, IDSessionRestart},
+	} {
+		probed := probes
+		res := reg.Run(context.Background(), step.id, step.in)
+		res.Finish()
+		if res.Err != nil {
+			t.Fatalf("%s: err = %v; want nil for an unknown verdict", step.verb, res.Err)
+		}
+		if probes-probed != 1 {
+			t.Fatalf("%s: probed %d time(s); want 1", step.verb, probes-probed)
+		}
+		pmWantAlive(t, step.verb, profile, "pm-core-unknown")
 	}
 }
