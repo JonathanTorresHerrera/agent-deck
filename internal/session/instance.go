@@ -10744,6 +10744,15 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 	// installed (forceRecreate), the install replaces the file the old process
 	// writes, so the kill waits and must confirm that process is gone.
 	existed := i.tmuxSession != nil && i.tmuxSession.Exists()
+	// Exists() also reads a probe that could not run as "gone", and then
+	// nothing below kills or waits. The install replaces the file the old
+	// process writes, so it goes on only when the pane is provably gone, as on
+	// the start path.
+	if !existed && forceRecreate && i.paneMayStillRun() {
+		err := fmt.Errorf("restart of session %s needs to replace its conversation copy with a newer one, but its pane may still be running; stop the session, then restart it", i.ID)
+		i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
+		return err
+	}
 	if existed {
 		mcpLog.Debug("restart_killing_old_session", slog.String("session_name", i.tmuxSession.Name))
 		if forceRecreate {

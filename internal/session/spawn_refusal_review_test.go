@@ -155,3 +155,35 @@ func TestSpawnRefusal_RestartChecksCopiesAfterBackupRestore(t *testing.T) {
 	require.Empty(t, crsGlob(t, target+".pre-resume-*"), "nothing was installed")
 	require.Equal(t, before, spawnGenerationSnapshot(f.inst.ID), "a refused restart must not record a spawn")
 }
+
+// C. With an install pending, restart replaces the conversation copy only once
+// KillAndWait has confirmed the old process dead or the pane is provably gone.
+// Exists() also reads a probe that could not run as "gone"; here it does not
+// see the session while the pane probe cannot rule out a running pane, so
+// restart must refuse before it kills, writes or starts anything.
+func TestSpawnRefusal_RestartRefusesInstallWhilePaneMayStillRun(t *testing.T) {
+	f := newCRSFixture(t)
+	refusalSpawnLock(t)
+	refusalNoOwnershipProbes(t)
+	refusalPaneMayStillRun(t, true)
+	f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+	require.False(t, f.inst.tmuxSession.Exists(), "precondition: Exists() does not see the session")
+	target := crsWrite(t, f.path("acct-a"), crsConv("u1", "u2"))
+	crsWrite(t, f.path("acct-c"), crsConv("u1", "u2", "u3", "u4"))
+	require.NoError(t, f.inst.guardClaudeResumeSource(), "precondition: the preflight guard passes")
+	require.True(t, f.inst.restartMustRecreateForResumeInstall(), "precondition: acct-c's copy is pending install")
+	before := crsSnapshot(t, f.accounts())
+	generation := spawnGenerationSnapshot(f.inst.ID)
+
+	err := f.inst.restartSpawnLocked(nil, generation)
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "pane may still be running")
+	crsAssertUnchanged(t, before, crsSnapshot(t, f.accounts()))
+	require.Empty(t, crsGlob(t, target+".pre-resume-*"), "the target copy was not backed up for an install")
+	require.Equal(t, generation, spawnGenerationSnapshot(f.inst.ID), "a refused restart must not record a spawn")
+	rec, recErr := readSpawnFailureRecord(f.inst.ID)
+	require.NoError(t, recErr)
+	require.NotNil(t, rec)
+	require.Equal(t, "prepare_failed", rec.Reason)
+}
