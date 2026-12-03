@@ -1,0 +1,1 @@
+> **Shared agent context:** before anything else, read `/mnt/c/Users/jonat/.aida-context/ROOT.md` (Windows: `C:\Users\jonat\.aida-context\ROOT.md`). It maps every repo, host and hard rule. This file adds the rules for this repo.
