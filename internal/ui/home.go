@@ -19870,6 +19870,9 @@ func overlayAtCells(base, overlay string, row, col int) string {
 
 // renderPanelTitle creates a styled section title with underline
 func (h *Home) renderPanelTitle(title string, width int) string {
+	if modernStyle { // Patch 57
+		return modernPanelTitle(title, width)
+	}
 	// Truncate title if it exceeds width
 	if len(title) > width {
 		if width > 3 {
@@ -20518,6 +20521,11 @@ func (h *Home) renderDualColumnLayout(contentHeight int) string {
 	for i := range separatorLines {
 		separatorLines[i] = separatorCell
 	}
+	// Patch 57: the title rule runs across both panes and meets the divider.
+	if modernStyle && !h.hoverDivider && !h.draggingDivider && !h.embeddedMode && contentHeight >= 2 {
+		separatorLines[0] = strings.Repeat(" ", paneSeparatorWidth)
+		separatorLines[1] = lipgloss.NewStyle().Foreground(ColorBorder).Render("─┬─")
+	}
 	separator := strings.Join(separatorLines, "\n")
 
 	// CRITICAL: Ensure both panels have exactly contentHeight lines before joining
@@ -20651,6 +20659,9 @@ func renderSectionDivider(label string, width int) string {
 
 	if label == "" {
 		return lineStyle.Render(strings.Repeat("─", max(0, width)))
+	}
+	if modernStyle { // Patch 57
+		return modernSectionDivider(label, width)
 	}
 
 	// Label with subtle background for better visibility
@@ -21996,14 +22007,14 @@ func (h *Home) renderSessionList(width, height int) string {
 		if h.jumpMode && item.Type != session.ItemTypeDivider {
 			hint, ok := jumpHintByItemIndex[i]
 			if !ok {
-				h.renderItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
+				h.renderListItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
 				usedLines += rowHeight
 				nextItem = i + 1
 				continue
 			}
 			// Render item to temp buffer, then paint the fixed row gutter.
 			var itemBuf strings.Builder
-			h.renderItem(&itemBuf, item, i == h.cursor, i, groupStats, snapshot, width)
+			h.renderListItem(&itemBuf, item, i == h.cursor, i, groupStats, snapshot, width)
 			raw := itemBuf.String()
 			isMatch := h.jumpBuffer == "" || strings.HasPrefix(hint, h.jumpBuffer)
 
@@ -22020,7 +22031,7 @@ func (h *Home) renderSessionList(width, height int) string {
 				b.WriteString(raw)
 			}
 		} else {
-			h.renderItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
+			h.renderListItem(&b, item, i == h.cursor, i, groupStats, snapshot, width)
 		}
 		usedLines += rowHeight
 		nextItem = i + 1
@@ -22360,7 +22371,7 @@ func (h *Home) renderCreatingSessionItem(
 	b.WriteString(selectionPrefix)
 
 	if item.Level > 0 {
-		b.WriteString(treeStyle.Render("├── "))
+		b.WriteString(treeStyle.Render(treeGlyph("├── ")))
 	}
 
 	b.WriteString(spinnerStyle.Render(spinner))
@@ -22418,7 +22429,7 @@ func (h *Home) renderSessionItem(
 				baseIndent = groupIndent + "  " // 2 spaces - parent is last, no continuation needed
 			} else {
 				// Style the │ character - leading space aligns │ with ├ above
-				baseIndent = groupIndent + " " + treeStyle.Render("│")
+				baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│"))
 			}
 		} else {
 			baseIndent = strings.Repeat(treeEmpty, item.Level-1)
@@ -22443,6 +22454,7 @@ func (h *Home) renderSessionItem(
 	// the stopped glyph for archived sessions whose snapshot still carries a
 	// stale live status.
 	statusIcon, statusStyle := rowStatusGlyph(instStatus, instSubstate, inst.IsArchived())
+	statusIcon = modernStatusIcon(statusIcon) // Patch 57
 
 	status := statusStyle.Render(statusIcon)
 
@@ -22457,6 +22469,10 @@ func (h *Home) renderSessionItem(
 		titleStyle = SessionTitleError
 	default:
 		titleStyle = SessionTitleDefault
+	}
+	// Patch 57: a stopped row recedes, so the live ones stand out.
+	if modernStyle && statusIcon == modernStoppedGlyph {
+		titleStyle = lipgloss.NewStyle().Foreground(ColorTextDim)
 	}
 
 	// Issue #391: per-session color tint. When the user has set
@@ -22488,8 +22504,12 @@ func (h *Home) renderSessionItem(
 		selectionPrefix = SessionSelectionPrefix.Render("▶")
 		titleStyle = SessionTitleSelStyle
 		toolStyle = SessionStatusSelStyle
-		statusStyle = SessionStatusSelStyle
-		status = statusStyle.Render(statusIcon)
+		// Patch 57: the modern selection bar is a background behind the whole
+		// row, so the status glyph keeps its own colour on it.
+		if !modernStyle {
+			statusStyle = SessionStatusSelStyle
+			status = statusStyle.Render(statusIcon)
+		}
 		// Tree connector also gets selection styling
 		treeStyle = TreeConnectorSelStyle
 		// Rebuild baseIndent with selection arrow for sub-sessions
@@ -22504,7 +22524,7 @@ func (h *Home) renderSessionItem(
 
 	// Patch 45 (provider badge): one coloured symbol after the status glyph.
 	if h.showProviderBadge && (listWidth <= 0 || listWidth >= 40) {
-		status += " " + renderProviderBadge(instTool, selected)
+		status += " " + renderProviderBadge(instTool, selected && !modernStyle)
 	}
 
 	tool := toolStyle.Render(" " + instTool)
@@ -22716,7 +22736,7 @@ func (h *Home) renderSessionItem(
 		h.renderWrappedSessionRow(b, wrappedSessionRow{
 			item: item, selected: selected, listWidth: listWidth,
 			line1Prefix: strings.Repeat(" ", leftGutterWidth) + baseIndent + selectionPrefix +
-				treeStyle.Render(treeConnector) + windowChevron + status + " ",
+				treeStyle.Render(treeGlyph(treeConnector)) + windowChevron + status + " ",
 			statusWidth: cellWidth(status),
 			title:       displayTitle,
 			titleStyle:  titleStyle,
@@ -22731,7 +22751,7 @@ func (h *Home) renderSessionItem(
 	// Include the stored slot in the existing badge/title cell budget. Normal
 	// titles need the same reservation as auto-names so the badge stays visible.
 	reserved := leftGutterWidth + cellWidth(baseIndent) + cellWidth(selectionPrefix) +
-		cellWidth(treeStyle.Render(treeConnector)) + cellWidth(windowChevron) +
+		cellWidth(treeStyle.Render(treeGlyph(treeConnector))) + cellWidth(windowChevron) +
 		cellWidth(status) + 1 + cellWidth(tool) +
 		cellWidth(maestroBadge) + cellWidth(yoloBadge) + cellWidth(worktreeBadge) +
 		cellWidth(sandboxBadge) + cellWidth(archivedBadge) + cellWidth(multiRepoBadge) + cellWidth(sshBadge) +
@@ -22813,7 +22833,7 @@ func (h *Home) renderSessionItem(
 		strings.Repeat(" ", leftGutterWidth),
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeConnector),
+		treeStyle.Render(treeGlyph(treeConnector)),
 		windowChevron,
 		status,
 		title,
@@ -22874,7 +22894,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		if item.ParentIsLastInGroup {
 			baseIndent = groupIndent + "   " // No continuation needed
 		} else {
-			baseIndent = groupIndent + " " + treeStyle.Render("│") + " "
+			baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│")) + " "
 		}
 	}
 
@@ -22896,7 +22916,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		// Rebuild baseIndent with selection styling
 		if item.Level > 1 && !item.ParentIsLastInGroup {
 			groupIndent := strings.Repeat(treeEmpty, max(0, item.Level-2))
-			baseIndent = groupIndent + " " + treeStyle.Render("│") + " "
+			baseIndent = groupIndent + " " + treeStyle.Render(treeGlyph("│")) + " "
 		}
 	}
 
@@ -22918,7 +22938,7 @@ func (h *Home) renderWindowItem(b *strings.Builder, item session.Item, selected 
 		strings.Repeat(" ", leftGutterWidth), // align with group/session hotkey gutter
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeConnector),
+		treeStyle.Render(treeGlyph(treeConnector)),
 		winLabel,
 		winName,
 		toolBadge,
@@ -23971,7 +23991,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		statusIcon = "✕"
 		statusColor = ColorRed
 	case session.StatusStopped:
-		statusIcon = "■"
+		statusIcon = modernStatusIcon("■")
 		statusColor = ColorTextDim
 	}
 	statusText := string(selectedStatus)
@@ -24003,7 +24023,12 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// Info lines: path and activity time
 	infoStyle := lipgloss.NewStyle().Foreground(ColorText)
 	pathStr := truncatePath(selected.ProjectPath, width-4)
-	b.WriteString(infoStyle.Render("📁 " + pathStr))
+	if modernStyle { // Patch 57: labelled rows, like the tool section below
+		pathStr = "Path:    " + truncatePath(selected.ProjectPath, width-10)
+	} else {
+		pathStr = "📁 " + pathStr
+	}
+	b.WriteString(infoStyle.Render(pathStr))
 	b.WriteString("\n")
 
 	// Activity time - shows when session was last active. Composed with
@@ -24018,7 +24043,12 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	confirmedTs, confirmedObserved := selected.LastObservedActivity()
 	activityTime := sessionActivityTime(selected.CreatedAt, selected.LastStartedAt, selected.LastActivityAt(), selected.LastAccessedAt, confirmedTs, confirmedObserved, previewHookStatus)
 	activityStr := formatActivityStamp(activityTime, selectedStatus == session.StatusRunning)
-	b.WriteString(infoStyle.Render("⏱ " + activityStr))
+	if modernStyle {
+		activityStr = "Active:  " + strings.TrimPrefix(activityStr, "active ")
+	} else {
+		activityStr = "⏱ " + activityStr
+	}
+	b.WriteString(infoStyle.Render(activityStr))
 	b.WriteString("\n")
 
 	// Patch 12 (B): the restart-immune companion. The ⏱ line above answers
@@ -24037,12 +24067,19 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// "unknown" is noise. Harnesses with no prompt edge (Hermes) stay blank
 	// permanently, which is honest.
 	if promptAt := selected.LastPromptAt(); !promptAt.IsZero() {
-		b.WriteString(infoStyle.Render("💬 last prompt: " + formatActivityStamp(promptAt, false)))
+		promptLabel := "💬 last prompt: "
+		if modernStyle {
+			promptLabel = "Prompt:  "
+		}
+		b.WriteString(infoStyle.Render(promptLabel + formatActivityStamp(promptAt, false)))
 		b.WriteString("\n")
 	}
 
 	// Patch 20: the Deck's own ID (the tool's session ID is shown in its section below).
 	if line := deckIDPreviewLine(selected); line != "" {
+		if modernStyle {
+			line = strings.TrimPrefix(line, "🆔 ")
+		}
 		b.WriteString(infoStyle.Render(line))
 		b.WriteString("\n")
 	}
@@ -24058,7 +24095,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 	// has no tmux to view, so the line is for live ones.
 	if selectedStatus != session.StatusStopped {
 		previewViewers, previewViewersKnown := selected.ViewersCached()
-		b.WriteString(infoStyle.Render(viewersLine(previewViewers, previewViewersKnown, time.Now())))
+		b.WriteString(infoStyle.Render(modernViewersLine(viewersLine(previewViewers, previewViewersKnown, time.Now()))))
 		b.WriteString("\n")
 	}
 
@@ -25605,7 +25642,7 @@ func (h *Home) renderGroupPreview(group *session.Group, width, height int) strin
 			case session.StatusError:
 				statusIcon, statusColor = "✕", ColorRed
 			case session.StatusStopped:
-				statusIcon, statusColor = "■", ColorTextDim
+				statusIcon, statusColor = modernStatusIcon("■"), ColorTextDim
 			}
 			status := lipgloss.NewStyle().Foreground(statusColor).Render(statusIcon)
 			name := lipgloss.NewStyle().Foreground(ColorText).Render(sess.Title)
@@ -26509,15 +26546,19 @@ func (h *Home) renderFilterBarHintSegs() (segs []string, scopeIdx int) {
 		scopeIdx = len(segs)
 		segs = append(segs, h.renderArchiveScopeControl())
 	}
-	segs = append(segs, []string{
-		mark("!", h.statusFilter == session.StatusRunning) +
-			mark("@", h.statusFilter == session.StatusWaiting) +
-			mark("#", h.statusFilter == session.StatusIdle) +
-			mark(FilterKeyError, h.statusFilter == session.StatusError) +
-			dim.Render(" filter"),
-		mark("0", h.statusFilter == "") + dim.Render(" all"),
-		mark(FilterKeyActive, h.statusFilter == FilterModeActive) + dim.Render(" open"),
-	}...)
+	// Patch 57: the static status-filter hints are dropped until a status
+	// filter is engaged (then they say how to get back). ? lists the keys.
+	if !modernStyle || h.statusFilter != "" {
+		segs = append(segs, []string{
+			mark("!", h.statusFilter == session.StatusRunning) +
+				mark("@", h.statusFilter == session.StatusWaiting) +
+				mark("#", h.statusFilter == session.StatusIdle) +
+				mark(FilterKeyError, h.statusFilter == session.StatusError) +
+				dim.Render(" filter"),
+			mark("0", h.statusFilter == "") + dim.Render(" all"),
+			mark(FilterKeyActive, h.statusFilter == FilterModeActive) + dim.Render(" open"),
+		}...)
+	}
 	// Patch 55: the archive scope control, "^ current·archived·all" with the
 	// active scope highlighted. Each word is a click target (see
 	// recordArchiveScopeHitboxes); ^ cycles through them.

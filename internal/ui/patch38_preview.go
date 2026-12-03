@@ -108,6 +108,9 @@ func renderCollapsibleDivider(label string, width int, collapsed bool) string {
 	labelStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 
 	text := marker + " " + label
+	if modernStyle { // Patch 57
+		return modernSectionDivider(text, width)
+	}
 	side := (width - (cellWidth(text) + 2)) / 2
 	if side < 3 {
 		side = 3
