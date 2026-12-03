@@ -160,14 +160,22 @@ func storedToolStillMatches(stored, current string) bool {
 // checkStoredRecordUnchanged and before it spawns anything. op is one of the
 // switchLockOp constants. A non-nil error refuses the start with nothing done.
 //
-// It is deliberately empty. Planned: refuse when the stored record and the
-// session's live transcript disagree about the account, and guard the resume
-// source.
+// It guards the resume source (WO-DECK-RESUME-STALE-01): when the copies of
+// the Claude conversation this spawn would resume have diverged, it refuses
+// with ErrClaudeResumeSourceDivergent and writes nothing
+// (guardClaudeResumeSource records the failure itself). RestartFresh is not
+// guarded, because it clears the binding and resumes nothing. Codex has its
+// own guard, guardCodexRecovery, which every spawn body already runs. Planned:
+// refuse when the stored record and the session's live transcript disagree
+// about the account.
 //
 // Never call it, or checkStoredRecordUnchanged, from startUnderSwitchLock or
 // startWithMessageUnderSwitchLock. During a switch, the in-memory record is
 // ahead of both the stored row and the transcript the hooks last reported, on
 // purpose, so a check here would refuse the switch's own start of its target.
 func (i *Instance) underSwitchLockPreflight(op string) error {
-	return nil
+	if op == switchLockOpRestartFresh {
+		return nil
+	}
+	return i.guardClaudeResumeSource()
 }

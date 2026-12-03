@@ -432,6 +432,11 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if preview.TargetAccount == inst.Account {
 		return nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: inst.Account, NewAccount: inst.Account, Continuity: "native", Conversation: "no-op: requested account is already active; no restart or native readiness assertion was made", Committed: true, DestinationReady: false}, identityForInstance(inst), identityForInstance(inst)), nil
 	}
+	// WO-DECK-RESUME-STALE-01: refuse before anything is stopped or copied
+	// when the conversation's copies have diverged. Read-only.
+	if err := inst.guardClaudeResumeSource(); err != nil {
+		return nil, err
+	}
 	wasRunning := nativeSwitchRunning(inst)
 	if wasRunning && strings.TrimSpace(inst.ClaudeSessionID) == "" {
 		return nil, fmt.Errorf("refusing native switch for running session %q without an exact Claude session ID; no transcript may be guessed", inst.Title)
