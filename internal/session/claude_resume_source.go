@@ -1064,7 +1064,9 @@ func (i *Instance) claudeResumeGuardSID() string {
 }
 
 // guardClaudeResumeSource is the Claude twin of guardCodexRecovery. It runs
-// before the spawn lock and never writes. It returns nil unless the
+// before the spawn lock, and again under it when a start finds the pane may
+// still run or a restart has restored an orphaned backup. It never writes a
+// conversation copy. It returns nil unless the
 // conversation's copies have diverged. Then it records the prepare failure
 // (recordPrepareFailure, so callers must not record it again) and returns a
 // *ClaudeResumeDivergenceError that wraps ErrClaudeResumeSourceDivergent.
