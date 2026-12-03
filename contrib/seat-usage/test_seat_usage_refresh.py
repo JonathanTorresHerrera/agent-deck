@@ -1,0 +1,263 @@
+"""Tests for seat-usage-refresh (standard library only).
+
+Run from this folder:  python3 -m unittest -v test_seat_usage_refresh
+
+The script computes its paths at import time from HOME and JEV_ROUTER_HOME, so
+each test points both at a fresh temporary directory and loads it anew.
+Fixtures only: no real home, no real credentials.
+"""
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seat-usage-refresh")
+
+HEALTH_ENTRY = {
+    "provider": "claude",
+    "enabled": True,
+    "signed_in": False,
+    "sign_in_note": "claude.ai login ended",
+    "sign_in_changed_at": "2026-12-03T04:48:52.000Z",
+    "probe": {
+        "state": "failing",
+        "last_ok_at": "2026-11-28T15:13:59.000Z",
+        "last_attempt_at": "2026-12-03T08:15:01.000Z",
+        "failing_since": "2026-12-03T05:00:00.000Z",
+        "failures": 4,
+        "detail": "401",
+        "last_logged_at": "2026-12-03T05:00:00.000Z",
+    },
+    "login": {"at": "2026-11-05T10:00:00.000Z", "source": "login-command", "age_days": 27.9, "warn": False},
+    "alert": "signed_out",
+    "alert_since": "2026-12-03T05:10:00.000Z",
+    "notified": {"alert": "signed_out", "login_warn_for": None},
+}
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class RefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seat-usage-test-")
+        self.home = os.path.join(self.tmp, "home")
+        self.router = os.path.join(self.tmp, "router")
+        self.router_win = os.path.join(self.tmp, "router-win")
+        for d in (self.home, self.router, self.router_win):
+            os.makedirs(d)
+        self._env = {k: os.environ.get(k) for k in ("HOME", "JEV_ROUTER_HOME", "CODEX_HOME")}
+        os.environ["HOME"] = self.home
+        os.environ["JEV_ROUTER_HOME"] = self.router
+        os.environ.pop("CODEX_HOME", None)
+        loader = importlib.machinery.SourceFileLoader("seat_usage_refresh_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mod)
+        self.mod.ROUTER_WIN = self.router_win
+        self.out = os.path.join(self.home, ".agent-deck", "seat-usage")
+        self.assertEqual(self.mod.OUT, self.out)
+        self.assertEqual(self.mod.ROUTER, self.router)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- fixtures ----------------------------------------------------------
+
+    def seat_home(self, name, provider="claude", email="a@example.com"):
+        home = os.path.join(self.tmp, "seats", name)
+        os.makedirs(home, exist_ok=True)
+        if provider == "claude":
+            with open(os.path.join(home, ".claude.json"), "w") as f:
+                json.dump({"oauthAccount": {"emailAddress": email, "planDisplayName": "Max"}}, f)
+        return home
+
+    def registry(self, slots):
+        with open(os.path.join(self.router, "accounts.json"), "w") as f:
+            json.dump({"slots": slots}, f)
+
+    def health_file(self, seats, generated_at="2026-12-03T08:15:02.123Z", raw=None):
+        path = os.path.join(self.router, "seat-health.json")
+        with open(path, "w") as f:
+            if raw is not None:
+                f.write(raw)
+            else:
+                json.dump({"version": 1, "generated_at": generated_at, "seats": seats}, f)
+
+    def run_main(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = self.mod.main(list(argv))
+        self.assertEqual(rc, 0)
+        return buf.getvalue()
+
+    def rec(self, name):
+        with open(os.path.join(self.out, name + ".json")) as f:
+            return json.load(f)
+
+    def two_seats(self):
+        self.registry([
+            {"id": "claude-2", "provider": "claude", "home": self.seat_home("claude-2")},
+            {"id": "claude-5", "provider": "claude", "home": self.seat_home("claude-5")},
+        ])
+
+    # -- health ------------------------------------------------------------
+
+    def test_no_health_file_no_health_key(self):
+        self.two_seats()
+        self.run_main()
+        for name in ("claude-2", "claude-5", "codex"):
+            rec = self.rec(name)
+            self.assertNotIn("health", rec, name)
+        self.assertEqual(
+            set(self.rec("claude-2")),
+            {"seat", "provider", "email", "plan", "windows", "usage_observed_at", "checked_at"},
+        )
+
+    def test_health_copied_without_internal_fields(self):
+        self.two_seats()
+        self.health_file({"claude-2": HEALTH_ENTRY})
+        self.run_main()
+        h = self.rec("claude-2")["health"]
+        want = json.loads(json.dumps(HEALTH_ENTRY))
+        del want["notified"]
+        del want["probe"]["last_logged_at"]
+        want["generated_at"] = "2026-12-03T08:15:02.123Z"
+        self.assertEqual(h, want)
+        self.assertNotIn("health", self.rec("claude-5"), "a seat absent from the file gets no health")
+        # The source file is read, never rewritten.
+        with open(os.path.join(self.router, "seat-health.json")) as f:
+            self.assertIn("notified", json.load(f)["seats"]["claude-2"])
+
+    def test_health_with_null_parts(self):
+        self.two_seats()
+        entry = {"provider": "claude", "enabled": True, "signed_in": None, "probe": None,
+                 "login": None, "alert": "ok", "alert_since": None}
+        self.health_file({"claude-2": entry, "claude-5": None})
+        self.run_main()
+        h = self.rec("claude-2")["health"]
+        self.assertIsNone(h["probe"])
+        self.assertIsNone(h["signed_in"])
+        self.assertEqual(h["generated_at"], "2026-12-03T08:15:02.123Z")
+        self.assertNotIn("health", self.rec("claude-5"), "a null entry is no health")
+
+    def test_unreadable_health_file_is_ignored(self):
+        self.two_seats()
+        for raw in ("", "{\"seats\": {\"claude-2\": ", "[]", "{\"seats\": []}"):
+            self.health_file(None, raw=raw)
+            self.run_main()
+            self.assertNotIn("health", self.rec("claude-2"), repr(raw))
+
+    def test_alias_records_get_their_owners_health(self):
+        claude_default = os.path.join(self.home, ".claude")
+        os.makedirs(claude_default)
+        with open(os.path.join(claude_default, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": {"emailAddress": "d@example.com"}}, f)
+        codex_default = os.path.join(self.home, ".codex")
+        os.makedirs(codex_default)
+        self.registry([
+            {"id": "claude-1", "provider": "claude", "home": claude_default},
+            {"id": "codex-3", "provider": "codex", "home": codex_default},
+        ])
+        codex_entry = dict(HEALTH_ENTRY, provider="codex",
+                           login={"at": None, "source": None, "age_days": None, "warn": False})
+        self.health_file({"claude-1": HEALTH_ENTRY, "codex-3": codex_entry})
+        self.run_main()
+        self.assertEqual(self.rec("claude")["default_of"], "claude-1")
+        self.assertEqual(self.rec("claude")["health"], self.rec("claude-1")["health"])
+        self.assertEqual(self.rec("codex")["health"], self.rec("codex-3")["health"])
+        self.assertEqual(self.rec("codex")["health"]["provider"], "codex")
+
+    def test_alias_on_single_seat_run(self):
+        claude_default = os.path.join(self.home, ".claude")
+        os.makedirs(claude_default)
+        self.registry([{"id": "claude-1", "provider": "claude", "home": claude_default}])
+        self.health_file({"claude-1": HEALTH_ENTRY})
+        self.run_main("--seat", "claude-1")
+        self.assertEqual(self.rec("claude")["health"]["alert"], "signed_out")
+
+    # -- archive -----------------------------------------------------------
+
+    def stale(self, name, days, checked=True):
+        os.makedirs(self.out, exist_ok=True)
+        rec = {"seat": name}
+        if checked:
+            rec["checked_at"] = iso(datetime.now(timezone.utc) - timedelta(days=days))
+        path = os.path.join(self.out, name + ".json")
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        return path
+
+    def archived(self):
+        d = os.path.join(self.out, "archive")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_full_run_archives_old_unwritten_files(self):
+        self.two_seats()
+        self.stale("claude-old", 8)
+        self.stale("claude-recent", 6)
+        os.makedirs(os.path.join(self.out, "sub.json"))  # a folder, not a file
+        with open(os.path.join(self.out, "notes.txt"), "w") as f:
+            f.write("x")
+        out = self.run_main()
+        self.assertFalse(os.path.exists(os.path.join(self.out, "claude-old.json")))
+        moved = self.archived()
+        self.assertEqual(len(moved), 1, moved)
+        self.assertRegex(moved[0], r"^claude-old\.\d{8}T\d{6}Z\.json$")
+        with open(os.path.join(self.out, "archive", moved[0])) as f:
+            self.assertEqual(json.load(f)["seat"], "claude-old")
+        self.assertEqual(sum("archived" in l for l in out.splitlines()), 1, out)
+        self.assertIn("claude-old.json", out)
+        for keep in ("claude-recent.json", "claude-2.json", "claude-5.json", "codex.json", "notes.txt"):
+            self.assertTrue(os.path.exists(os.path.join(self.out, keep)), keep)
+
+    def test_seat_written_this_run_is_never_archived(self):
+        self.two_seats()
+        self.stale("claude-2", 30)  # overwritten by this run, so fresh
+        self.run_main()
+        self.assertEqual(self.archived(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.out, "claude-2.json")))
+
+    def test_registry_that_failed_to_load_sweeps_nothing_recent(self):
+        # No registry: only the codex fallback is written. Seats refreshed an
+        # hour ago must stay.
+        self.stale("claude-2", 1 / 24)
+        self.stale("claude-5", 3)
+        self.run_main()
+        self.assertEqual(self.archived(), [])
+
+    def test_single_seat_run_archives_nothing(self):
+        self.two_seats()
+        self.stale("claude-old", 30)
+        self.run_main("--seat", "claude-2")
+        self.assertEqual(self.archived(), [])
+        self.assertTrue(os.path.exists(os.path.join(self.out, "claude-old.json")))
+
+    def test_file_without_checked_at_falls_back_to_mtime(self):
+        self.two_seats()
+        old = self.stale("broken-old", 0, checked=False)
+        with open(old, "w") as f:
+            f.write("{not json")
+        t = (datetime.now(timezone.utc) - timedelta(days=9)).timestamp()
+        os.utime(old, (t, t))
+        self.stale("broken-new", 0, checked=False)
+        self.run_main()
+        self.assertEqual(len(self.archived()), 1)
+        self.assertTrue(self.archived()[0].startswith("broken-old."))
+        self.assertTrue(os.path.exists(os.path.join(self.out, "broken-new.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()

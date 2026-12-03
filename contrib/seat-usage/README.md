@@ -17,3 +17,21 @@ It reads local files only: Claude seats' `.claude.json` plus Jev's usage tap and
 `/usage` probe files, and Codex seats' `auth.json` claims plus the newest
 `rate_limits` event in their session logs. A Codex seat nobody has used shows its
 last known usage; it is not probed.
+
+**Seat health (patch 58).** When Jev's `~/.aida-router/seat-health.json` exists
+(`JEV_ROUTER_HOME` overrides the folder), each seat's entry is copied into its
+record under `health`, with the file's `generated_at` added and Jev's internal
+`notified` and `probe.last_logged_at` left out. The `claude` / `codex` alias
+records get the health of the registry seat that owns the same login. A missing
+or unreadable file means no `health` key, and the deck draws exactly what it
+drew before. With it, the PREVIEW pane says when a seat is signed out, when its
+usage check keeps failing and when its login is near the end of its life, and
+the header shows one badge while any seat needs attention.
+
+**Archive, never delete.** A full run (no `--seat`) moves every `*.json` in
+`seat-usage/` that it did not write and whose `checked_at` is more than 7 days
+old (a file without one: its modification time) to
+`seat-usage/archive/<name>.<UTC stamp>.json`, printing one line per file. The
+7-day guard means a seat that is still refreshed is never swept, even by a run
+whose registry failed to load. Tests: `python3 -m unittest -v
+test_seat_usage_refresh` in this folder.

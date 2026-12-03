@@ -14,7 +14,13 @@ Local files only, no network and no paid calls:
   Codex   email/plan  <CODEX_HOME>/auth.json  id_token claims (decoded, never printed)
           usage       the newest rate_limits event in <CODEX_HOME>/sessions/**/rollout-*.jsonl
 
+  Health  Jev's ~/.aida-router/seat-health.json (sign-in, probe, login age);
+          each seat's entry is copied under "health", the alias records get
+          their owner's. No file, no "health" key.
+
 Run hourly by seat-usage-refresh.timer and by agent-deck after a seat switch.
+A full run (no --seat) moves a *.json it did not write, whose checked_at is
+more than 7 days old, to seat-usage/archive/<name>.<UTC stamp>.json.
 """
 import base64
 import glob
@@ -23,7 +29,7 @@ import os
 import sys
 import time
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 OUT = os.path.join(HOME, ".agent-deck", "seat-usage")
@@ -196,6 +202,73 @@ def find_key(o, key):
     return None
 
 
+def seat_health():
+    """seat -> health entry from Jev's <router home>/seat-health.json, each with
+    the file's generated_at and without what is internal to Jev (notified,
+    probe.last_logged_at). Missing or unreadable file: {}."""
+    doc = load_json(os.path.join(ROUTER, "seat-health.json"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("seats"), dict):
+        return {}
+    out = {}
+    for name, entry in doc["seats"].items():
+        if not isinstance(entry, dict):
+            continue
+        h = {k: v for k, v in entry.items() if k != "notified"}
+        if isinstance(h.get("probe"), dict):
+            h["probe"] = {k: v for k, v in h["probe"].items() if k != "last_logged_at"}
+        h["generated_at"] = doc.get("generated_at")
+        out[name] = h
+    return out
+
+
+def set_health(rec, health, *names):
+    """Puts the first of names that has a health entry into rec["health"]."""
+    rec.pop("health", None)
+    for n in names:
+        if n in health:
+            rec["health"] = health[n]
+            return
+
+
+# A seat file not written by a full run is moved to archive/ once its
+# checked_at is this old: a seat still being refreshed is never swept, even by
+# a run whose registry failed to load.
+ARCHIVE_AFTER_DAYS = 7
+
+
+def archive_stale(keep):
+    try:
+        names = sorted(os.listdir(OUT))
+    except OSError:
+        return
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    for fname in names:
+        path = os.path.join(OUT, fname)
+        if not fname.endswith(".json") or fname[:-5] in keep or not os.path.isfile(path):
+            continue
+        checked = None
+        rec = load_json(path)
+        if isinstance(rec, dict) and isinstance(rec.get("checked_at"), str):
+            try:
+                checked = datetime.fromisoformat(rec["checked_at"].replace("Z", "+00:00"))
+            except ValueError:
+                checked = None
+        if checked is None or checked.tzinfo is None:
+            # No usable checked_at (an unreadable file): its mtime is the last write.
+            checked = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc)
+        if now - checked <= timedelta(days=ARCHIVE_AFTER_DAYS):
+            continue
+        dest_dir = os.path.join(OUT, "archive")
+        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+        dest = os.path.join(dest_dir, f"{fname[:-5]}.{stamp}.json")
+        try:
+            os.replace(path, dest)
+            print(f"seat-usage-refresh: archived {fname} (checked {checked.strftime('%Y-%m-%dT%H:%M:%SZ')}) to archive/")
+        except OSError as e:
+            print(f"seat-usage-refresh: archive {fname}: {e}", file=sys.stderr)
+
+
 def write(rec):
     os.makedirs(OUT, mode=0o700, exist_ok=True)
     rec["checked_at"] = now_iso()
@@ -216,12 +289,22 @@ def main(argv):
             print(__doc__)
             return 0
     all_seats = seats()
+    health = seat_health()
+    aliases = {alias for alias, _, _ in default_logins()}
+
+    def owner_of(name, prov, home):
+        return next((n for n, (pv, h) in all_seats.items()
+                     if n != name and pv == prov and os.path.normpath(h) == os.path.normpath(home)), None)
+
     names = [n for n in all_seats if not want or n in want]
-    written = {}
+    written, aliased = {}, set()
     for n in names:
         prov, home = all_seats[n]
         try:
             rec = claude_seat(n, home) if prov == "claude" else codex_seat(n, home)
+            # "codex" is also a seat of its own (seats() adds it): it carries the
+            # health of the registry seat that owns the same login.
+            set_health(rec, health, n, *([owner_of(n, prov, home)] if n in aliases else []))
             write(rec)
             written[n] = rec
         except Exception as e:  # one bad seat never stops the rest
@@ -232,13 +315,17 @@ def main(argv):
     for alias, prov, home in default_logins():
         if alias in all_seats or (want and alias not in want and not want & set(written)):
             continue
-        owner = next((n for n, (pv, h) in all_seats.items() if pv == prov and os.path.normpath(h) == os.path.normpath(home)), None)
+        owner = owner_of(alias, prov, home)
         try:
             rec = dict(written.get(owner) or (claude_seat(owner or alias, home) if prov == "claude" else codex_seat(owner or alias, home)))
             rec["seat"], rec["default_of"] = alias, owner or home
+            set_health(rec, health, *([owner] if owner else []))
             write(rec)
+            aliased.add(alias)
         except Exception as e:
             print(f"seat-usage-refresh: {alias}: {e}", file=sys.stderr)
+    if not want:
+        archive_stale(set(written) | aliased)
     print(f"seat-usage-refresh: {len(names)} seat(s) at {now_iso()}")
     return 0
 
