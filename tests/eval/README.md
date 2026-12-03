@@ -59,10 +59,15 @@ GOTOOLCHAIN=go1.26.10 go test -tags eval_smoke -v \
 across all CI workflows (bumped from 1.24.0 in #1054 to close stdlib CVEs
 and unblock dependabot bumps that require Go 1.25+).
 
-The existing Eval CI job builds one CLI from its exact checkout before either
+Both Eval CI steps build one CLI from their exact checkout before either
 `go test` command starts. Build, executable permissions and digest preparation
-share a 180-second process-group deadline inside the unchanged six-minute job.
-The workflow owns its newly created private directory and removes it on exit.
+share a 180-second process-group deadline. The smoke job remains six minutes;
+the release Eval step remains ten minutes inside the 90-minute release job,
+with the original six-minute timeout on each full-tier `go test` command.
+The release preparation also resolves and validates its checkout commit inside
+that same deadline: a manual dispatch can check out a tag different from
+`GITHUB_SHA`. The workflow owns its newly created private directory and removes
+it on exit.
 Each package admits that job's supplied regular executable without following
 symlinks, checking ownership, bounded size and expected SHA256. Invalid supplied
 fixtures fail without rebuilding. Package cleanup never removes the shared path.
