@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -25,4 +26,16 @@ func TestSetAccountInstalledCopyWarning(t *testing.T) {
 	require.Contains(t, warning, `copied into account "acct-b"`)
 	require.Contains(t, warning, "(attempt sw-1)")
 	require.Contains(t, warning, `still uses account "acct-a"`)
+}
+
+// A switch whose session record changed while it ran (another account, or the
+// record removed) fails its commit and leaves the session stopped. The record
+// no longer names the old account, so saying the session still uses it is
+// wrong; the error already says the session was left stopped and what to do.
+func TestSetAccountInstalledCopyWarning_RecordChangedDuringTheSwitch(t *testing.T) {
+	recordChanged := fmt.Errorf("%w: it now names account %q and tool %q; the session was left stopped. Start it again to run it on the account its record names",
+		session.ErrSwitchRecordChanged, "personal", "claude")
+	warning := setAccountInstalledCopyWarning(failedSwitch(&session.HarnessSwitchProgress{AttemptID: "sw-1", TranscriptInstalled: true}, recordChanged), "personal", "work")
+	require.NotContains(t, warning, "still uses account")
+	require.Empty(t, warning, "nothing is added to the error")
 }
