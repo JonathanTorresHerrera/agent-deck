@@ -14371,6 +14371,17 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 			time.Sleep(checkDelay)
 		}
 
+		raw, captureErr := p.CapturePaneFresh()
+		// Claude's folder-trust prompt came up after the text was typed. Enter
+		// would answer it, and it is no cleared composer: press nothing, and
+		// say that the prompt stopped the message. It outranks the status
+		// below: Claude shows the prompt when it starts, before it takes any
+		// input, so an "active" status beside it is no delivery (a pane title
+		// can still show an earlier spinner).
+		if captureErr == nil && tmux.ClaudeTrustPromptOpen(raw) {
+			return tmux.ErrClaudeTrustPromptAfterText
+		}
+
 		// Tool-agnostic success: the status detector recognizes claude and codex
 		// "active", so a transition to active proves the Enter was accepted and
 		// the agent began processing the message.
@@ -14378,18 +14389,12 @@ func deliverToConductorPaneAttributed(p conductorPane, msg string, ownPasteMarke
 			return nil
 		}
 
-		raw, err := p.CapturePaneFresh()
-		if err != nil {
+		if captureErr != nil {
 			continue
 		}
 		content := tmux.StripANSI(raw)
 
 		switch {
-		case tmux.ClaudeTrustPromptOpen(content):
-			// The prompt came up after the text was typed. Enter would answer
-			// it, and it is no cleared composer: press nothing, and say that
-			// the prompt stopped the message.
-			return tmux.ErrClaudeTrustPromptAfterText
 		case send.HasUnsentComposerPrompt(content, msg):
 			// Introspectable composer still holds the message: the trailing
 			// Enter was swallowed, so re-press it. Surface a tmux rejection

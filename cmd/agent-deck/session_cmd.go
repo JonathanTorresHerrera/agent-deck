@@ -5414,19 +5414,14 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 
 		unsentPromptDetected := false
 		queueAcknowledged := false
+		trustPromptOpen := false
 		// paneNow is this iteration's observation (raw ANSI + whether the
 		// capture succeeded at all), and is what the attribution gate reads.
 		captured, captureErr := target.CapturePaneFresh()
 		paneNow := send.CaptureOutcome(captured, captureErr)
 		obs.Observe(paneNow)
 		if paneNow.OK {
-			if !sawActiveAfterSend && tmux.ClaudeTrustPromptOpen(captured) {
-				// The prompt came up after the text was typed, so it stopped
-				// the message. Stop here: once a person answers it, the input
-				// box is empty again, and the verdict below would read that as
-				// the message taken. A turn that already started outranks it.
-				return deliverySendFailed, tmux.ErrClaudeTrustPromptAfterText
-			}
+			trustPromptOpen = tmux.ClaudeTrustPromptOpen(captured)
 			content := tmux.StripANSI(captured)
 			unsentPromptDetected = send.ComposerHoldsPasteMarker(captured, tmux.StripANSI) || send.HasUnsentComposerPrompt(content, message)
 			queueAcknowledged = claudeQueueAcknowledged(content)
@@ -5464,6 +5459,19 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 			if queueAcknowledged {
 				return deliveryQueued, nil
 			}
+		}
+		if trustPromptOpen {
+			// The prompt came up after the text was typed, so it stopped the
+			// message, whatever a status read before it said. Claude shows the
+			// prompt when it starts, before it takes any input, so that read
+			// was no turn of this message: the pinned status holds a prompt
+			// that comes right after work active, and a pane title can still
+			// show an earlier spinner. Only the turn's own record comes first:
+			// the transcript's, read before each look, or the hook edge above.
+			// Stop here also because once a person answers the prompt, the
+			// input box is empty again, and the verdict below would read that
+			// as the message taken.
+			return deliverySendFailed, tmux.ErrClaudeTrustPromptAfterText
 		}
 		status, err := target.GetStatus()
 
@@ -5536,8 +5544,12 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 	// evidence, never its absence (issue #1793): one last fresh frame goes to
 	// the observer, then it classifies.
 	if opts.verifyDelivery {
-		if sawActiveAfterSend {
-			// The agent went active after the send: it took the message up.
+		final, finalErr := target.CapturePaneFresh()
+		// The agent went active after the send: it took the message up. Not
+		// when the last look finds Claude's folder-trust prompt, which
+		// outranks a status read here as on every look above; the verdict
+		// then names the prompt.
+		if sawActiveAfterSend && !(finalErr == nil && tmux.ClaudeTrustPromptOpen(final)) {
 			obs.NoteTurnStarted()
 		}
 		if sawDeliveryEvidence && !arrivalBaseline.paneOK {
@@ -5547,7 +5559,6 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 			// is not this send arriving (#1978).
 			obs.NoteBodyArrived()
 		}
-		final, finalErr := target.CapturePaneFresh()
 		obs.Observe(send.CaptureOutcome(final, finalErr))
 		v := obs.Verdict(opts.maxRetries, verificationWindow(opts.maxRetries, opts.checkDelay))
 		switch v.Outcome {
