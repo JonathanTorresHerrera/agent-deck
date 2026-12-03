@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -261,40 +262,52 @@ func waitSwitchIdle(pane switchExitPane, tool string, lookOnly bool) (exitDialog
 	}
 }
 
-// Claude asks what to do with scheduled tasks before exiting. Only this
-// exact dialog is safe to automate; other dialogs still block the switch.
+// claudeBackgroundExitSelection returns which option is selected in the dialog
+// Claude shows before it exits with background work running, if that dialog
+// has the keyboard. Only this exact dialog is safe to automate; other dialogs
+// still block the switch.
+//
+// The dialog has the keyboard only while it is the last thing on screen, so
+// from the bottom up it must be its footer, then its three options in order
+// with one of them marked, and its title somewhere above them. Its text quoted
+// higher up, with an input box, a status line or another dialog below it, is
+// never answered: a key would go to whatever is below. Enter on a limit menu
+// can spend money. Claude shortens the list of tasks so that the whole dialog
+// fits on screen, so the title is looked for on the whole screen, however long
+// the list. Claude doesn't always offer "Move to background and exit", and
+// without it no option keeps the work, so that dialog isn't answered either.
 func claudeBackgroundExitSelection(raw string) (int, bool) {
-	lines := strings.Split(tmux.StripANSI(raw), "\n")
-	if len(lines) > 30 {
-		lines = lines[len(lines)-30:]
+	var lines []string
+	for _, line := range strings.Split(tmux.StripANSI(raw), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
 	}
-	content := strings.Join(lines, "\n")
-	if !strings.Contains(content, "Background work is running") ||
-		!strings.Contains(content, "Exit and stop tasks") ||
-		!strings.Contains(content, "Move to background and exit") ||
-		!strings.Contains(content, "Stay") ||
-		!strings.Contains(content, "Enter to confirm") {
+	options := [...]string{"1. Exit and stop tasks", "2. Move to background and exit", "3. Stay"}
+	first := len(lines) - 1 - len(options)
+	if first < 1 || lines[len(lines)-1] != "Enter to confirm · Esc to cancel" {
 		return 0, false
 	}
-	// The lowest highlighted line belongs to the dialog that has the keyboard.
-	// If it isn't one of these options, this dialog is only quoted above another
-	// one, and a key would go to that one. Enter on a limit menu can spend money.
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if !strings.HasPrefix(line, "> ") && !strings.HasPrefix(line, "❯ ") {
-			continue
+	selected := 0
+	for i, option := range options {
+		line := lines[first+i]
+		for _, marker := range []string{"> ", "❯ "} {
+			if rest, ok := strings.CutPrefix(line, marker); ok {
+				if selected != 0 {
+					return 0, false
+				}
+				selected, line = i+1, strings.TrimSpace(rest)
+				break
+			}
 		}
-		switch {
-		case strings.Contains(line, "1. Exit and stop tasks"):
-			return 1, true
-		case strings.Contains(line, "2. Move to background and exit"):
-			return 2, true
-		case strings.Contains(line, "3. Stay"):
-			return 3, true
+		if line != option {
+			return 0, false
 		}
+	}
+	if selected == 0 || !slices.Contains(lines[:first], "Background work is running") {
 		return 0, false
 	}
-	return 0, false
+	return selected, true
 }
 
 // claudeWeeklyLimitMenu returns the screen's text, without blank lines, if it

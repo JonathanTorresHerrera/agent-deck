@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,7 +60,18 @@ type RestartRow struct {
 	AuthDeath    bool                        `json:"auth_death,omitempty"`
 }
 
+// sessionRestart restarts one session, or every active one. A single restart
+// refused with session.ErrStaleSessionRecord (an account switch committed after
+// the load) is loaded again and tried once more, as sessionStart does.
 func (deps Deps) sessionRestart(ctx context.Context, in SessionRestartIn) (SessionRestartOut, error) {
+	out, err := deps.sessionRestartOnce(ctx, in)
+	if !in.All && errors.Is(err, session.ErrStaleSessionRecord) {
+		out, err = deps.sessionRestartOnce(ctx, in)
+	}
+	return out, err
+}
+
+func (deps Deps) sessionRestartOnce(ctx context.Context, in SessionRestartIn) (SessionRestartOut, error) {
 	d, err := loadSessionData(in.Profile)
 	if err != nil {
 		return SessionRestartOut{}, err
@@ -88,7 +100,7 @@ func (deps Deps) sessionRestart(ctx context.Context, in SessionRestartIn) (Sessi
 	}
 
 	if err := inst.RestartWithEnv(in.Env); err != nil {
-		return SessionRestartOut{}, &Error{Code: CodeInvalid, Message: fmt.Sprintf("failed to restart session: %v", err), Cause: err}
+		return SessionRestartOut{}, startFailure("restart", err)
 	}
 	if err := inst.VerifySpawned(SpawnVerifyWait); err != nil {
 		return SessionRestartOut{}, d.failSpawn("restart", inst, err)

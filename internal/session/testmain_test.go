@@ -234,6 +234,12 @@ func runTestMain(m *testing.M) int {
 	// See internal/testutil/homeenv.go for the postmortem.
 	cleanupHome := testutil.IsolateHome()
 	defer cleanupHome()
+	// A Claude config dir or Codex home inherited from the developer's shell
+	// points at real conversations: resume-source selection reads every
+	// candidate home (WO-DECK-RESUME-STALE-01), and some helpers write into
+	// $CODEX_HOME when it is set. Tests that need either set it themselves.
+	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
+	_ = os.Unsetenv("CODEX_HOME")
 	// Most session tests replace HOME per case and remove it immediately.
 	// They exercise the existing writers, not the process-owned bus. Explicitly
 	// opt out here so a writer cannot race a case's TempDir cleanup. Dedicated

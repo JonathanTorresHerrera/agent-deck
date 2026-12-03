@@ -48,11 +48,84 @@ func TestHarnessSwitchFailure_PrefixBackupAndReplacementSyncParentDirectory(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installStagedArtifact(stage, destination, hash, false); err != nil {
+	if _, err := installStagedArtifact(stage, destination, hash, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if directorySyncs != 2 {
 		t.Fatalf("directory syncs = %d, want backup and replacement parent syncs", directorySyncs)
+	}
+}
+
+// With archiveOnlyIfHeld, an explicit archive goes ahead only when the stage
+// holds the destination's last conversation record, judged at install time.
+func TestHarnessSwitchFailure_ArchiveOnlyIfHeld(t *testing.T) {
+	turn := func(uuid, clock string) string {
+		return `{"type":"user","uuid":"` + uuid + `","timestamp":"2026-12-01T` + clock + `.000Z"}` + "\n"
+	}
+	for _, tc := range []struct {
+		name        string
+		stage, dest string
+		explicit    bool // archiveDestination, the --archive-destination flag
+		onlyIfHeld  bool
+		archived    bool
+	}{
+		{"a destination with a turn the stage lacks is kept",
+			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), true, true, false},
+		{"a destination whose last turn the stage holds is archived",
+			turn("u1", "03:00:00") + turn("u2", "03:01:00") + turn("u3", "03:02:00"), turn("u1", "03:00:00") + turn("u2", "03:30:00"), true, true, true},
+		{"without it, an explicit archive takes either",
+			turn("u1", "03:00:00") + turn("u2", "03:01:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), true, false, true},
+		// A stale destination (its newest event predates the stage's) is
+		// archived unasked, but under the option only when the stage holds it.
+		{"a stale destination with a turn the stage lacks is kept",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), false, true, false},
+		{"a stale destination whose last turn the stage holds is archived",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00") + turn("u3", "03:30:00"), turn("u1", "03:00:00") + turn("u2", "03:10:00"), false, true, true},
+		{"without it, a stale destination is archived unasked",
+			turn("u1", "03:00:00") + turn("u2", "03:20:00"), turn("u1", "03:00:00") + turn("u9", "03:10:00"), false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			stage := filepath.Join(root, "stage.jsonl")
+			destination := filepath.Join(root, "target", "conversation.jsonl")
+			if err := os.WriteFile(stage, []byte(tc.stage), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(destination, []byte(tc.dest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hash, err := sha256File(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			archived, err := installStagedArtifact(stage, destination, hash, tc.explicit, tc.onlyIfHeld)
+			got, readErr := os.ReadFile(destination)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !tc.archived {
+				if !errors.Is(err, ErrSwitchDestinationDivergent) {
+					t.Fatalf("err = %v, want ErrSwitchDestinationDivergent", err)
+				}
+				if archived != "" || string(got) != tc.dest {
+					t.Fatalf("the destination must stay as it was (archived %q, changed %v)", archived, string(got) != tc.dest)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept, err := os.ReadFile(archived)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(kept) != tc.dest || string(got) != tc.stage {
+				t.Fatal("want the old destination archived and the stage installed")
+			}
+		})
 	}
 }
 
@@ -69,7 +142,7 @@ func TestHarnessSwitchFailure_ConflictingDestinationIsRefused(t *testing.T) {
 	if err := os.WriteFile(destination, []byte(`{"sessionId":"other","message":"do not overwrite"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installStagedArtifact(stage, destination, "not-the-destination-hash", false); err == nil {
+	if _, err := installStagedArtifact(stage, destination, "not-the-destination-hash", false, false); err == nil {
 		t.Fatal("conflicting destination must be refused")
 	}
 	got, err := os.ReadFile(destination)
@@ -107,7 +180,7 @@ func TestHarnessSwitchFailure_DivergedOrNewerDestinationIsPreserved(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = installStagedArtifact(stage, destination, hash, false)
+			_, err = installStagedArtifact(stage, destination, hash, false, false)
 			if err == nil || !strings.Contains(err.Error(), "divergent or newer") {
 				t.Fatalf("install error = %v, want bounded divergent/newer refusal", err)
 			}

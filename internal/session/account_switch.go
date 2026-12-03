@@ -28,9 +28,13 @@ type AccountSwitchOptions struct {
 }
 
 type AccountSwitchResult struct {
-	AttemptID    string
-	OldAccount   string
-	NewAccount   string
+	AttemptID string
+	// OperationID names the switch operation (its journal and receipt).
+	OperationID string
+	OldAccount  string
+	NewAccount  string
+	// MigratedPath is where this switch installed the conversation, or ""
+	// when it installed none (a fresh session, a no-op, a record repair).
 	MigratedPath string
 	Conversation string
 	Restarted    bool
@@ -39,6 +43,15 @@ type AccountSwitchResult struct {
 	// archived to before this switch installed the source's transcript in its
 	// place, or "" when no archive happened.
 	DestinationArchived string
+	// RecordOnly is true when only the record was repaired: a completed
+	// switch's record update had been lost, and nothing was copied.
+	RecordOnly bool
+	// TranscriptInstalled is true when this switch installed the conversation
+	// in the new account.
+	TranscriptInstalled bool
+	// AccountCommitted is true while storage holds the new account this
+	// switch wrote. CommitAccountSwitch updates it.
+	AccountCommitted bool
 
 	// nativeResult is the executor-issued storage-CAS capability. It is kept
 	// private so compatibility callers cannot construct a result that commits
@@ -100,15 +113,27 @@ func SwitchAccount(cfg *UserConfig, inst *Instance, account string, opts Account
 	if conversation == "" {
 		conversation = "no conversation to migrate (fresh session)"
 	}
+	migrated := ""
+	if result.TranscriptInstalled {
+		migrated = result.DestinationPath
+	}
+	operationID := ""
+	if result.Progress != nil {
+		operationID = result.Progress.OperationID
+	}
 	return &AccountSwitchResult{
 		AttemptID:           result.AttemptID,
+		OperationID:         operationID,
 		OldAccount:          result.OldAccount,
 		NewAccount:          result.NewAccount,
-		MigratedPath:        result.DestinationPath,
+		MigratedPath:        migrated,
 		Conversation:        conversation,
 		Restarted:           result.Restarted,
 		Warnings:            result.Warnings,
 		DestinationArchived: result.DestinationArchived,
+		RecordOnly:          result.RecordOnly,
+		TranscriptInstalled: result.TranscriptInstalled,
+		AccountCommitted:    result.AccountCommitted,
 		nativeResult:        result,
 	}, err
 }
@@ -121,7 +146,9 @@ func CommitAccountSwitch(storage *Storage, inst *Instance, result *AccountSwitch
 	if result == nil || result.nativeResult == nil {
 		return errors.New("account switch storage commit is incomplete")
 	}
-	return storage.CommitNativeHarnessSwitch(inst, result.nativeResult)
+	err := storage.CommitNativeHarnessSwitch(inst, result.nativeResult)
+	result.AccountCommitted = result.nativeResult.AccountCommitted
+	return err
 }
 
 // AccountSwitchRestartUnsafe remains a public diagnostic helper for callers

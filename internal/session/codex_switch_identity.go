@@ -185,6 +185,7 @@ func reconcileCodexSwitchBinding(inst *Instance, storage *Storage) error {
 	target.CodexID, target.SessionID = id, id
 	if storage != nil {
 		repair := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, source, target)
+		repair.transcriptProof = proofIDRepair
 		if err := storage.CommitNativeHarnessSwitch(inst, repair); err != nil {
 			return fmt.Errorf("persist refreshed Codex identity: %w", err)
 		}

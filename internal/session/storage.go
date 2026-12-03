@@ -456,6 +456,7 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	UpdateClaudeSessionsWithDedup(instances)
 	updates := make([]statedb.InstanceSnapshot, len(instances))
 	clearIntents := make([]bool, len(instances))
+	var permitted []int // instances whose account change a permission allows
 	for i, inst := range instances {
 		if inst == nil {
 			return nil, fmt.Errorf("nil instance")
@@ -470,6 +471,13 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 			updates[i].Original = snapshot.original
 			updates[i].Stored = snapshot.stored
 		}
+		// A Claude or Codex account moves only with its conversation, which
+		// a full save can't carry (account_change_permission.go).
+		if ok, err := savedAccountChange(inst, updates[i]); err != nil {
+			return nil, err
+		} else if ok {
+			permitted = append(permitted, i)
+		}
 	}
 	groupBatch, err := s.prepareGroupSave(groupTree)
 	if err != nil {
@@ -478,6 +486,9 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	result, err := s.db.MergeRegistrySnapshots(updates, groupBatch.updates)
 	if err != nil {
 		return nil, fmt.Errorf("failed to save instances: %w", err)
+	}
+	for _, i := range permitted {
+		useAccountChangePermission(instances[i], updates[i].Desired.Account)
 	}
 	for i, inst := range instances {
 		// Only the submitted representation was saved. Reading the live model
@@ -556,9 +567,11 @@ func (s *Storage) rememberInstanceSnapshot(inst *Instance, original, stored *sta
 // CommitNativeHarnessSwitch persists a same-harness switch after its lifecycle
 // work has completed. Unlike SaveWithGroups, it does not replay a full stale
 // registry snapshot: it compare-and-swaps the source identity and writes only
-// account, tool, and native-ID fields. Monitor status changes and unrelated
-// sessions/edits therefore survive, while a changed account, command, path, or
-// native ID refuses recovery rather than overwriting a newer operation.
+// account, tool, and native-ID fields, and the Claude transcript path when the
+// result moves it (to the copy in the target account, back to the source on a
+// rollback). Monitor status changes and unrelated sessions/edits therefore
+// survive, while a changed account, command, path, or native ID refuses
+// recovery rather than overwriting a newer operation.
 func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitchResult) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("storage database not initialized")
@@ -581,16 +594,31 @@ func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitc
 		// it must not retry the source-bound CAS or replay lifecycle work.
 		committed, err = s.db.ConfirmNativeHarnessSwitchTarget(target)
 	} else {
-		committed, err = s.db.CommitNativeHarnessSwitch(source, target)
+		// An account moves only with its conversation: the result must say
+		// how the conversation got to where the target account looks for it.
+		if nativeSwitchMovesAccount(source, target) && result.transcriptProof.IsZero() {
+			return fmt.Errorf("commit native harness switch: %w", ErrAccountChangeUnproven)
+		}
+		committed, err = s.db.CommitNativeHarnessSwitchWithToolData(source, target, nativeSwitchToolData(result))
+		if err == nil {
+			// The source-bound CAS ran once. Every later commit of this same
+			// result (the executor's own, then the CLI's or the TUI's) only
+			// confirms the target, instead of failing on the source it moved.
+			result.nativeStorageAcknowledgement = true
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("commit native harness switch: %w", err)
 	}
+	result.AccountCommitted = nativeSwitchMovesAccount(source, target)
 	// A completed-journal retry starts from the old registry row. Reconcile the
 	// exact already-executed mutation here; no stop/start/prompt lifecycle work
 	// is replayed merely to repair storage.
 	inst.Tool, inst.Account = result.nativeTarget.Tool, result.nativeTarget.Account
 	inst.ClaudeSessionID, inst.CodexSessionID = result.nativeTarget.ClaudeID, result.nativeTarget.CodexID
+	if result.transcriptPathSet {
+		inst.ClaudeTranscriptPath = result.transcriptPath
+	}
 	desired, err := instanceToRow(inst)
 	if err != nil {
 		return err
@@ -631,6 +659,15 @@ func (s *Storage) FinalizeCrossHarnessSupersession(source, target *Instance) err
 	}
 	_ = s.db.Touch()
 	return nil
+}
+
+// nativeSwitchToolData is what a native-switch CAS writes beside the account:
+// the Claude transcript path, when the result moves it ("" clears it).
+func nativeSwitchToolData(result *HarnessSwitchResult) map[string]string {
+	if result == nil || !result.transcriptPathSet {
+		return nil
+	}
+	return map[string]string{toolDataClaudeTranscriptPath: result.transcriptPath}
 }
 
 func nativeSwitchStorageIdentity(identity switchIdentity) statedb.NativeHarnessSwitchIdentity {

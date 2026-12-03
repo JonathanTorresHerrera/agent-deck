@@ -45,6 +45,13 @@ type HarnessSwitchProgress struct {
 	ProgressPath   string              `json:"progress_path"`
 	UpdatedAt      time.Time           `json:"updated_at"`
 	Warnings       []string            `json:"warnings,omitempty"`
+	// AccountCommitted, RecordOnly and TranscriptInstalled copy the result's
+	// fields of the same names, so a receipt says which step really happened:
+	// whether storage holds the new account, whether only the record was
+	// repaired, and whether a conversation was installed.
+	AccountCommitted    bool `json:"account_committed"`
+	RecordOnly          bool `json:"record_only"`
+	TranscriptInstalled bool `json:"transcript_installed"`
 }
 
 type HarnessSwitchFailure struct {
@@ -108,6 +115,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		if p := HarnessSwitchProgressFor(result, err); p != nil {
 			p.AttemptID = attempt.ID
 			step = p.activeStep()
+			attempt.recordProgress(p)
 		}
 		if err != nil {
 			outcome = "failed"
@@ -133,15 +141,24 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, err
 	}
 	p.AttemptID = attempt.ID
+	// What this attempt did is its own, even on a receipt it shares with an
+	// earlier attempt of the same operation.
+	p.AccountCommitted, p.RecordOnly, p.TranscriptInstalled = false, false, false
 	opts.progress = p
 	activeHarnessSwitchProgress.Store(inst.ID, func(step string) { setSwitchStep(opts, step) })
 	defer activeHarnessSwitchProgress.Delete(inst.ID)
-	setSwitchStep(opts, "waiting_for_idle")
+	setSwitchStep(opts, "preflight")
 	defer func() {
 		if err == nil && result != nil && result.Committed && opts.Storage != nil {
 			err = opts.Storage.CommitNativeHarnessSwitch(inst, result)
 		}
 		p.FinalAccount = inst.Account
+		if result != nil {
+			// The executor marks an install on the progress as it happens, so
+			// a failure after it still says the conversation was installed.
+			p.AccountCommitted, p.RecordOnly = result.AccountCommitted, result.RecordOnly
+			p.TranscriptInstalled = p.TranscriptInstalled || result.TranscriptInstalled
+		}
 		if err != nil {
 			p.Status, p.Reason = "failed", err.Error()
 			for i := range p.Steps {
@@ -307,9 +324,7 @@ func newHarnessSwitchProgress(inst *Instance, opts HarnessSwitchOptions) (*Harne
 	}
 	request := switchRequestGeneration(identityForInstance(inst), opts.Target, opts.NoStart)
 	p := &HarnessSwitchProgress{OperationID: switchOperationIDForRequest(inst.ID, request), InstanceID: inst.ID, Title: inst.Title, TargetAccount: opts.Target.Account, FinalAccount: inst.Account, Status: "running", LogPath: logPath, JournalPath: path, ProgressPath: path}
-	for _, s := range [][2]string{{"waiting_for_idle", "Waiting for idle"}, {"stopping", "Stopping (graceful exit)"}, {"resolve_session_id", "Resolving session ID"}, {"switching_account", "Switching account -> " + displaySwitchAccount(opts.Target.Account)}, {"resuming", "Resuming"}, {"verifying", "Verifying the new account is active"}} {
-		p.Steps = append(p.Steps, HarnessSwitchStep{ID: s[0], Name: s[1], Status: "pending"})
-	}
+	p.Steps = harnessSwitchSteps(opts.Target.Account, nil)
 	if opts.OperationID != "" {
 		if !validSwitchIdentity(opts.OperationID) || len(opts.OperationID) > 200 {
 			return nil, fmt.Errorf("invalid switch operation ID")
@@ -319,20 +334,92 @@ func newHarnessSwitchProgress(inst *Instance, opts HarnessSwitchOptions) (*Harne
 			if prior.TargetAccount != opts.Target.Account {
 				return nil, fmt.Errorf("switch progress target changed")
 			}
+			// An older build's receipt has fewer steps; keep what it recorded.
+			prior.Steps = harnessSwitchSteps(opts.Target.Account, prior.Steps)
 			return prior, nil
 		}
 	}
 	return p, nil
 }
 
+// harnessSwitchSteps lists a switch's steps in the order they happen. Steps
+// a run skips stay pending, and are marked skipped when it succeeds:
+//
+//	preflight           checks before anything is saved, stopped or copied
+//	waiting_for_idle    waits for a running source to finish its turn
+//	copying             stages a copy of the source conversation
+//	stopping            stops the source
+//	resolve_session_id  proves the exact conversation (and reads it again)
+//	installing          installs the final copy in the target account
+//	switching_account   commits the target account
+//	record_repair       repairs only the record of a completed switch
+//	resuming            starts the session on the target account
+//	verifying           checks that the target account is active
+//
+// Steps in prior keep their status and times, so a receipt written by an
+// older build gains the steps it did not know.
+func harnessSwitchSteps(targetAccount string, prior []HarnessSwitchStep) []HarnessSwitchStep {
+	names := [][2]string{
+		{"preflight", "Preflight"},
+		{"waiting_for_idle", "Waiting for idle"},
+		{"copying", "Copying the conversation"},
+		{"stopping", "Stopping (graceful exit)"},
+		{"resolve_session_id", "Resolving session ID"},
+		{"installing", "Installing the conversation"},
+		{"switching_account", "Switching account -> " + displaySwitchAccount(targetAccount)},
+		{"record_repair", "Repairing the record (nothing copied)"},
+		{"resuming", "Resuming"},
+		{"verifying", "Verifying the new account is active"},
+	}
+	steps := make([]HarnessSwitchStep, 0, len(names))
+	for _, name := range names {
+		step := HarnessSwitchStep{ID: name[0], Name: name[1], Status: "pending"}
+		for _, old := range prior {
+			if old.ID == name[0] {
+				step = old
+				break
+			}
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
 // RecordHarnessSwitchProgress joins MCP's graceful-exit and readiness phases
 // to the same receipt used by the native executor. It never changes a session
 // account, starts a process, or installs/trusts hooks.
 func RecordHarnessSwitchProgress(inst *Instance, operationID, targetAccount, step, status, reason string) (*HarnessSwitchProgress, error) {
+	return recordHarnessSwitchProgress(inst, operationID, targetAccount, step, status, reason, 0)
+}
+
+// RecordHarnessSwitchProgressWithin is RecordHarnessSwitchProgress for a
+// caller that must not block, such as the TUI's update loop. A start or
+// restart of the same session holds the session's switch lock until its spawn
+// finishes, so this waits at most wait for it and then returns an error
+// wrapping ErrSwitchBusy, having written nothing.
+func RecordHarnessSwitchProgressWithin(inst *Instance, operationID, targetAccount, step, status, reason string, wait time.Duration) (*HarnessSwitchProgress, error) {
+	if wait <= 0 {
+		return nil, fmt.Errorf("progress wait must be positive")
+	}
+	return recordHarnessSwitchProgress(inst, operationID, targetAccount, step, status, reason, wait)
+}
+
+// recordHarnessSwitchProgress waits for the switch lock without a bound when
+// wait is 0.
+func recordHarnessSwitchProgress(inst *Instance, operationID, targetAccount, step, status, reason string, wait time.Duration) (*HarnessSwitchProgress, error) {
 	if inst == nil || !validSwitchIdentity(inst.ID) || operationID == "" {
 		return nil, fmt.Errorf("progress requires exact session and operation IDs")
 	}
-	lock, err := acquireHarnessSwitchSourceLock(inst.ID)
+	var lock *ConfigFileLock
+	var err error
+	if wait > 0 {
+		var path string
+		if path, err = harnessSwitchSourceLockPath(inst.ID); err == nil {
+			lock, err = AcquireConfigFileLockTimeout(path, wait)
+		}
+	} else {
+		lock, err = acquireHarnessSwitchSourceLock(inst.ID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
 	}

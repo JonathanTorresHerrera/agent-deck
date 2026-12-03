@@ -2233,6 +2233,7 @@ func handleSessionSet(profile string, args []string) {
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
+	archiveDestination := fs.Bool("archive-destination", false, "account only: archive the target account's differing copy of the conversation instead of refusing the move; refused when that copy may hold turns the recorded one lacks")
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session set <id|title> <field> <value> [options]")
@@ -2254,7 +2255,11 @@ func handleSessionSet(profile string, args []string) {
 		fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 		fmt.Println("  gemini-session-id  Gemini conversation ID")
 		fmt.Println("  tool-session-id    Custom [tools.*] conversation ID (for resume_flag after reboot)")
-		fmt.Println("  account            Named account slot (#924) — resolves via [profiles.<account>.claude].config_dir; restart required")
+		fmt.Println("  account            Named account slot (#924) — resolves via [profiles.<account>.claude].config_dir, or")
+		fmt.Println("                     [profiles.<account>.codex].config_dir for Codex; restart required.")
+		fmt.Println("                     Claude/Codex: the conversation moves with the session, or only the record changes when")
+		fmt.Println("                     nothing has to move; a running session is refused when its conversation must move:")
+		fmt.Println("                     `session switch-account` stops, moves and restarts it")
 		fmt.Println("  idle-timeout       Auto-stop after no tmux output for this duration (#1143; Go duration: 30m, 1h, 24h; 0 disables)")
 		fmt.Println("  context-level      Harness context-level override: none, primer, or full (#2260; empty clears; global < group < session; see `session primer`); restart required")
 		fmt.Println("  order              0-based position in the group (see `session show --json` .order); clamps to the end")
@@ -2373,14 +2378,16 @@ func handleSessionSet(profile string, args []string) {
 		return
 	}
 
-	// #924 follow-up: the conversation follows the account. Capture the old
-	// account's config dir before SetField mutates resolution.
-	var preAccountConfigDir string
-	if field == session.FieldAccount {
-		preAccountConfigDir = accountMigrationSourceDir(inst)
-		if inst.Tool == "claude" && strings.TrimSpace(inst.Account) == "" && !*jsonOutput && !quietMode {
-			fmt.Fprintln(os.Stderr, "Note: the session had no recorded account, so nothing is migrated (a blank account is never resolved from this process's config dir). This records the account the session already runs under; use `session switch-account` to move a conversation between accounts.")
+	// A Claude or Codex session's account names the home its conversation is
+	// resumed from, so it moves only with that conversation, through the
+	// switch (WO-DECK-RESUME-STALE-01 item 5). This runs before SetField,
+	// which would change the identity the switch request is computed from,
+	// and it commits to storage itself: no SaveWithGroups follows.
+	if field == session.FieldAccount && session.AccountNamesConversation(inst.Tool) {
+		if code := setAccountBySwitch(out, storage, inst, value, *archiveDestination); code != 0 {
+			os.Exit(code)
 		}
+		return
 	}
 
 	// Delegate to session.SetField so CLI and TUI share validation. The
@@ -2411,20 +2418,6 @@ func handleSessionSet(profile string, args []string) {
 	// until after instancesMu.Unlock.
 	if postCommit != nil {
 		postCommit()
-	}
-
-	// Copy the conversation into the new account's config dir so the
-	// restart-required switch resumes with full context. Copy-only; a fresh
-	// session (no conversation yet) is not an error.
-	if preAccountConfigDir != "" {
-		targetDir := session.GetClaudeConfigDirForInstance(inst)
-		if migrated, merr := session.MigrateConversationFrom(inst, preAccountConfigDir, targetDir); merr != nil {
-			if !errors.Is(merr, session.ErrNoConversation) {
-				fmt.Fprintf(os.Stderr, "Warning: account set, but conversation not migrated: %v\n", merr)
-			}
-		} else if migrated != "" && !quietMode && !*jsonOutput {
-			fmt.Printf("Conversation migrated to %s\n", migrated)
-		}
 	}
 
 	// Save
