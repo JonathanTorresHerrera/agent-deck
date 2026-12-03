@@ -7,6 +7,12 @@ package ui
 // ~/.agent-deck/bin/seat-usage-refresh: hourly by seat-usage-refresh.timer,
 // and by agent-deck itself after a seat switch (session.SwitchAttempt.Finish).
 // No file, no lines: the section looks as it did before.
+//
+// The file holds readings, not the present: a seat nobody can read (signed
+// out, or its probe failing) keeps its last one. So each window is judged
+// against the clock here. Past its reset time it is "reset ..., no reading
+// since" instead of a percentage, and one read more than seatWindowLag before
+// the newest says when.
 
 import (
 	"encoding/json"
@@ -134,11 +140,25 @@ func renderSeatUsageLines(b *strings.Builder, inst *session.Instance, width int)
 	}
 
 	parts := make([]string, 0, len(u.Windows)+2)
+	newest := seatNewestReading(u)
 	for _, w := range u.Windows {
+		reset, hasReset, passed := seatWindowReset(w, now)
+		if passed {
+			// The reading is from before this reset: what is left now is not known.
+			parts = append(parts, fmt.Sprintf("%s reset %s, no reading since", w.Label, seatClock(reset, now)))
+			continue
+		}
 		left := math.Max(0, 100-w.UsedPct)
 		p := fmt.Sprintf("%s %s left", w.Label, trimPct(left))
-		if t, ok := parseSeatTime(w.ResetsAt); ok {
-			p += " (resets " + seatClock(t, now) + ")"
+		var notes []string
+		if hasReset {
+			notes = append(notes, "resets "+seatClock(reset, now))
+		}
+		if obs, ok := parseSeatTime(w.ObservedAt); ok && newest.Sub(obs) > seatWindowLag {
+			notes = append(notes, "as of "+seatClock(obs, now))
+		}
+		if len(notes) > 0 {
+			p += " (" + strings.Join(notes, ", ") + ")"
 		}
 		parts = append(parts, p)
 	}
@@ -177,12 +197,39 @@ func seatUsageExhausted(u *seatUsage) bool {
 	if u.Note != "" {
 		return true
 	}
+	now := seatUsageNow()
 	for _, w := range u.Windows {
-		if w.UsedPct >= 100 {
+		if _, _, passed := seatWindowReset(w, now); w.UsedPct >= 100 && !passed {
 			return true
 		}
 	}
 	return false
+}
+
+// seatWindowLag is how much older than the seat's newest reading a window's
+// own reading may be before the Usage line says when it was taken: the
+// "usage as of" time on the Checked line is the newest reading only. Jev
+// stops trusting a /usage probe after the same hour.
+const seatWindowLag = time.Hour
+
+// seatWindowReset is the window's reset time, whether it is known, and whether
+// it has already passed. A reading from before the reset describes the
+// previous window, so it says nothing about what is left now.
+func seatWindowReset(w seatUsageWindow, now time.Time) (reset time.Time, known, passed bool) {
+	reset, known = parseSeatTime(w.ResetsAt)
+	return reset, known, known && !reset.After(now)
+}
+
+// seatNewestReading is the latest observed_at among the seat's windows, or the
+// zero time when no window carries one.
+func seatNewestReading(u *seatUsage) time.Time {
+	var newest time.Time
+	for _, w := range u.Windows {
+		if t, ok := parseSeatTime(w.ObservedAt); ok && t.After(newest) {
+			newest = t
+		}
+	}
+	return newest
 }
 
 func trimPct(v float64) string {
