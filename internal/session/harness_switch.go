@@ -40,7 +40,28 @@ type HarnessSwitchOptions struct {
 	// predates the source's) is always archived automatically regardless of
 	// this flag.
 	ArchiveDestination bool
+	// ArchiveOnlyIfHeld narrows both ArchiveDestination and the automatic
+	// archive of a stale destination: a destination that is not a strict
+	// prefix of the source is archived only when the staged source holds its
+	// last conversation record (claudeCopyHoldsLastRecord, the rule superset
+	// selection installs by), checked under the destination's install lock. A
+	// Codex rollout has no such record, so nothing is archived. `session set
+	// <id> account` sets it: no resume reads an archived copy.
+	ArchiveOnlyIfHeld bool
+	// RequireStopped refuses a running session with ErrSwitchSourceRunning,
+	// before any journal is replayed or written, so nothing has changed when
+	// it does: `session set … account` moves only a stopped session's
+	// conversation, and never stops or starts one. The check runs under the
+	// switch source and journal locks, after the preview refusals; it holds
+	// until the commit only once Start, restart and StartWithMessage take the
+	// source lock too. A request for the account the session already has is
+	// refused the same way, so a caller answers that one itself.
+	RequireStopped bool
 }
+
+// ErrSwitchSourceRunning is returned when HarnessSwitchOptions.RequireStopped
+// is set and the session is running. Nothing was stopped, copied or saved.
+var ErrSwitchSourceRunning = errors.New("switch source is running")
 
 // ErrSwitchDestinationDivergent marks the specific "destination already has a
 // newer or genuinely divergent transcript" refusal so callers (CLI/TUI) can
@@ -74,6 +95,17 @@ type HarnessSwitchResult struct {
 	// moved to before this switch installed the source's transcript in its
 	// place, or "" when no archive happened.
 	DestinationArchived string
+	// RecordOnly is true when this operation changed only the session record:
+	// a completed switch whose record update was lost was repaired, and no
+	// conversation was copied, stopped or restarted.
+	RecordOnly bool
+	// TranscriptInstalled is true once this operation installed the
+	// conversation in the target account.
+	TranscriptInstalled bool
+	// AccountCommitted is true while storage holds the account this operation
+	// wrote: false for a no-op, for a run without storage until its caller
+	// commits, and after a failed start rolled the account back.
+	AccountCommitted bool
 	// nativeSource/nativeTarget are the exact durable mutation for the
 	// post-lifecycle registry CAS. They remain private so callers cannot forge
 	// a switch commit without ExecuteHarnessSwitch's journal binding.
@@ -81,6 +113,14 @@ type HarnessSwitchResult struct {
 	nativeTarget                 switchIdentity
 	nativeJournalPath            string
 	nativeStorageAcknowledgement bool
+	// transcriptProof says how this result knows the conversation is where
+	// the target account looks for it. Storage refuses to move an account
+	// without one.
+	transcriptProof AccountChangeProof
+	// transcriptPath replaces the recorded Claude transcript path in the same
+	// storage commit when transcriptPathSet is true ("" clears it).
+	transcriptPath    string
+	transcriptPathSet bool
 }
 
 var ErrSwitchBusy = errors.New("session switch already in progress")
@@ -184,6 +224,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
 	}
 	defer lock.Release()
+	if opts.RequireStopped && nativeSwitchRunning(inst) {
+		return nil, fmt.Errorf("%w: session is running; `session set … account` only moves a stopped session's conversation. Use `agent-deck session switch-account %s %s` to stop, move and restart it, or stop it first.", ErrSwitchSourceRunning, inst.ID, opts.Target.Account)
+	}
 
 	journal, err := loadSwitchJournal(journalPath)
 	if err != nil {
@@ -195,13 +238,21 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// A committed native journal has completed its lifecycle work but still
 	// requires either the scoped storage CAS (from its source identity) or an
 	// acknowledgement after that CAS was durably observed on its target. Neither
-	// path may replay lifecycle work.
+	// path may replay lifecycle work. The CAS moves only the record, so it runs
+	// only once the copy is proven to hold the whole conversation
+	// (recordRepairAllowed). A committed journal is unfinished: one that can't
+	// be proven is refused and kept, never run over by a new switch.
 	if journal != nil && journal.State == switchCommitted && sourceRecoveryIdentityMatches(journal.Source, inst) && journalMatchesRequest(journal, inst, preview, opts) {
-		return resultFromCommittedJournal(preview, journal, journalPath, false), nil
+		noteSwitchJournal(opts, journalPath)
+		if ok, why, gateErr := recordRepairAllowed(journal, inst, preview); gateErr != nil || !ok {
+			return nil, recordRepairRefused(journalPath, why, gateErr)
+		}
+		return recordRepairResult(opts, resultFromCommittedJournal(preview, journal, journalPath, false), journal, inst, preview), nil
 	}
 	if acknowledged, acknowledgedPath, findErr := committedNativeJournalForAcknowledgement(inst.ID, inst); findErr != nil {
 		return nil, findErr
 	} else if acknowledged != nil {
+		noteSwitchJournal(opts, acknowledgedPath)
 		return resultFromCommittedJournal(preview, acknowledged, acknowledgedPath, true), nil
 	}
 	// A completed journal stands in for its request only while nothing has
@@ -216,6 +267,13 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// read, or that is gone from an account that can't be searched, shows
 	// neither, and a new switch would save its journal over this one, so the
 	// request is refused.
+	//
+	// A journal that would still stand in must also prove that its copy holds
+	// the whole conversation and that a running session runs on it
+	// (recordRepairAllowed). One that can't is history like a changed one, and
+	// the request runs as a new switch. One whose proof can't be read is
+	// refused and kept, as an unreadable source is.
+	var repairApproved *switchJournal
 	if journal != nil && journal.State == switchCompleted {
 		later, findErr := laterSwitchJournalPath(inst.ID, journalPath, journal)
 		if findErr != nil {
@@ -227,7 +285,19 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				return nil, unreadableSwitchSource(journalPath, findErr)
 			}
 		}
-		if later != "" || changed {
+		unproven := ""
+		if later == "" && !changed && journalMatchesRequest(journal, inst, preview, opts) {
+			ok, why, gateErr := recordRepairAllowed(journal, inst, preview)
+			if gateErr != nil {
+				return nil, recordRepairRefused(journalPath, "", gateErr)
+			}
+			if ok {
+				repairApproved = journal
+			} else {
+				unproven = why
+			}
+		}
+		if later != "" || changed || unproven != "" {
 			// A switch that is still unfinished may yet fail, and a failed one
 			// moved nothing. Refuse as any new switch would, and keep this
 			// journal where it is until that one is resolved.
@@ -240,6 +310,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				if changed {
 					return nil, fmt.Errorf("refusing switch: the source %s changed or is gone since the completed switch at %s, and keeping that one as history failed: %w", journal.SourcePath, journalPath, archiveErr)
 				}
+				if unproven != "" {
+					return nil, fmt.Errorf("refusing switch: the completed switch at %s can't stand in (%s), and keeping it as history failed: %w", journalPath, unproven, archiveErr)
+				}
 				return nil, fmt.Errorf("refusing switch: %s was saved after the completed switch at %s, and keeping that one as history failed: %w", later, journalPath, archiveErr)
 			}
 			journal = nil
@@ -251,10 +324,19 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// CAS repair. A failed version-3 descendant from the old discovery bug is
 	// also preserved, but cannot hide the earlier completed mutation.
 	if journal == nil || (journal.Version >= switchJournalVersion && journal.State == switchFailed) {
-		if completed, _, findErr := completedSwitchJournalForRecovery(inst.ID, journalPath, inst, preview, opts); findErr != nil {
+		if completed, completedPath, findErr := completedSwitchJournalForRecovery(inst.ID, journalPath, inst, preview, opts); findErr != nil {
 			return nil, findErr
 		} else if completed != nil {
-			return resultFromCompletedJournal(preview, completed), nil
+			// It stands in only once its copy is proven. Otherwise it stays
+			// where it is, as history, and a new switch runs.
+			ok, _, gateErr := recordRepairAllowed(completed, inst, preview)
+			if gateErr != nil {
+				return nil, recordRepairRefused(completedPath, "", gateErr)
+			}
+			if ok {
+				noteSwitchJournal(opts, completedPath)
+				return recordRepairResult(opts, resultFromCompletedJournal(preview, completed), completed, inst, preview), nil
+			}
 		}
 	}
 	// This request's own failed or inert journal must not hide another
@@ -303,6 +385,14 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				// It can't show that the session didn't, so it isn't used, as in
 				// the version-2 scan. The new switch reads its source first.
 			case journalMatchesRequest(legacy, inst, preview, opts):
+				if legacy.State == switchCompleted {
+					// Nor is one whose copy isn't proven to hold the whole
+					// conversation, or whose proof can't be read.
+					if ok, _, gateErr := recordRepairAllowed(legacy, inst, preview); gateErr != nil || !ok {
+						break
+					}
+					repairApproved = legacy
+				}
 				journal, journalPath = legacy, legacyPath
 			case legacy.State != switchCompleted && legacy.State != switchFailed:
 				return nil, fmt.Errorf("refusing new switch: unresolved prior operation is preserved at %s; recover it before starting another switch", legacyPath)
@@ -313,7 +403,13 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		return nil, fmt.Errorf("refusing recovery: %s", journalRequestMismatchReason(journal, inst, preview, opts))
 	}
 	if journal != nil && journal.State == switchCompleted {
-		return resultFromCompletedJournal(preview, journal), nil
+		// Every journal that gets here was proven above. One that wasn't
+		// (a path this function doesn't know yet) is refused, not trusted.
+		if journal != repairApproved {
+			return nil, recordRepairRefused(journalPath, "the completed switch was not checked against its copy", nil)
+		}
+		noteSwitchJournal(opts, journalPath)
+		return recordRepairResult(opts, resultFromCompletedJournal(preview, journal), journal, inst, preview), nil
 	}
 	if journal != nil && journal.State == switchFailed {
 		// A failed journal is a tombstone, not permission to replay an old
@@ -343,6 +439,11 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPreview, opts HarnessSwitchOptions, journalPath string, journal *switchJournal) (*HarnessSwitchResult, error) {
 	if preview.TargetAccount == inst.Account {
 		return nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: inst.Account, NewAccount: inst.Account, Continuity: "native", Conversation: "no-op: requested account is already active; no restart or native readiness assertion was made", Committed: true, DestinationReady: false}, identityForInstance(inst), identityForInstance(inst)), nil
+	}
+	// WO-DECK-RESUME-STALE-01: refuse before anything is stopped or copied
+	// when the conversation's copies have diverged. Read-only.
+	if err := inst.guardClaudeResumeSource(); err != nil {
+		return nil, err
 	}
 	wasRunning := nativeSwitchRunning(inst)
 	if wasRunning && strings.TrimSpace(inst.ClaudeSessionID) == "" {
@@ -376,7 +477,8 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	var sourceBytes int64
 	var sourceInfo os.FileInfo // nil if the source is gone already, so it is checked again
 	if inst.ClaudeSessionID != "" {
-		source, err := provenClaudeSource(inst)
+		setSwitchStep(opts, "resolve_session_id")
+		source, err := provenClaudeSource(cfg, inst)
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
@@ -404,6 +506,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		return nil, err
 	}
+	noteSwitchJournal(opts, journalPath)
 	if sourcePath != "" {
 		// A running session may have written to its transcript, or replaced
 		// it, while the journal was saved. Another size, file or modified time
@@ -413,7 +516,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		// checked against this hash.
 		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes ||
 			!os.SameFile(sourceInfo, info) || !info.ModTime().Equal(sourceInfo.ModTime()) {
-			source, err := provenClaudeSource(inst)
+			source, err := provenClaudeSource(cfg, inst)
 			if err != nil {
 				return switchFailedBeforeStop(journalPath, j, closable, err)
 			}
@@ -436,6 +539,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		j.StageCreated = true
 	}
 	if sourcePath != "" {
+		setSwitchStep(opts, "copying")
 		// If another build saved this journal as "prepared", its source may
 		// already be stopped, so a failed copy must not close it. No journal
 		// names that copy's folder then, so nothing else would remove it.
@@ -476,7 +580,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	}
 
 	if wasRunning && nativeSwitchRunning(inst) {
-		setSwitchStep(opts, "waiting_for_idle")
+		setSwitchStep(opts, "stopping")
 		if err := stopNativeClaudeSource(j, inst); err != nil {
 			return switchFailedOnStop(journalPath, j, inst, wasRunning, fmt.Errorf("stop source before install: %w", err))
 		}
@@ -487,6 +591,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	// A changed path/identity is a failure, never permission to fall back to an
 	// mtime scan.
 	if sourcePath != "" {
+		setSwitchStep(opts, "installing")
 		finalExport, exportErr := ExportClaudeContext(inst, 0)
 		if exportErr != nil {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("final source export failed: %w", exportErr))
@@ -529,11 +634,12 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		// resolver used to locate the source.
 		dst := filepath.Join(ExpandPath(targetDir), "projects", filepath.Base(filepath.Dir(sourcePath)), filepath.Base(sourcePath))
 		j.Destination = dst
-		archived, err := installStagedArtifact(stagePath, dst, sourceHash, opts.ArchiveDestination)
+		archived, err := installStagedArtifact(stagePath, dst, sourceHash, opts.ArchiveDestination, opts.ArchiveOnlyIfHeld)
 		if err != nil {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
 		}
 		j.DestinationArchived = archived
+		noteTranscriptInstalled(opts)
 		if info, statErr := os.Stat(stageSidecar); statErr == nil && info.IsDir() {
 			if err := installStagedDirectory(stageSidecar, filepath.Join(filepath.Dir(dst), inst.ClaudeSessionID)); err != nil {
 				return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
@@ -568,17 +674,27 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	result := nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: oldAccount, NewAccount: inst.Account, Continuity: "native", Conversation: conversation, SourceArtifactSHA256: sourceHash, DestinationPath: j.Destination, DestinationArchived: j.DestinationArchived, Committed: true, LossDisclosure: append([]string(nil), preview.Fidelity.Exclusions...)}, j.Source, j.Target)
 	result.nativeJournalPath = journalPath
 	result.nativeStorageAcknowledgement = storageAcknowledged
+	result.AccountCommitted = storageAcknowledged
+	result.TranscriptInstalled = j.Destination != ""
+	result.transcriptProof = nativeSwitchCommitProof(j)
+	setNativeSwitchTranscript(result, j)
 	if !opts.NoStart && wasRunning {
 		setSwitchStep(opts, "resuming")
 		if err := startNativeSwitchInstance(inst); err != nil {
 			result.Committed = false
 			inst.Account = oldAccount
-			if restoreErr := revertNativeSwitchStorage(opts.Storage, inst, storageAcknowledged, j.Target, j.Source); restoreErr != nil {
+			inst.ClaudeTranscriptPath = cleanJournalTranscript(j.SourcePath)
+			if restoreErr := revertNativeSwitchJournalStorage(opts.Storage, inst, storageAcknowledged, j); restoreErr != nil {
+				// Storage still names the target: so must memory.
+				keepCommittedSwitchTarget(inst, j)
 				j.Failure = fmt.Sprintf("target start failed: %v; persisted account restore failed: %v", err, restoreErr)
-			} else if restartErr := startNativeSwitchInstance(inst); restartErr != nil {
-				j.Failure = fmt.Sprintf("target start failed: %v; source rollback failed: %v", err, restartErr)
 			} else {
-				j.Failure = "target start failed; source account restored"
+				result.AccountCommitted = false
+				if restartErr := startNativeSwitchInstance(inst); restartErr != nil {
+					j.Failure = fmt.Sprintf("target start failed: %v; source rollback failed: %v", err, restartErr)
+				} else {
+					j.Failure = "target start failed; source account restored"
+				}
 			}
 			j.State, j.UpdatedAt = switchFailed, time.Now()
 			_ = writeSwitchJournal(journalPath, j)
@@ -611,7 +727,14 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 			return nil, fmt.Errorf("verify fresh Codex session: %w", err)
 		}
 		if !history && inst.CodexDetectedAt.IsZero() {
-			return executeFreshCodexSwitch(inst, preview, opts, journalPath, journal)
+			result, err := executeFreshCodexSwitch(inst, preview, opts, journalPath, journal)
+			if result != nil {
+				// Nothing to carry over. Storage holds the account only while
+				// the commit stands: a failed start reverts it.
+				result.transcriptProof = proofFresh
+				result.AccountCommitted = result.Committed && result.nativeStorageAcknowledgement
+			}
+			return result, err
 		}
 		// History must use the existing exact-ID resolver. It may recover an
 		// authoritative process-owned main thread; failure still refuses.
@@ -708,6 +831,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		}
 		j.StageCreated = true
 	}
+	setSwitchStep(opts, "copying")
 	stagePath := filepath.Join(j.StageDir, filepath.Base(sourcePath))
 	if _, statErr := os.Stat(stagePath); os.IsNotExist(statErr) {
 		if err := copyFileVerified(sourcePath, stagePath); err != nil {
@@ -725,7 +849,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		return switchFailedBeforeStop(journalPath, j, closable, err)
 	}
 	if wasRunning && nativeSwitchRunning(inst) {
-		setSwitchStep(opts, "waiting_for_idle")
+		setSwitchStep(opts, "stopping")
 		if err := nativeSwitchStop(inst); err != nil {
 			return switchFailedOnStop(journalPath, j, inst, wasRunning, err)
 		}
@@ -753,6 +877,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, hashErr)
 		}
 	}
+	setSwitchStep(opts, "installing")
 	rel, err := filepath.Rel(ExpandPath(inst.getCodexHomeDir()), sourcePath)
 	if err != nil || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return switchFailedAfterStop(journalPath, j, inst, wasRunning, fmt.Errorf("Codex rollout is outside source CODEX_HOME"))
@@ -761,7 +886,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	j.Destination = destination
 	_, destinationStatErr := os.Lstat(destination)
 	j.DestinationCreated = os.IsNotExist(destinationStatErr)
-	archived, err := installStagedArtifact(stagePath, destination, sourceHash, opts.ArchiveDestination)
+	archived, err := installStagedArtifact(stagePath, destination, sourceHash, opts.ArchiveDestination, opts.ArchiveOnlyIfHeld)
 	if err != nil {
 		if wasRunning {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
@@ -769,6 +894,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		return switchFailedNative(journalPath, j, err)
 	}
 	j.DestinationArchived = archived
+	noteTranscriptInstalled(opts)
 	j.State = switchInstalled
 	if err := writeSwitchJournal(journalPath, j); err != nil {
 		if wasRunning {
@@ -786,18 +912,26 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	result := nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: oldAccount, NewAccount: inst.Account, Continuity: "native", Conversation: "Codex rollout migrated; native destination readiness has not yet been asserted", SourceArtifactSHA256: sourceHash, DestinationPath: destination, DestinationArchived: j.DestinationArchived, Committed: true, LossDisclosure: append([]string(nil), preview.Fidelity.Exclusions...)}, j.Source, j.Target)
 	result.nativeJournalPath = journalPath
 	result.nativeStorageAcknowledgement = storageAcknowledged
+	result.AccountCommitted = storageAcknowledged
+	result.TranscriptInstalled = true
+	result.transcriptProof = proofInstalled
 	if !opts.NoStart && wasRunning {
 		setSwitchStep(opts, "resuming")
 		if err := startNativeSwitchInstance(inst); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, oldIdentity, oldIdentity.Command)
-			if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
-				err = fmt.Errorf("%w; cleanup: %v", err, cleanupErr)
-			}
-			storageErr := revertNativeSwitchStorage(opts.Storage, inst, storageAcknowledged, j.Target, j.Source)
+			storageErr := revertNativeSwitchJournalStorage(opts.Storage, inst, storageAcknowledged, j)
 			var rollbackErr error
 			if storageErr == nil {
+				result.AccountCommitted = false
+				// Only once storage no longer names the target may its copy go.
+				if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
+					err = fmt.Errorf("%w; cleanup: %v", err, cleanupErr)
+				}
 				rollbackErr = startNativeSwitchInstance(inst)
+			} else {
+				// Storage still names the target, whose copy stays: so must memory.
+				keepCommittedSwitchTarget(inst, j)
 			}
 			j.State, j.Failure = switchFailed, err.Error()
 			if storageErr != nil {
@@ -934,10 +1068,10 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	result := &HarnessSwitchResult{Preview: preview, OldTool: old.Tool, NewTool: inst.Tool, OldAccount: old.Account, NewAccount: inst.Account, Continuity: "transferred", Conversation: fmt.Sprintf("context handoff staged from %s (%d messages; truncated=%v)", info.TranscriptPath, info.IncludedCount, info.Truncated), SourceArtifactSHA256: beforeHash, Committed: true, LossDisclosure: append([]string(nil), preview.Fidelity.Exclusions...)}
 	if !opts.NoStart && wasRunning {
-		if err := inst.StartWithMessage(prompt); err != nil {
+		if err := inst.startWithMessageUnderSwitchLock(prompt); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, old, oldCommand)
-			rollbackErr := inst.Start()
+			rollbackErr := inst.startUnderSwitchLock()
 			j.State, j.Failure = switchFailed, fmt.Sprintf("Codex destination start failed: %v", err)
 			if rollbackErr != nil {
 				j.Failure += "; source rollback failed: " + rollbackErr.Error()
@@ -948,7 +1082,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		if err := verifyNativeEvent(inst, preview.TargetHarness, preview.TargetAccount, previousDetectedAt); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, old, oldCommand)
-			rollbackErr := inst.Start()
+			rollbackErr := inst.startUnderSwitchLock()
 			j.State, j.Failure = switchFailed, err.Error()
 			if rollbackErr != nil {
 				j.Failure += "; source rollback failed: " + rollbackErr.Error()
@@ -985,7 +1119,7 @@ func executeClaudeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 // lifecycle state, stop/start outcomes, and journal failures without creating
 // a tmux session.
 var (
-	nativeSwitchStart         = func(inst *Instance) error { return inst.Start() }
+	nativeSwitchStart         = func(inst *Instance) error { return inst.startUnderSwitchLock() }
 	nativeSwitchRunning       = func(inst *Instance) bool { return inst.Exists() }
 	nativeSwitchWaitIdle      = gracefulSwitchWaitIdle
 	nativeSwitchStop          = gracefulSwitchStop
@@ -996,14 +1130,29 @@ func startNativeSwitchInstance(inst *Instance) error {
 	return nativeSwitchStart(inst)
 }
 
+// noteTranscriptInstalled records on the receipt that this attempt installed
+// the conversation in the target account, even if a later step fails.
+func noteTranscriptInstalled(opts HarnessSwitchOptions) {
+	if opts.progress != nil {
+		opts.progress.TranscriptInstalled = true
+	}
+}
+
 // provenClaudeSource reads a native Claude switch's exact source and checks its
 // identity, and that it is keyed to the dir the restarted session resumes in (it
-// would restart with an empty conversation otherwise). A running session must
-// also not move its conversation when it exits.
-func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
+// would restart with an empty conversation otherwise). First it refuses a
+// session whose hook shows it writes under another account than its record
+// names (ErrRecordAccountMismatch): the record's account then holds a stale
+// copy, which the export would take. A running session must also not move its
+// conversation when it exits.
+func provenClaudeSource(cfg *UserConfig, inst *Instance) (ContextArtifact, error) {
 	// The stop continues from this attempt's scan, never from an earlier one.
 	worktreeScans.Delete(inst.ID)
-	export, err := ExportClaudeContext(inst, 0)
+	err := checkRecordAccountMatchesTranscript(cfg, inst)
+	var export *ContextExport
+	if err == nil {
+		export, err = ExportClaudeContext(inst, 0)
+	}
 	if err == nil {
 		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
 	}
@@ -1044,20 +1193,30 @@ func commitNativeSwitchAccount(path string, j *switchJournal, inst *Instance, ac
 	if inst == nil || j == nil {
 		return false, fmt.Errorf("native switch commit is missing source identity")
 	}
-	inst.Account = account
-	if IsCodexCompatible(inst.Tool) {
-		inst.runtimeCodexHome = j.Target.CodexHome
-	}
 	j.State = switchCommitted
 	if err := harnessSwitchJournalWrite(path, j); err != nil {
 		returnCause := fmt.Errorf("persist native switch commit: %w", err)
 		_, rollbackErr := switchFailedAfterStop(path, j, inst, wasRunning, returnCause)
 		return false, rollbackErr
 	}
+	// The target goes into memory only now, right before storage commits it:
+	// a full save that runs in between (the TUI's) refuses an account its
+	// snapshot does not hold (savedAccountChange).
+	inst.Account = account
+	if IsCodexCompatible(inst.Tool) {
+		inst.runtimeCodexHome = j.Target.CodexHome
+	}
 	if storage == nil {
+		// The caller's own commit writes it to storage. The target starts
+		// first, and must not look like it writes under the old account.
+		if IsClaudeCompatible(j.Target.Tool) {
+			inst.ClaudeTranscriptPath = cleanJournalTranscript(j.Destination)
+		}
 		return false, nil
 	}
 	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, j.Source, identityForInstance(inst))
+	stub.transcriptProof = nativeSwitchCommitProof(j)
+	setNativeSwitchTranscript(stub, j)
 	if err := storage.CommitNativeHarnessSwitch(inst, stub); err != nil {
 		cause := fmt.Errorf("persist account to session record: %w", err)
 		_, rollbackErr := switchFailedAfterStop(path, j, inst, wasRunning, cause)
@@ -1076,7 +1235,65 @@ func revertNativeSwitchStorage(storage *Storage, inst *Instance, storageAcknowle
 		return nil
 	}
 	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, committed, restored)
+	stub.transcriptProof = proofRollback
 	return storage.CommitNativeHarnessSwitch(inst, stub)
+}
+
+// revertNativeSwitchJournalStorage is revertNativeSwitchStorage for j's own
+// commit. A Claude record also gets back the transcript path j copied from.
+func revertNativeSwitchJournalStorage(storage *Storage, inst *Instance, storageAcknowledged bool, j *switchJournal) error {
+	if !storageAcknowledged || storage == nil {
+		return nil
+	}
+	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, j.Target, j.Source)
+	stub.transcriptProof = proofRollback
+	if IsClaudeCompatible(j.Source.Tool) {
+		stub.transcriptPath, stub.transcriptPathSet = cleanJournalTranscript(j.SourcePath), true
+	}
+	return storage.CommitNativeHarnessSwitch(inst, stub)
+}
+
+// keepCommittedSwitchTarget puts j's committed target back in memory after
+// storage could not be rolled back, so the record a later save writes is the
+// one storage holds, with the transcript that account has.
+func keepCommittedSwitchTarget(inst *Instance, j *switchJournal) {
+	inst.Account = j.Target.Account
+	if IsCodexCompatible(inst.Tool) {
+		inst.runtimeCodexHome = j.Target.CodexHome
+	}
+	if IsClaudeCompatible(inst.Tool) {
+		inst.ClaudeTranscriptPath = cleanJournalTranscript(j.Destination)
+	}
+}
+
+// setNativeSwitchTranscript makes result move a Claude record's transcript
+// path to the copy j installed, or clear it when j installed none. A commit
+// that moves the account without it would leave the path naming the old
+// account, and claudeTranscriptElsewhere would then refuse the session's next
+// start or switch.
+func setNativeSwitchTranscript(result *HarnessSwitchResult, j *switchJournal) {
+	if result == nil || j == nil || !IsClaudeCompatible(j.Target.Tool) {
+		return
+	}
+	result.transcriptPath, result.transcriptPathSet = cleanJournalTranscript(j.Destination), true
+}
+
+// cleanJournalTranscript is a transcript path a journal recorded, cleaned, or
+// "" when it recorded none.
+func cleanJournalTranscript(path string) string {
+	if path = strings.TrimSpace(path); path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+// nativeSwitchCommitProof is the proof a native switch commit carries: the
+// conversation it installed, or none to carry over.
+func nativeSwitchCommitProof(j *switchJournal) AccountChangeProof {
+	if j != nil && j.Destination != "" {
+		return proofInstalled
+	}
+	return proofFresh
 }
 
 func nativeHarnessSwitchResult(result *HarnessSwitchResult, source, target switchIdentity) *HarnessSwitchResult {
@@ -1503,8 +1720,9 @@ func backupStaleSidecarFile(target string) (string, error) {
 // newer, or whose staleness cannot be determined, still refuses by default;
 // archiveDestination authorizes archiving it anyway (the CLI
 // --archive-destination flag / TUI "Archive destination copy and switch"
-// action).
-func installStagedArtifact(stage, destination, expectedHash string, archiveDestination bool) (archivedPath string, err error) {
+// action). With archiveOnlyIfHeld, any archive here, stale or authorized,
+// needs the stage to hold the destination's last conversation record.
+func installStagedArtifact(stage, destination, expectedHash string, archiveDestination, archiveOnlyIfHeld bool) (archivedPath string, err error) {
 	if expectedHash == "" {
 		return "", fmt.Errorf("staged source hash is required")
 	}
@@ -1580,6 +1798,13 @@ func installStagedArtifact(stage, destination, expectedHash string, archiveDesti
 		}
 		if !stale && !archiveDestination {
 			return "", fmt.Errorf("%w; preserving both files and refusing overwrite: %s", ErrSwitchDestinationDivergent, destination)
+		}
+		// Here, under the install lock and as late as the checks above: a
+		// copy that gained turns since the caller looked is not archived, nor
+		// is a stale one (older newest event) that holds a turn the source
+		// lacks.
+		if archiveOnlyIfHeld && !claudeCopyHoldsLastRecord(stage, destination) {
+			return "", fmt.Errorf("%w; it may hold turns the source lacks, so it is not archived: %s", ErrSwitchDestinationDivergent, destination)
 		}
 		archivedPath, err = archiveStaleDestination(destination)
 		if err != nil {
@@ -2646,6 +2871,10 @@ func resultFromCommittedJournal(preview *SwitchPreview, j *switchJournal, journa
 	result := resultFromCompletedJournal(preview, j)
 	result.nativeJournalPath = journalPath
 	result.nativeStorageAcknowledgement = storageAlreadyCommitted
+	if storageAlreadyCommitted {
+		// Storage already holds this exact target: the commit only confirms it.
+		result.transcriptProof = proofAck
+	}
 	return result
 }
 

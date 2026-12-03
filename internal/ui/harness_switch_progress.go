@@ -17,6 +17,9 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 	if h.switchProgressSeen == nil {
 		h.switchProgressSeen = make(map[string]string)
 	}
+	if op, ok := h.switchFailureShown[p.InstanceID]; ok && op == p.OperationID && p.Status != "failed" {
+		return
+	}
 	key := fmt.Sprintf("%s:%d:%s", p.OperationID, p.Sequence, p.UpdatedAt.Format(time.RFC3339Nano))
 	if h.switchProgressSeen[p.InstanceID] == key && p.Status != "running" {
 		return

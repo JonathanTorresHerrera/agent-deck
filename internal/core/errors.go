@@ -21,6 +21,10 @@ const (
 	CodeInvalidInput   = "INVALID_INPUT"
 	CodeUnknownCommand = "UNKNOWN_COMMAND"
 	CodeInternal       = "INTERNAL"
+
+	// CodeSwitchInProgress: an account switch, or another start or restart,
+	// held the session, so the start or restart did nothing. Try again later.
+	CodeSwitchInProgress = "SWITCH_IN_PROGRESS"
 )
 
 // Error is a command failure with a stable code. Data carries typed detail a

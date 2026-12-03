@@ -150,13 +150,15 @@ func locateExactHandoffTranscript(inst *Instance) (string, error) {
 // locateHandoffTranscript remains the historical best-effort resolver used by
 // local usage-limit display. It must not be used for a cross-harness export:
 // BuildClaudeToCodexHandoffPrompt uses locateExactHandoffTranscript above.
+// Substate reaches it on every status poll, so it uses the stat-only locator,
+// never transcript selection (WO-DECK-RESUME-STALE-01).
 func locateHandoffTranscript(inst *Instance) string {
 	fallback := ClaudeTranscriptPathForInstance(inst)
 	cfg, err := LoadUserConfig()
 	if err != nil {
 		return fallback
 	}
-	dir, sid, _ := LocateConversationConfigDir(cfg, inst, GetClaudeConfigDirForInstance(inst))
+	dir, sid, _ := locateConversationConfigDirByStat(cfg, inst, GetClaudeConfigDirForInstance(inst))
 	if dir == "" {
 		return fallback
 	}

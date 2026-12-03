@@ -53,9 +53,11 @@ func codexTurn(text string) string {
 // lets it write there. Then its record update is lost: a stale save names work
 // again, so the session's next request to switch to personal is the first
 // one's exact retry, which is what a completed journal stands in for. Unless
-// atStop is empty, the session writes it to its transcript as it stops. It
-// returns the session, the first switch's journal, and the source and
-// destination transcripts.
+// atStop is empty, the session writes it to its transcript as it stops. Its
+// pane runs on personal, which is what lets a running session's journal stand
+// in. The lost record holds no transcript path, so nothing shows where the
+// session writes but the pane. It returns the session, the first switch's
+// journal, and the source and destination transcripts.
 func switchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, atStop string) (*Instance, string, string, string) {
 	t.Helper()
 	f.running = true
@@ -73,8 +75,18 @@ func switchThenLoseTheRecord(t *testing.T, f *switchLeftoverFixture, id, atStop 
 	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	appendTurn(t, personal, sessionTurn("written on personal"))
-	inst.Account = "work"
+	inst.Account, inst.ClaudeTranscriptPath = "work", ""
+	paneRunsOn(t, filepath.Join(f.home, ".claude-personal"))
 	return inst, first.nativeJournalPath, work, personal
+}
+
+// paneRunsOn makes every session's pane report dir as the CLAUDE_CONFIG_DIR
+// the deck launched it with, until the test ends.
+func paneRunsOn(t *testing.T, dir string) {
+	t.Helper()
+	restore := nativeSwitchPaneConfigDir
+	t.Cleanup(func() { nativeSwitchPaneConfigDir = restore })
+	nativeSwitchPaneConfigDir = func(*Instance) (string, bool) { return dir, true }
 }
 
 // codexSwitchThenLoseTheRecord does the same for a running Codex session, which
@@ -109,6 +121,9 @@ func requireStandsIn(t *testing.T, f *switchLeftoverFixture, journalPath, destin
 	result, err := request()
 	require.NoError(t, err)
 	require.True(t, result.Committed)
+	require.True(t, result.RecordOnly, "a stand-in repairs only the record")
+	require.False(t, result.TranscriptInstalled, "a stand-in installs nothing")
+	require.Equal(t, proofRecordRepairVerified, result.transcriptProof, "a stand-in moves the account only once its copy is proven")
 	require.Contains(t, result.Conversation, "recovered from completed journal")
 	require.Equal(t, stops, f.stops, "a record repair stops nothing")
 	require.Equal(t, string(copied), string(mustReadSwitchFixture(t, destination)), "a record repair copies nothing")
@@ -210,6 +225,7 @@ func TestSwitchStandInSourceHash_TheHashIsOfTheSourceAsTheStopLeftIt(t *testing.
 
 			requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) {
 				if harness == "codex" {
+					stubCodexPaneOpenPaths(t, []string{copied}, nil) // it runs on its copy
 					return switchCodexToWork(f, inst)
 				}
 				return switchToPersonal(f, inst)
@@ -302,7 +318,7 @@ func TestSwitchStandInSourceHash_AStaleCopyUnderAMultiRepoDisplayPathIsNotAMove(
 	require.NoError(t, storage.CommitNativeHarnessSwitch(inst, first))
 	require.Equal(t, switchCompleted, loadedSwitchJournal(t, first.nativeJournalPath).State)
 	require.FileExists(t, personal)
-	inst.Account = "work" // the record update is lost
+	inst.Account, inst.ClaudeTranscriptPath = "work", "" // the record update is lost
 	require.NoError(t, os.Remove(work))
 
 	requireStandsIn(t, f, first.nativeJournalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
@@ -452,22 +468,42 @@ func TestSwitchStandInSourceHash_AJournalThatCantBeKeptAsHistoryRefusesTheSwitch
 	require.Equal(t, string(journal), string(mustReadSwitchFixture(t, journalPath)), "the journal stays where it is")
 }
 
-// A journal that recorded no source, such as a fresh session's, can't tell, so
-// only the save times decide for it, as before: with no switch saved after it,
-// it stands in although the source has changed.
-func TestSwitchStandInSourceHash_AJournalWithoutItsSourceStandsInAsBefore(t *testing.T) {
+// A journal that recorded no source hash can't show by it that the session
+// came back. It used to stand in on save times alone, although the source had
+// changed: the record moved and the newest conversation stayed behind. Now it
+// stands in only while its copy holds everything the source has. A source that
+// grew since, or a conversation a journal with no source never copied, makes
+// it history, and a new switch moves the newest conversation.
+func TestSwitchStandInSourceHash_AJournalWithoutItsSourceStandsInOnlyWhileItsCopyHoldsEverything(t *testing.T) {
+	t.Run("no source hash, the source as the stop left it", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		inst, journalPath, _, personal := switchThenLoseTheRecord(t, f, "no-hash", "")
+		editSavedSwitchJournal(t, journalPath, func(j *switchJournal) { j.SourceSHA256 = "" })
+
+		requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+	})
 	for name, forget := range map[string]func(*switchJournal){
 		"no source hash": func(j *switchJournal) { j.SourceSHA256 = "" },
 		"no source path": func(j *switchJournal) { j.SourcePath = "" },
 		"neither":        func(j *switchJournal) { j.SourcePath, j.SourceSHA256 = "", "" },
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+", the source written since", func(t *testing.T) {
 			f := newSwitchLeftoverFixture(t)
 			inst, journalPath, work, personal := switchThenLoseTheRecord(t, f, "no-source", "")
 			editSavedSwitchJournal(t, journalPath, forget)
+			journal := mustReadSwitchFixture(t, journalPath)
 			appendTurn(t, work, sessionTurn("written on work since"))
+			stops := f.stops
 
-			requireStandsIn(t, f, journalPath, personal, func() (*HarnessSwitchResult, error) { return switchToPersonal(f, inst) })
+			// Both copies grew apart, so the new switch must archive the
+			// destination it can't prove stale.
+			result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "personal"}, ArchiveDestination: true})
+			require.NoError(t, err)
+			require.False(t, result.RecordOnly, "the journal can't stand in for a conversation its copy doesn't hold")
+			require.True(t, result.TranscriptInstalled)
+			require.Equal(t, stops+1, f.stops, "a new switch stops its source")
+			require.Equal(t, string(mustReadSwitchFixture(t, work)), string(mustReadSwitchFixture(t, personal)), "the newest conversation is installed")
+			requireKeptAsHistory(t, journalPath, journal)
 		})
 	}
 }
@@ -494,6 +530,7 @@ func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
 		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-deleted", "")
 		require.NoError(t, os.Remove(rollout))
+		stubCodexPaneOpenPaths(t, []string{copied}, nil) // it runs on its copy
 
 		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
 	})
@@ -546,6 +583,7 @@ func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
 		inst, journalPath, _, copied := codexSwitchThenLoseTheRecord(t, f, "codex-home-gone", "")
 		require.NoError(t, os.RemoveAll(os.Getenv("CODEX_HOME")))
+		stubCodexPaneOpenPaths(t, []string{copied}, nil) // it runs on its copy
 
 		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
 	})
@@ -554,6 +592,7 @@ func TestSwitchStandInSourceHash_ACodexJournalFollowsTheSameRule(t *testing.T) {
 		inst, journalPath, rollout, copied := codexSwitchThenLoseTheRecord(t, f, "codex-stray-file", "")
 		require.NoError(t, os.Remove(rollout))
 		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(rollout)), "notes.txt"), nil, 0o600))
+		stubCodexPaneOpenPaths(t, []string{copied}, nil) // it runs on its copy
 
 		requireStandsIn(t, f, journalPath, copied, func() (*HarnessSwitchResult, error) { return switchCodexToWork(f, inst) })
 	})

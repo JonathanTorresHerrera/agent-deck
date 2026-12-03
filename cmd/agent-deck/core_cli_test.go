@@ -100,6 +100,9 @@ func TestLegacyErrorCodeMapping(t *testing.T) {
 		core.CodeMessageNotSent: {ErrCodeDeliveryFailed, 1},
 		core.CodeMissingArg:     {ErrCodeInvalidOperation, 1},
 		core.CodeInvalidInput:   {ErrCodeInvalidOperation, 1},
+
+		// A switch holding the session: retry later (EX_TEMPFAIL).
+		core.CodeSwitchInProgress: {ErrCodeSwitchInProgress, 75},
 	}
 	for in, want := range cases {
 		code, exit := legacyErrorCode(in)

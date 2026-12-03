@@ -124,16 +124,3 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	out.Success(fmt.Sprintf("Launch already done for idempotency key %s: %s", key, existing.Title), data)
 	return true
 }
-
-// accountMigrationSourceDir is the config dir `session set <id> account`
-// copies the conversation FROM: the recorded account's own Claude home.
-// A blank account has none. Resolving it from this process's environment is
-// exactly the silent default-seat fallback WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01
-// removes; worse, the migration's newest-file fallback could then copy a
-// neighbouring conversation. Recording a blank session's account is record-only.
-func accountMigrationSourceDir(inst *session.Instance) string {
-	if inst == nil || inst.Tool != "claude" || strings.TrimSpace(inst.Account) == "" {
-		return ""
-	}
-	return session.GetClaudeConfigDirForInstance(inst)
-}

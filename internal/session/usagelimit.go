@@ -397,7 +397,7 @@ func (i *Instance) usageLimited() bool {
 	// could change between its own read and the claim.
 	//
 	// A bound session id is required, not merely helpful: with an empty id
-	// LocateConversationConfigDir deliberately falls back to the NEWEST
+	// locateConversationConfigDirByStat deliberately falls back to the NEWEST
 	// conversation for the project across every config dir, so an unbound instance
 	// would inherit whichever sibling session wrote last.
 	i.mu.Lock()

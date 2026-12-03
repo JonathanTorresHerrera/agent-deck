@@ -255,6 +255,11 @@ type Home struct {
 	instanceByID       map[string]*session.Instance // O(1) instance lookup by ID
 	instancesMu        sync.RWMutex                 // Protects instances slice for thread-safe background access
 	switchProgressSeen map[string]string
+	// switchFailureShown maps a session to the switch operation whose failure
+	// this TUI reported from the switch's own error, because its receipt
+	// could not be updated in time. That receipt still shows an earlier step,
+	// which must not replace the failure notice.
+	switchFailureShown map[string]string
 	switchGenerations  map[string]uint64 // owns async harness-switch completions per instance
 	storage            *session.Storage
 	groupTree          *session.GroupTree
@@ -8554,9 +8559,23 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.nativeProgress != nil && !msg.destinationDivergent {
 			if msg.err != nil && msg.nativeProgress.Status != "failed" {
-				if p, err := session.RecordHarnessSwitchProgress(current, msg.nativeProgress.OperationID, msg.account, "switching_account", "failed", msg.err.Error()); err == nil {
-					msg.nativeProgress = p
+				// Bounded: this runs on the update loop, and a start or
+				// restart of the same session holds its switch lock until
+				// the spawn finishes. On timeout the last recorded step stays.
+				p, err := session.RecordHarnessSwitchProgressWithin(current, msg.nativeProgress.OperationID, msg.account, "switching_account", "failed", msg.err.Error(), 2*time.Second)
+				if err != nil {
+					// The receipt still shows an earlier step, and polls would
+					// keep showing it as in progress: report the failure from
+					// the switch's own error instead.
+					uiLog.Warn("account_switch_failure_unrecorded", slog.String("session_id", msg.sessionID), slog.String("detail", err.Error()))
+					if h.switchFailureShown == nil {
+						h.switchFailureShown = make(map[string]string)
+					}
+					h.switchFailureShown[msg.nativeProgress.InstanceID] = msg.nativeProgress.OperationID
+					h.confirmDialog.ShowNotice("Account switch failed", accountSwitchFailureBody(msg.err, msg.summary, msg.committed))
+					return h, nil
 				}
+				msg.nativeProgress = p
 			}
 			h.presentHarnessSwitchProgress(msg.nativeProgress)
 			return h, nil
@@ -8580,14 +8599,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// would clip, and the session may be left stopped — show it in the
 			// modal instead, where it cannot be missed. Preserve any committed
 			// metadata rather than hiding a recovery-required partial operation.
-			body := msg.err.Error()
-			if msg.summary != "" {
-				body += "\n\n" + msg.summary
-			}
-			if msg.committed {
-				body += "\n\nstatus=failed; recovery_required=true; committed=true"
-			}
-			h.confirmDialog.ShowNotice("Account switch failed", body)
+			h.confirmDialog.ShowNotice("Account switch failed", accountSwitchFailureBody(msg.err, msg.summary, msg.committed))
 			return h, nil
 		}
 		if msg.pending {
@@ -8630,9 +8642,21 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// Restart failed - clear resuming animation immediately so user can retry.
 			delete(h.resumingSessions, msg.sessionID)
-			if msg.fresh {
+			switch {
+			case errors.Is(msg.err, session.ErrSwitchInProgress):
+				// Refused before anything was stopped; the session is as it was.
+				h.setError(errors.New("session busy (account switch, start or restart); try again when it finishes"))
+			case errors.Is(msg.err, session.ErrStaleSessionRecord):
+				// Another process (normally an account switch) changed this
+				// session since this TUI loaded it. Reload, then let the user
+				// restart the stored session rather than this stale copy.
+				if h.storageWatcher != nil {
+					h.storageWatcher.TriggerReload()
+				}
+				h.setError(errors.New("session changed elsewhere (account switch?); reloading, press R again"))
+			case msg.fresh:
 				h.setError(fmt.Errorf("failed to restart session fresh: %w", msg.err))
-			} else {
+			default:
 				h.setError(fmt.Errorf("failed to restart session: %w", msg.err))
 			}
 		} else {
@@ -17460,6 +17484,19 @@ func (h *Home) bulkRemoveErrored() tea.Cmd {
 // instance — the caller must persist session state exactly when it is true,
 // including the partial case where the switch succeeded but the restart did
 // not.
+// accountSwitchFailureBody is the body of the "Account switch failed" notice:
+// the error, the switch's summary, and whether it had committed.
+func accountSwitchFailureBody(err error, summary string, committed bool) string {
+	body := err.Error()
+	if summary != "" {
+		body += "\n\n" + summary
+	}
+	if committed {
+		body += "\n\nstatus=failed; recovery_required=true; committed=true"
+	}
+	return body
+}
+
 type accountSwitchedMsg struct {
 	sessionID      string
 	generation     uint64
@@ -17566,6 +17603,9 @@ func nativeHarnessSwitchMessage(msg accountSwitchedMsg, result *session.HarnessS
 		status = "failed"
 	}
 	msg.summary = fmt.Sprintf("status=%s; readiness=%s; recovery_required=%t; %s", status, switchTUIReadiness(result.DestinationReady), recoveryRequired, result.Conversation)
+	if result.RecordOnly {
+		msg.summary += "; record repaired, nothing copied"
+	}
 	return msg
 }
 
@@ -22816,7 +22856,7 @@ func (h *Home) renderSessionItem(
 		h.renderWrappedSessionRow(b, wrappedSessionRow{
 			item: item, selected: selected, listWidth: listWidth,
 			line1Prefix: strings.Repeat(" ", leftGutterWidth) + baseIndent + selectionPrefix +
-				treeStyle.Render(treeGlyph(treeConnector)) + windowChevron + status + " ",
+				treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)) + windowChevron + status + " ",
 			statusWidth: cellWidth(status),
 			title:       displayTitle,
 			titleStyle:  titleStyle,
@@ -22831,7 +22871,7 @@ func (h *Home) renderSessionItem(
 	// Include the stored slot in the existing badge/title cell budget. Normal
 	// titles need the same reservation as auto-names so the badge stays visible.
 	reserved := leftGutterWidth + cellWidth(baseIndent) + cellWidth(selectionPrefix) +
-		cellWidth(treeStyle.Render(treeGlyph(treeConnector))) + cellWidth(windowChevron) +
+		cellWidth(treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector))) + cellWidth(windowChevron) +
 		cellWidth(status) + 1 + cellWidth(tool) +
 		cellWidth(maestroBadge) + cellWidth(yoloBadge) + cellWidth(worktreeBadge) +
 		cellWidth(sandboxBadge) + cellWidth(archivedBadge) + cellWidth(multiRepoBadge) + cellWidth(sshBadge) +
@@ -22913,7 +22953,7 @@ func (h *Home) renderSessionItem(
 		strings.Repeat(" ", leftGutterWidth),
 		baseIndent,
 		selectionPrefix,
-		treeStyle.Render(treeGlyph(treeConnector)),
+		treeStyle.Render(sessionTreeGlyph(item.IsSubSession, treeConnector)),
 		windowChevron,
 		status,
 		title,
@@ -24648,6 +24688,9 @@ func (h *Home) renderPreviewPane(width, height int) string {
 			if toolDef.Icon != "" {
 				toolName = toolDef.Icon + " " + toolName
 			}
+			if isZeusTool(selected.Tool) { // Patch 59: a local model has no seat
+				toolName, agentSeat = zeusSectionLabel(selected.Tool), ""
+			}
 			agentHdr = h.writePreviewSectionHeader(&b, previewSectionAgent, toolName+agentSeat, width-4) // Patch 38
 			renderSeatUsageLines(&b, selected, width-4)                                                  // Patch 54
 
@@ -24663,6 +24706,16 @@ func (h *Home) renderPreviewPane(width, height int) string {
 
 				b.WriteString(labelStyle.Render("Session: "))
 				b.WriteString(valueStyle.Render(genericID))
+				b.WriteString("\n")
+			} else if isZeusTool(selected.Tool) {
+				// Patch 59: Zeus has no session ID for the deck to bind, so
+				// "Not connected" was always shown, even while it worked.
+				statusText, statusStyle := connectionStatusLine(selected.IsArchived(), selectedStatus)
+				b.WriteString(labelStyle.Render("Status:  "))
+				b.WriteString(statusStyle.Render(statusText))
+				b.WriteString("\n")
+				b.WriteString(labelStyle.Render("Model:   "))
+				b.WriteString(lipgloss.NewStyle().Foreground(ColorText).Render(zeusModelLabel))
 				b.WriteString("\n")
 			} else {
 				statusStyle := lipgloss.NewStyle().Foreground(ColorText)
@@ -25081,6 +25134,11 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		currentContent := b.String()
 		headerLines := strings.Count(currentContent, "\n") + 1 // +1 for the current line
 		lines := strings.Split(preview, "\n")
+		// Patch 59: a full-screen TUI (OpenCode, so Zeus) centres its screen
+		// in a pane wider than this one; pull each block back to the left.
+		if isCenteredTUITool(selected.Tool) {
+			lines = reflowCenteredLines(lines)
+		}
 
 		// Strip trailing empty lines BEFORE truncation
 		// This ensures we show actual content, not empty trailing lines when space is limited

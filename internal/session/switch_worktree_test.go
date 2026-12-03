@@ -354,7 +354,7 @@ func TestSwitchWorktree_ThePreflightRemembersAndTheStopTakesIt(t *testing.T) {
 	s.f.running = true
 	t.Cleanup(func() { worktreeScans.Delete(s.inst.ID) })
 
-	_, err := provenClaudeSource(s.inst)
+	_, err := provenClaudeSource(s.f.cfg, s.inst)
 	require.NoError(t, err)
 	entry, ok := worktreeScans.Load(s.inst.ID)
 	require.True(t, ok, "the preflight scan is remembered for the stop")
@@ -435,7 +435,7 @@ func TestSwitchWorktree_AnEntryFromAnEarlierAttemptIsNeverUsed(t *testing.T) {
 			scanEntry(t, s, info.Size()) // as if the record had already been read, and found harmless
 			s.f.running = tt.running
 
-			_, err = provenClaudeSource(s.inst)
+			_, err = provenClaudeSource(s.f.cfg, s.inst)
 			if tt.refused {
 				require.ErrorContains(t, err, "entered itself")
 			} else {
