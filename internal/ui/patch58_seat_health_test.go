@@ -516,9 +516,13 @@ func TestPatch58_BadgeSurvivesBadFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "archive"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(dir, "archive", "claude-9.20261101T000000Z.json"),
-		[]byte(p58Record("claude-9", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "claude-4.json.tmp"), []byte(`{`), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "archive", "claude-9.20261101T000000Z.json"),
+		[]byte(p58Record("claude-9", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "claude-4.json.tmp"), []byte(`{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	items := seatAttention()
 	if len(items) != 1 || items[0].seat != "claude-2" {
 		t.Fatalf("items %+v", items)
@@ -552,8 +556,10 @@ func TestPatch58_BadgeScanIsCached(t *testing.T) {
 	if len(seatAttention()) != 0 {
 		t.Fatal("nothing yet")
 	}
-	_ = os.WriteFile(filepath.Join(dir, "claude-2.json"),
-		[]byte(p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "claude-2.json"),
+		[]byte(p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	clock = t0.Add(seatHealthScanTTL - time.Nanosecond)
 	if len(seatAttention()) != 0 {
 		t.Fatal("a new file just before the TTL must wait for the next scan")
