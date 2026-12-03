@@ -597,6 +597,10 @@ type Home struct {
 	// restartHandoff is what the previous process left in the environment
 	// when it exec'd this one (restart.go); applied after the first load.
 	restartHandoff RestartHandoff
+	// switchProgressSince is when this TUI process started. A switch receipt
+	// last written before it belongs to a switch that ended before this
+	// process, so the poll does not announce it (pollHarnessSwitchProgress).
+	switchProgressSince time.Time
 
 	// Launching animation state (for newly created sessions)
 	launchingSessions    map[string]time.Time        // sessionID -> creation time
@@ -2079,6 +2083,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 		clearOnCompactSent:        make(map[string]time.Time),
 		launchingSessions:         make(map[string]time.Time),
 		resumingSessions:          make(map[string]time.Time),
+		switchProgressSince:       time.Now(),
 		remoteRestarting:          make(map[string]struct{}),
 		remoteForking:             make(map[string]struct{}),
 		mcpLoadingSessions:        make(map[string]time.Time),

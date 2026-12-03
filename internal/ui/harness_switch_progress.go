@@ -39,10 +39,22 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 	h.switchProgressSeen[p.InstanceID] = key
 }
 
+// switchProgressIsCurrent reports whether a switch receipt changed while this
+// TUI was running. Receipts outlive their switches and are never cleared, and
+// the receipts already shown are remembered only in memory, so a receipt last
+// written before this process started belongs to a switch that already ended
+// (or was cut off with the process that ran it). Announcing it on focus after
+// a restart read as a new switch starting, failing or still running.
+func (h *Home) switchProgressIsCurrent(p *session.HarnessSwitchProgress) bool {
+	return h.switchProgressSince.IsZero() || !p.UpdatedAt.Before(h.switchProgressSince)
+}
+
 func (h *Home) pollHarnessSwitchProgress() {
 	// Follow operations launched in this TUI even when selection moves away.
+	// resumingSessions also holds plain restarts, whose old receipts are
+	// skipped so they neither show nor hide a current one.
 	for id := range h.resumingSessions {
-		if p, err := session.ReadHarnessSwitchProgress(id); err == nil {
+		if p, err := session.ReadHarnessSwitchProgress(id); err == nil && h.switchProgressIsCurrent(p) {
 			h.presentHarnessSwitchProgress(p)
 			return
 		}
@@ -50,7 +62,7 @@ func (h *Home) pollHarnessSwitchProgress() {
 	// MCP switches share the same durable receipt. Polling the selected row
 	// makes their progress and final diagnostics visible without a TUI restart.
 	if inst := h.getSelectedSession(); inst != nil {
-		if p, err := session.ReadHarnessSwitchProgress(inst.ID); err == nil {
+		if p, err := session.ReadHarnessSwitchProgress(inst.ID); err == nil && h.switchProgressIsCurrent(p) {
 			h.presentHarnessSwitchProgress(p)
 		}
 	}
