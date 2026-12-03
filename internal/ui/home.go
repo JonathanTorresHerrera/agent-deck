@@ -359,6 +359,14 @@ type Home struct {
 	contextReportMu    sync.RWMutex
 	contextReportCache map[string]contextReportEntry
 
+	// Process-account cache for the preview's Process line (TTL
+	// processAccountCacheTTL). A probe reads tmux and /proc, so it runs in a
+	// tea.Cmd and View only reads this.
+	processAccountMu       sync.Mutex
+	processAccountCache    map[string]processAccountEntry // session ID -> last probe result
+	processAccountInFlight map[string]uint64              // session ID -> gen of the probe still running
+	processAccountGen      uint64                         // last gen handed out
+
 	// State
 	cursor              int                     // Selected item index in flatItems
 	viewOffset          int                     // First visible item index (for scrolling)
