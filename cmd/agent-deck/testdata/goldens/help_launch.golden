@@ -3,6 +3,11 @@ Usage: agent-deck launch [path] [options]
 Create, start, and optionally send a message to a new session in one step.
 Combines: add + session start + session send
 
+A refused initial message leaves the session started: Claude's folder-trust
+prompt refuses it, and so does a Claude pane that tmux can't confirm. The
+command then says "started, message not sent" and exits 1 (with --json,
+"message_sent" is false).
+
 Arguments:
   [path]    Project directory (default: group default_path, then global default_path,
             then the group's most recent session path, then current directory)

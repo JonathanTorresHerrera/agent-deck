@@ -50,9 +50,14 @@ one response envelope instead of the legacy JSON:
 
 A failure has `"ok": false`, `"data": null` and an `error` object with a
 stable `code` (`NOT_FOUND`, `AMBIGUOUS`, `ALREADY_RUNNING`, `NOT_RUNNING`,
-`SPAWN_FAILED`, `MISSING_ARGUMENT`, `STORAGE_UNAVAILABLE`,
-`NO_ACTIVE_SESSIONS`, `INVALID_OPERATION`, `INVALID_INPUT`, …), a `message`
-and optional `data`. `data` follows the output schema of the command.
+`SPAWN_FAILED`, `MESSAGE_NOT_SENT`, `MISSING_ARGUMENT`,
+`STORAGE_UNAVAILABLE`, `NO_ACTIVE_SESSIONS`, `INVALID_OPERATION`,
+`INVALID_INPUT`, …), a `message` and optional `data`. `MESSAGE_NOT_SENT` means
+that `session.start` started and saved the session, but its message was
+stopped, by Claude's folder-trust prompt or because Claude's pane could not
+be confirmed: `data` has the session, `started: true`, `message_sent: false`,
+and the `delivery` and `reason_code` that `session send` reports. Otherwise,
+`data` follows the output schema of the command.
 `revision` is always `null` until the store has a revision counter.
 
 Notes: exit statuses are the same as with `--json`; the envelope is printed

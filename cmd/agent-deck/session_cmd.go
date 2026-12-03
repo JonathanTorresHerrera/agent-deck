@@ -272,6 +272,11 @@ func handleSessionStart(profile string, args []string) {
 		fmt.Println()
 		fmt.Println("Start a session's tmux process.")
 		fmt.Println()
+		fmt.Println("A refused initial message leaves the session started: Claude's folder-trust")
+		fmt.Println("prompt refuses it, and so does a Claude pane that tmux can't confirm. The")
+		fmt.Println("command then says \"started, message not sent\" and exits 1 (with --json,")
+		fmt.Println("\"message_sent\" is false).")
+		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
 		fmt.Println()
@@ -353,10 +358,17 @@ func handleSessionStart(profile string, args []string) {
 		return
 	}
 
-	// Start the session (with or without initial message)
+	// Start the session (with or without initial message). messageErr is set
+	// when the message was stopped with nothing wrong with the session:
+	// Claude's folder-trust prompt, or a Claude pane that could not be
+	// confirmed (core.MessageStopped). The session itself started, so it is
+	// still saved.
+	var messageErr error
 	if initialMessage != "" {
-		if err := inst.StartWithMessage(initialMessage); err != nil {
-			out.Error(fmt.Sprintf("failed to start session: %v", err), ErrCodeInvalidOperation)
+		var startErr error
+		messageErr, startErr = splitTrustPromptStop(inst.StartWithMessage(initialMessage))
+		if startErr != nil {
+			out.Error(fmt.Sprintf("failed to start session: %v", startErr), ErrCodeInvalidOperation)
 			os.Exit(1)
 		}
 	} else {
@@ -379,7 +391,10 @@ func handleSessionStart(profile string, args []string) {
 	// --no-wait skips this bounded wait for a caller that attaches at once
 	// (the remote TUI create path); hooks and the status loop capture the
 	// id shortly after.
-	if !*noWait {
+	if messageErr != nil {
+		// Not PostStartSync: to close Claude's resume picker, it can press Enter.
+		inst.WaitForClaudeSession(3 * time.Second)
+	} else if !*noWait {
 		inst.PostStartSync(3 * time.Second)
 	}
 
@@ -387,6 +402,15 @@ func handleSessionStart(profile string, args []string) {
 	if err := saveSessionData(storage, instances, groups); err != nil {
 		out.Error(fmt.Sprintf("failed to save session state: %v", err), ErrCodeInvalidOperation)
 		os.Exit(1)
+	}
+
+	if messageErr != nil {
+		tmuxName := ""
+		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
+			tmuxName = tmuxSess.Name
+		}
+		exitMessageNotSent(out, profile, inst.ID, inst.Title,
+			startMessageNotSentJSON(inst.ID, inst.Title, tmuxName, inst.ClaudeSessionID, messageErr), messageErr)
 	}
 
 	// --attach: drop the user into the freshly started session's pane. This
@@ -3118,6 +3142,11 @@ func handleSessionSend(profile string, args []string) {
 		fmt.Println("SSH-backed (remote) targets always use tmux too: the messaging socket must")
 		fmt.Println("be dialed on the machine that owns it.")
 		fmt.Println()
+		fmt.Println("A Claude send that types into the pane uses the first pane of the session's")
+		fmt.Println("first window, where Claude runs, even when another window or pane is active.")
+		fmt.Println("It is refused if Claude's folder-trust prompt is open (a person has to answer")
+		fmt.Println("it) or if tmux can't confirm that pane.")
+		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
 		fmt.Println()
@@ -3394,6 +3423,31 @@ func handleSessionSend(profile string, args []string) {
 		}
 	}
 
+	// From here on, every look and every key of a Claude send uses the
+	// session's Claude pane: the live first pane of its first window. When it
+	// can't be confirmed, nothing is typed, and the refusal is reported like
+	// the trust prompt's below.
+	var sendPane sendRetryTarget = tmuxSess
+	if session.IsClaudeCompatible(inst.Tool) {
+		pinned, pinErr := pinForSend(tmuxSess)
+		if pinErr != nil {
+			if acceptanceGuard != nil {
+				acceptanceGuard.Release()
+			}
+			extra := sendDeliveryResult{delivery: deliveryComposerBlocked, reasonCode: reasonAgentPaneUnconfirmed}.jsonFields()
+			extra["session_id"] = inst.ID
+			extra["session_title"] = inst.Title
+			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, pinErr), ErrCodeDeliveryFailed, extra)
+			// A queue worker retries every few seconds. Its queue record
+			// already says why the message is waiting.
+			if !*queueWorker {
+				journalTrustPromptStop(profile, inst.ID, pinErr)
+			}
+			os.Exit(1)
+		}
+		sendPane = pinned
+	}
+
 	// Wait for agent to be ready (unless --no-wait is specified).
 	// Issue #957: honor --timeout for the readiness phase too, not just the
 	// post-ready completion wait. Otherwise --timeout 5m against a busy
@@ -3404,12 +3458,24 @@ func handleSessionSend(profile string, args []string) {
 		busyAcceptsInput = statusErr == nil && status == "running"
 	}
 	if !*noWait && !busyAcceptsInput {
-		if err := send.WaitForAgentReady(tmuxSess, inst.Tool, *timeout, send.PromptGates{
+		if err := send.WaitForAgentReady(sendPane, inst.Tool, *timeout, send.PromptGates{
 			ClaudeComposer: session.IsClaudeCompatible(inst.Tool),
 			CodexPrompt:    session.IsCodexCompatible(inst.Tool),
 		}); err != nil {
 			if acceptanceGuard != nil {
 				acceptanceGuard.Release()
+			}
+			if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
+				extra := sendDeliveryResult{delivery: deliveryDialogBlocked, reasonCode: reasonTrustPrompt}.jsonFields()
+				extra["session_id"] = inst.ID
+				extra["session_title"] = inst.Title
+				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, err), ErrCodeDeliveryFailed, extra)
+				// A queue worker retries every few seconds. Its queue record
+				// already says why the message is waiting.
+				if !*queueWorker {
+					journalTrustPromptStop(profile, inst.ID, err)
+				}
+				os.Exit(1)
 			}
 			out.Error(fmt.Sprintf("timeout waiting for agent: %v", err), ErrCodeInvalidOperation)
 			os.Exit(1)
@@ -3422,7 +3488,7 @@ func handleSessionSend(profile string, args []string) {
 			if slashTimeout <= 0 || slashTimeout > 10*time.Second {
 				slashTimeout = 10 * time.Second
 			}
-			if err := waitForSlashCommandReady(tmuxSess, inst.Tool, slashTimeout); err != nil {
+			if err := waitForSlashCommandReady(sendPane, inst.Tool, slashTimeout); err != nil {
 				if acceptanceGuard != nil {
 					acceptanceGuard.Release()
 				}
@@ -3479,8 +3545,9 @@ func handleSessionSend(profile string, args []string) {
 	// --draft: type text into the prompt without pressing Enter, letting the
 	// user review and submit manually.
 	if *draft {
-		if err := executeDraft(tmuxSess, message); err != nil {
+		if err := executeDraft(sendPane, message); err != nil {
 			out.Error(fmt.Sprintf("failed to pre-fill prompt: %v", err), ErrCodeInvalidOperation)
+			journalTrustPromptStop(profile, inst.ID, err)
 			os.Exit(1)
 		}
 		out.Success(fmt.Sprintf("Pre-filled prompt in '%s'", inst.Title), map[string]interface{}{
@@ -3563,7 +3630,7 @@ func handleSessionSend(profile string, args []string) {
 	// on, so it needs the same lookup closure. performSend only calls it
 	// under --wait, which is the only caller that acts on the answer.
 	hookStatus := func() (string, error) { return fetchHookDrivenStatus(profile, sessionRef) }
-	sendRes, sendErr := performSend(inst, tmuxSess, message, *noWait || busyAcceptsInput, tun, sendTransportValue, *wait, hookStatus, nil, nil)
+	sendRes, sendErr := performSend(inst, sendPane, message, *noWait || busyAcceptsInput, tun, sendTransportValue, *wait, hookStatus, nil, nil)
 	// Computed now (accurate ack_ms), journaled after the verdict at every
 	// exit path below — never before it, per the same rule applied to
 	// handleSessionStop/handleSessionRestart.
@@ -3600,10 +3667,21 @@ func handleSessionSend(profile string, args []string) {
 			out.ErrorWithData(fmt.Sprintf("message not submitted to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliveryNoEvidence:
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
+		case deliverySendFailed:
+			if tmux.StoppedAtClaudeTrustPrompt(sendErr) {
+				// Claude's folder-trust prompt came up after the text was
+				// typed: positive evidence the message did not get through.
+				// The text may have been typed, so unlike the refusals below
+				// this is not safe to retry as it is.
+				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
+			} else {
+				out.ErrorWithData(fmt.Sprintf("failed to send message: %v", sendErr), ErrCodeInvalidOperation, extra)
+			}
 		case deliveryComposerBlocked:
 			// Nothing was typed: the operator's draft is exactly as they
-			// left it. This is a delivery failure automation may retry once
-			// the composer clears, not an invalid operation.
+			// left it, or the session's Claude pane could not be confirmed.
+			// This is a delivery failure automation may retry (once the
+			// composer clears), not an invalid operation.
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliveryTargetBusy:
 			// Nothing was typed: another send held the target for the whole
@@ -3611,7 +3689,8 @@ func handleSessionSend(profile string, args []string) {
 			// once it finishes.
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliveryDialogBlocked:
-			// Nothing was typed: a Codex modal appeared just before typing.
+			// Nothing was typed: a Codex modal appeared just before typing, or
+			// Claude is at its folder-trust prompt.
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySocketWriteFailed:
 			// #2089: the write to the Claude messaging socket started and
@@ -3823,7 +3902,7 @@ func handleSessionSend(profile string, args []string) {
 	if useTurnIdentity {
 		var identityErr, completionErr error
 		response, finalStatus, identityErr, completionErr, responseErr = awaitClaudeWaitReply(turnQuery, waitDeadline, func(remaining time.Duration) (string, error) {
-			return waitAfterSend(tmuxSess, sendRes.transport, remaining)
+			return waitAfterSend(sendPane, sendRes.transport, remaining)
 		})
 		if identityErr != nil {
 			out.Error(fmt.Sprintf("turn identity not established: %v", identityErr), ErrCodeInvalidOperation)
@@ -3841,7 +3920,7 @@ func handleSessionSend(profile string, args []string) {
 		}
 	} else {
 		var err error
-		finalStatus, err = waitAfterSend(tmuxSess, sendRes.transport, time.Until(waitDeadline))
+		finalStatus, err = waitAfterSend(sendPane, sendRes.transport, time.Until(waitDeadline))
 		// The turn-start record may flush just after submit verification. Retry
 		// at the completion boundary before emitting the one structured result.
 		var receiptErr error
@@ -4173,9 +4252,13 @@ const (
 	// deliveryNoEvidence: no positive delivery signal was ever observed
 	// (issue #876 silent-drop classification).
 	deliveryNoEvidence = "no_evidence"
-	// deliverySendFailed: the initial tmux send-keys itself failed.
+	// deliverySendFailed: the initial tmux send-keys itself failed, or (reason
+	// trust_prompt) Claude's folder-trust prompt came up after the text was
+	// typed. The text may have been typed.
 	deliverySendFailed = "send_failed"
-	// deliveryComposerBlocked: no input sent because composer safety was not established.
+	// deliveryComposerBlocked: no input sent because composer safety was not
+	// established, or (reason agent_pane_unconfirmed) the session's Claude
+	// pane could not be confirmed.
 	deliveryComposerBlocked = "composer_blocked"
 	// deliveryTargetBusy: no input sent because another send still held the
 	// per-target lock after the bounded wait (messaging audit P2-2, #2104).
@@ -4308,7 +4391,9 @@ type sendDeliveryResult struct {
 	// delivery is one of the delivery* constants above.
 	delivery string
 	// reasonCode names why a nothing-typed refusal happened (reason* in
-	// codex_delivery_gate.go); reported as reason_code in --json.
+	// codex_delivery_gate.go). With deliverySendFailed it is empty, or
+	// reasonTrustPrompt when the folder-trust prompt stopped a message whose
+	// text may have been typed. Reported as reason_code in --json.
 	reasonCode string
 	// note is the human wording for a deliveryDelivered outcome: which tool
 	// could not confirm, or within what window (send.UnconfirmedMessage).
@@ -4878,6 +4963,16 @@ func noWaitSendTuning() sendExecTuning {
 func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun sendExecTuning) (sendDeliveryResult, error) {
 	res := sendDeliveryResult{}
 	claudeLike := session.IsClaudeCompatible(tool)
+	if claudeLike {
+		// Every look and every key of this send uses the session's Claude
+		// pane. If it can't be confirmed, nothing is read or typed.
+		pinned, err := pinForSend(target)
+		if err != nil {
+			res.delivery, res.reasonCode = deliveryComposerBlocked, reasonAgentPaneUnconfirmed
+			return res, err
+		}
+		target = pinned
+	}
 
 	// WO-DECK-CODEX-DELIVERY-01: the last look before a Codex keystroke. A
 	// modal or a live turn that appeared since the send's gate refuses with
@@ -4907,6 +5002,10 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 			Strip:        tmux.StripANSI,
 		})
 		res.held = guard.Held
+		if guard.TrustPrompt {
+			res.delivery, res.reasonCode = deliveryDialogBlocked, reasonTrustPrompt
+			return res, tmux.ErrClaudeTrustPrompt
+		}
 		if guard.Refused {
 			res.delivery = deliveryComposerBlocked
 			return res, fmt.Errorf("message not sent: composer is occupied or unreadable; existing draft preserved")
@@ -4929,6 +5028,15 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 	}
 	delivery, err := sendWithRetryTarget(target, message, skipClaudeDeliveryVerify(tool), tun.retry)
 	res.delivery = delivery
+	switch {
+	case tmux.StoppedAtClaudeTrustPrompt(err):
+		// The prompt came up after the guard's look: before the first key
+		// (dialog_blocked), or after the text (send_failed).
+		res.reasonCode = reasonTrustPrompt
+	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
+		// A guarded send refused before typing (composer_blocked).
+		res.reasonCode = reasonAgentPaneUnconfirmed
+	}
 	if delivery == deliveryDelivered {
 		res.note = send.UnconfirmedMessage(tool, verificationWindow(tun.retry.verificationChecks(claudeLike), tun.retry.checkDelay))
 	}
@@ -4997,6 +5105,9 @@ func awaitComposerReadyBestEffort(target sendRetryTarget, maxWait, pollInterval 
 	deadline := time.Now().Add(maxWait)
 	for {
 		if rawContent, err := target.CapturePaneFresh(); err == nil {
+			if tmux.ClaudeTrustPromptOpen(rawContent) {
+				return false // no composer is coming; the guard refuses the send
+			}
 			if send.HasCurrentComposerPrompt(tmux.StripANSI(rawContent)) {
 				return true
 			}
@@ -5209,6 +5320,14 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 		if errors.Is(err, tmux.ErrCanonicalLineOverflow) {
 			return deliveryLineTooLong, fmt.Errorf("message not delivered: %w", err)
 		}
+		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
+			return deliveryDialogBlocked, err
+		}
+		// A guarded Claude send that can't confirm the session's Claude pane
+		// types nothing, so a retry is safe.
+		if errors.Is(err, tmux.ErrAgentPaneUnconfirmed) {
+			return deliveryComposerBlocked, err
+		}
 		return deliverySendFailed, fmt.Errorf("failed to send message: %w", err)
 	}
 
@@ -5295,12 +5414,14 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 
 		unsentPromptDetected := false
 		queueAcknowledged := false
+		trustPromptOpen := false
 		// paneNow is this iteration's observation (raw ANSI + whether the
 		// capture succeeded at all), and is what the attribution gate reads.
 		captured, captureErr := target.CapturePaneFresh()
 		paneNow := send.CaptureOutcome(captured, captureErr)
 		obs.Observe(paneNow)
 		if paneNow.OK {
+			trustPromptOpen = tmux.ClaudeTrustPromptOpen(captured)
 			content := tmux.StripANSI(captured)
 			unsentPromptDetected = send.ComposerHoldsPasteMarker(captured, tmux.StripANSI) || send.HasUnsentComposerPrompt(content, message)
 			queueAcknowledged = claudeQueueAcknowledged(content)
@@ -5338,6 +5459,19 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 			if queueAcknowledged {
 				return deliveryQueued, nil
 			}
+		}
+		if trustPromptOpen {
+			// The prompt came up after the text was typed, so it stopped the
+			// message, whatever a status read before it said. Claude shows the
+			// prompt when it starts, before it takes any input, so that read
+			// was no turn of this message: the pinned status holds a prompt
+			// that comes right after work active, and a pane title can still
+			// show an earlier spinner. Only the turn's own record comes first:
+			// the transcript's, read before each look, or the hook edge above.
+			// Stop here also because once a person answers the prompt, the
+			// input box is empty again, and the verdict below would read that
+			// as the message taken.
+			return deliverySendFailed, tmux.ErrClaudeTrustPromptAfterText
 		}
 		status, err := target.GetStatus()
 
@@ -5410,8 +5544,12 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 	// evidence, never its absence (issue #1793): one last fresh frame goes to
 	// the observer, then it classifies.
 	if opts.verifyDelivery {
-		if sawActiveAfterSend {
-			// The agent went active after the send: it took the message up.
+		final, finalErr := target.CapturePaneFresh()
+		// The agent went active after the send: it took the message up. Not
+		// when the last look finds Claude's folder-trust prompt, which
+		// outranks a status read here as on every look above; the verdict
+		// then names the prompt.
+		if sawActiveAfterSend && !(finalErr == nil && tmux.ClaudeTrustPromptOpen(final)) {
 			obs.NoteTurnStarted()
 		}
 		if sawDeliveryEvidence && !arrivalBaseline.paneOK {
@@ -5421,7 +5559,6 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 			// is not this send arriving (#1978).
 			obs.NoteBodyArrived()
 		}
-		final, finalErr := target.CapturePaneFresh()
 		obs.Observe(send.CaptureOutcome(final, finalErr))
 		v := obs.Verdict(opts.maxRetries, verificationWindow(opts.maxRetries, opts.checkDelay))
 		switch v.Outcome {
@@ -5455,13 +5592,17 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 }
 
 // deliveryFailure maps a Failed verdict's positive evidence to the delivery
-// status and error line the CLI reports (exit 1).
+// status and error line the CLI reports (exit 1). Claude's folder-trust prompt
+// after the text is a failed send that names the prompt: the text may have
+// been typed, and only a person can answer the prompt.
 func deliveryFailure(v send.Verdict, checks int) (string, error) {
 	switch v.Failure {
 	case send.FailurePaneGone:
 		return deliveryPaneGone, errors.New(v.Message)
 	case send.FailureInteractiveMenu:
 		return deliveryMenuOpen, errors.New(v.Message)
+	case send.FailureTrustPrompt:
+		return deliverySendFailed, tmux.ErrClaudeTrustPromptAfterText
 	default:
 		return composerHoldsFailure(checks)
 	}

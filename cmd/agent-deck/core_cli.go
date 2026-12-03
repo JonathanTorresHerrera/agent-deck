@@ -143,6 +143,8 @@ func legacyErrorCode(code string) (string, int) {
 		return ErrCodeAmbiguous, 1
 	case core.CodeStorage, core.CodeNoActive:
 		return ErrCodeNotFound, 1
+	case core.CodeMessageNotSent:
+		return ErrCodeDeliveryFailed, 1
 	default:
 		return ErrCodeInvalidOperation, 1
 	}
@@ -156,6 +158,12 @@ func exitCoreError(out *CLIOutput, mode *jsonModeFlag, res *core.Result, usage f
 	legacy, exit := legacyErrorCode(ce.Code)
 	if mode.envelope() {
 		printEnvelope(res)
+		res.Finish()
+		os.Exit(exit)
+	}
+	if ns, ok := ce.Data.(*core.MessageNotSent); ok && ce.Code == core.CodeMessageNotSent {
+		out.ErrorWithData(ce.Message, legacy, startMessageNotSentJSON(ns.ID, ns.Title, ns.Tmux, ns.ClaudeSessionID, ce.Cause))
+		res.Finish()
 		os.Exit(exit)
 	}
 	if sf, ok := ce.Data.(*core.SpawnFailure); ok && ce.Code == core.CodeSpawnFailed {

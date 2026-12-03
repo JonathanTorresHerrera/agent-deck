@@ -541,3 +541,110 @@ func TestRemoteCommandArgsSkillLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// Claude's folder-trust prompt is detected on the host that owns the pane, and
+// remote exec passes that host's answer through. So a start, a launch or a
+// send that the prompt stops on the remote host must reach the controller as
+// the remote printed it: exit 1, the same output, the session kept, and
+// nothing typed into the prompt.
+func TestRemoteTrustPromptRefusalsReachTheCaller(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not on PATH")
+	}
+	bin := channelsCLIBinary(t)
+	controller, remote, shim := t.TempDir(), t.TempDir(), t.TempDir()
+	startParitySSH(t, remote, shim)
+	keys, claude := filepath.Join(remote, "keys"), filepath.Join(shim, "claude")
+	socket := fmt.Sprintf("trust-%d", time.Now().UnixNano())
+	tmuxCmd := func(args ...string) *exec.Cmd {
+		cmd := exec.Command("tmux", append([]string{"-L", socket}, args...)...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + remote}
+		return cmd
+	}
+	t.Cleanup(func() { _ = tmuxCmd("kill-server").Run() })
+	for _, file := range [][2]string{
+		{filepath.Join(controller, ".config", "agent-deck", "config.toml"), fmt.Sprintf("[remotes.lab]\nhost = 'test-host'\nagent_deck_path = '%s'\n", bin)},
+		{filepath.Join(remote, ".config", "agent-deck", "config.toml"), fmt.Sprintf("[tmux]\nsocket_name = '%s'\nlaunch_in_user_scope = false\n[claude]\ncommand = '%s'\n", socket, claude)},
+		// A stand-in claude: it draws the prompt and logs every byte its pane is sent.
+		{claude, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.0.0; exit 0; fi\nclear\ncat <<'SCREEN'\n Accessing workspace:\n\n /work/project\n\n" +
+			" Quick safety check: Is this a project you created or one you trust?\n\n > No, exit\n   Yes, I trust this folder\n\n" +
+			" Enter to confirm \u00b7 Esc to cancel\nSCREEN\nstty raw -echo\nexec cat >> '" + keys + "'\n"},
+	} {
+		if err := os.MkdirAll(filepath.Dir(file[0]), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file[0], []byte(file[1]), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(home string, args ...string) (string, string, int) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = home
+		for _, kv := range os.Environ() {
+			key, _, _ := strings.Cut(kv, "=")
+			if key != "HOME" && key != "PATH" && !strings.HasPrefix(key, "XDG_") && !strings.HasPrefix(key, "AGENTDECK_") && !strings.HasPrefix(key, "TMUX") {
+				cmd.Env = append(cmd.Env, kv)
+			}
+		}
+		cmd.Env = append(cmd.Env, "HOME="+home, "PATH="+shim+":"+os.Getenv("PATH"))
+		var out, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &stderr
+		if err := cmd.Run(); err != nil {
+			if _, ok := err.(*exec.ExitError); !ok {
+				t.Fatal(err)
+			}
+		}
+		return out.String(), stderr.String(), cmd.ProcessState.ExitCode()
+	}
+	// stopped decodes the JSON of a message that the prompt stopped before any key.
+	stopped := func(out string) map[string]any {
+		var got map[string]any
+		if json.Unmarshal([]byte(out), &got) != nil || got["success"] != false || got["submitted"] != false ||
+			got["code"] != "DELIVERY_FAILED" || got["delivery"] != "dialog_blocked" || got["reason_code"] != "trust_prompt" {
+			return nil
+		}
+		return got
+	}
+	if out, stderr, code := run(remote, "add", remote, "--cmd", "claude", "--title", "trust", "--json"); code != 0 {
+		t.Fatalf("add: %d %s %s", code, out, stderr)
+	}
+	// A start or a launch whose message the prompt stopped keeps its session.
+	for _, args := range [][]string{
+		{"session", "start", "trust", "--message", "first message", "--json"},
+		{"launch", remote, "--cmd", "claude", "--title", "launched", "--message", "first message", "--json"},
+	} {
+		out, stderr, code := run(controller, append([]string{"remote", "lab"}, args...)...)
+		if got := stopped(out); code != 1 || got == nil || got["started"] != true || got["message_sent"] != false ||
+			!strings.Contains(fmt.Sprint(got["error"]), "started, message not sent") {
+			t.Errorf("remote lab %v: exit %d, want 1 and a started session whose message was not sent:\n%s%s", args, code, out, stderr)
+		}
+	}
+	sessions, _ := tmuxCmd("list-sessions", "-F", "#{session_name}").Output()
+	for _, title := range []string{"trust", "launched"} {
+		if !strings.Contains("\n"+string(sessions), "\nagentdeck_"+title+"_") {
+			t.Errorf("the remote session %q is not running: %q", title, sessions)
+		}
+	}
+	// A send answers the same on the remote host and through remote exec. With
+	// --wait (a plain --json send is queued), the readiness wait refuses; with
+	// --no-wait, the check before the first key does.
+	for _, args := range [][]string{
+		{"session", "send", "trust", "run the tests", "--json", "--wait", "--timeout", "10s"},
+		{"session", "send", "trust", "run the tests", "--no-wait"},
+	} {
+		local, localErr, localCode := run(remote, args...)
+		forwarded, remoteErr, remoteCode := run(controller, append([]string{"remote", "lab"}, args...)...)
+		if localCode != 1 || remoteCode != localCode || forwarded != local || remoteErr != localErr {
+			t.Errorf("%v differs: local %d %q %q, remote %d %q %q", args, localCode, local, localErr, remoteCode, forwarded, remoteErr)
+		}
+		if !strings.Contains(forwarded+remoteErr, "folder-trust prompt: a person has to answer it, and nothing was sent") ||
+			(args[4] == "--json" && stopped(forwarded) == nil) {
+			t.Errorf("%v: the refusal is not the trust prompt's: %q %q", args, forwarded, remoteErr)
+		}
+	}
+	time.Sleep(300 * time.Millisecond)
+	if typed, err := os.ReadFile(keys); err != nil || len(typed) != 0 {
+		t.Errorf("the trust prompt was sent %q (%v)", typed, err)
+	}
+}

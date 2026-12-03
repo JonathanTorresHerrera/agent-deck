@@ -5,16 +5,18 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // claudeResumePickerCapturer is the minimal pane-read surface needed by the
-// auto-handler. *tmux.Session satisfies it via CapturePaneFresh().
+// auto-handler. *tmux.PinnedPane satisfies it via CapturePaneFresh().
 type claudeResumePickerCapturer interface {
 	CapturePaneFresh() (string, error)
 }
 
 // claudeResumePickerSender is the minimal key-write surface needed by the
-// auto-handler. *tmux.Session satisfies it via SendEnter().
+// auto-handler. *tmux.PinnedPane satisfies it via SendEnter().
 type claudeResumePickerSender interface {
 	SendEnter() error
 }
@@ -54,6 +56,13 @@ func looksLikeClaudeResumePicker(pane string) bool {
 // the timeout elapses. When seen, it sends Enter exactly once (the default
 // option, "Resume from summary", is preselected) and returns resolved=true.
 //
+// It presses nothing while Claude's folder-trust prompt is waiting on the
+// screen it read: old picker text can still be on screen above that prompt,
+// and Enter (or the Escape that vim mode sends first) would answer it. It then
+// returns tmux.ErrClaudeTrustPrompt at once, because only a person can answer
+// the prompt. cap and send must address the same pane, so that the screen it
+// judges is the one the Enter reaches.
+//
 // If the picker never appears within the budget, returns (false, nil) — the
 // common case for fresh sessions and small conversations.
 //
@@ -77,6 +86,9 @@ func autoResolveClaudeResumePicker(
 		pane, err := cap.CapturePaneFresh()
 		if err != nil {
 			return false, err
+		}
+		if tmux.ClaudeTrustPromptOpen(pane) {
+			return false, tmux.ErrClaudeTrustPrompt
 		}
 		if looksLikeClaudeResumePicker(pane) {
 			if sErr := send.SendEnter(); sErr != nil {

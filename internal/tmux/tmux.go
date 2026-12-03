@@ -1375,6 +1375,10 @@ type Session struct {
 	// unaffected. Populated at session-creation time from [claude].vim_mode.
 	VimMode bool
 
+	// claudeTrustGuard is set by SetClaudeTrustGuard. Atomic so that sending
+	// text never has to take mu.
+	claudeTrustGuard atomic.Bool
+
 	// LaunchInUserScope starts the tmux server through systemd-run --user --scope
 	// so the server is owned by the user's systemd manager instead of the current
 	// login session scope.
@@ -4321,11 +4325,16 @@ func (s *Session) CapturePane() (string, error) {
 // cache to provide a fresh snapshot. Use this for send verification where
 // stale pane content can hide unsent composer input.
 func (s *Session) CapturePaneFresh() (string, error) {
+	return s.capturePaneFreshFrom(s.Name)
+}
+
+// capturePaneFreshFrom is CapturePaneFresh against an explicit tmux target.
+func (s *Session) capturePaneFreshFrom(target string) (string, error) {
 	s.invalidateCache()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := s.tmuxCmdContext(ctx, "capture-pane", "-t", s.Name, "-p", "-e")
+	cmd := s.tmuxCmdContext(ctx, "capture-pane", "-t", target, "-p", "-e")
 	output, err := commandOutput(cmd)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -4341,10 +4350,15 @@ func (s *Session) CapturePaneFresh() (string, error) {
 	}
 
 	content := string(output)
-	s.cacheMu.Lock()
-	s.cacheContent = content
-	s.cacheTime = time.Now()
-	s.cacheMu.Unlock()
+	// The cache is what CapturePane, and so GetStatus, reads for the session's
+	// active pane. A capture of any other target (a pinned send's pane) must
+	// not stand in for it.
+	if target == s.Name {
+		s.cacheMu.Lock()
+		s.cacheContent = content
+		s.cacheTime = time.Now()
+		s.cacheMu.Unlock()
+	}
 
 	return content, nil
 }
@@ -4376,12 +4390,18 @@ func (s *Session) CaptureFullHistory() (string, error) {
 // pathological capture from wedging the UI; on timeout it returns
 // ErrCaptureTimeout so the caller can surface a non-fatal message.
 func (s *Session) CaptureHistoryLines(n int) (string, error) {
+	return s.captureHistoryLinesFrom(s.Name, n)
+}
+
+// captureHistoryLinesFrom is CaptureHistoryLines against an explicit tmux
+// target.
+func (s *Session) captureHistoryLinesFrom(target string, n int) (string, error) {
 	if n < 1 {
 		n = 1
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := s.tmuxCmdContext(ctx, "capture-pane", "-t", s.Name, "-p", "-e", "-S", fmt.Sprintf("-%d", n))
+	cmd := s.tmuxCmdContext(ctx, "capture-pane", "-t", target, "-p", "-e", "-S", fmt.Sprintf("-%d", n))
 	output, err := commandOutput(cmd)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -6266,16 +6286,33 @@ func (s *Session) SendNamedKeyToPrimaryWindow(key string) error {
 // swallowed. (Measured on tmux 3.7b: `send-keys -l` is NOT wrapped in
 // bracketed paste, contrary to what this comment previously claimed — only
 // `paste-buffer -p` frames, and only when the pane app has enabled it.)
+//
+// For a Claude-compatible tool the keys go to Claude's pane, not the active
+// one, and an unconfirmed pane refuses them (see PinForSend).
 func (s *Session) SendKeysAndEnter(keys string) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, nil, nil)
+	target, err := s.sendTarget()
+	if err != nil {
+		return err
+	}
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil)
 }
 
 // SendKeysAndEnterToWindow is SendKeysAndEnter aimed at a specific tmux window
 // index rather than the session's active window. Quick-approve (#1369) uses it
 // to deliver "1"+Enter to the exact window showing a Claude prompt, which is
-// often not the active one in a multi-window session.
+// often not the active one in a multi-window session. For a Claude-compatible
+// tool the keys go to that window's first pane, which must be alive, as a send
+// to the session goes to the first window's (see PinForSend).
 func (s *Session) SendKeysAndEnterToWindow(windowIndex int, keys string) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.windowTarget(windowIndex), keys, nil, nil)
+	target := s.windowTarget(windowIndex)
+	if s.claudeTrustGuard.Load() {
+		paneID, err := s.firstLivePane(target)
+		if err != nil {
+			return err
+		}
+		target = paneID
+	}
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil)
 }
 
 // PostPasteCheck inspects the pane immediately after the body has been staged
@@ -6300,26 +6337,42 @@ type PostPasteCheck func(pane string, captureErr error) (ok bool, err error)
 // check == nil (capture is then never called) reproduces SendKeysAndEnter's
 // unconditional behavior exactly, so every existing caller is unaffected.
 func (s *Session) SendKeysAndEnterChecked(keys string, capture func() (string, error), check PostPasteCheck) error {
-	return s.sendKeysAndEnterCheckedToTarget(s.Name, keys, capture, check)
+	target, err := s.sendTarget()
+	if err != nil {
+		return err
+	}
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, capture, check)
 }
 
 // sendKeysAndEnterCheckedToTarget is the shared implementation behind
 // SendKeysAndEnter, SendKeysAndEnterToWindow and SendKeysAndEnterChecked.
 func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture func() (string, error), check PostPasteCheck) error {
 	s.invalidateCache()
-	// Pin the pane before anything else touches it. A session-name target is
-	// re-resolved by tmux on EVERY command, so the probe, the body and the
-	// Enter are three independent lookups: if the active window or pane
-	// changes between them, agent-deck can inspect the line discipline of
-	// pane A, paste the body into pane B and submit it in pane C — a false
-	// refusal or an undetected loss, depending which way it drifts. `#{pane_id}`
-	// is immutable for the life of the pane, so resolving it once removes the
-	// drift for every step that follows. Only done for payloads big enough to
-	// need the probe, so ordinary sends pay nothing (issue #1793).
-	if len(keys) > canonicalSafeBytes {
-		if paneID, err := s.resolvePaneID(target); err == nil && paneID != "" {
-			target = paneID
+	// Every step must use one pane. A session-name target is re-resolved by
+	// tmux on EVERY command, so the probe, the body and the Enter are three
+	// independent lookups: if the active window or pane changes between them,
+	// agent-deck can inspect the line discipline of pane A, paste the body into
+	// pane B and submit it in pane C — a false refusal or an undetected loss,
+	// depending which way it drifts. `#{pane_id}` is immutable for the life of
+	// the pane, so a pane ID target removes the drift.
+	if s.claudeTrustGuard.Load() {
+		// A send to Claude arrives with Claude's pane already confirmed
+		// (PinForSend, sendTarget). It is used as given, never resolved again:
+		// a target that is not a pane ID is refused, because the pane tmux
+		// would pick for it now need not be Claude's. The check after the paste
+		// reads that pane too, whatever capture would read.
+		if !strings.HasPrefix(target, "%") {
+			return fmt.Errorf("%w: %q is not a pane ID", ErrAgentPaneUnconfirmed, target)
 		}
+		capture = func() (string, error) { return s.capturePaneFreshFrom(target) }
+	} else if len(keys) > canonicalSafeBytes {
+		// Payloads big enough to need the probe (issue #1793) resolve the pane
+		// once, before anything touches it. Other ordinary sends pay nothing.
+		target = s.pinPane(target)
+	}
+	// Before the insert-mode Escape below, which would also answer the prompt.
+	if err := s.refuseAtClaudeTrustPrompt(target); err != nil {
+		return err
 	}
 	// Guarantee the composer is in insert mode BEFORE the paste so a vim
 	// normal-mode prompt doesn't interpret the message body as motion/command
@@ -6348,6 +6401,10 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 			return fmt.Errorf("prompt delivery check withheld the submit")
 		}
 	}
+	// The prompt can also come up while the text is being typed.
+	if s.refuseAtClaudeTrustPrompt(target) != nil {
+		return ErrClaudeTrustPromptAfterText
+	}
 	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
 	// the paste keeps us in insert; re-escaping here would drop back to normal
 	// mode and swallow the submit.
@@ -6360,9 +6417,27 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 // larger single-line payloads, take the paste transport (load-buffer from
 // stdin + paste-buffer -p -r) — the only transport that preserves line
 // structure into a TUI composer; see sendKeysChunkedToTarget, pasteToTarget
-// and canonical_line.go.
+// and canonical_line.go. For a Claude-compatible tool the content goes to
+// Claude's pane, as in SendKeysAndEnter.
 func (s *Session) SendKeysChunked(content string) error {
-	return s.sendKeysChunkedToTarget(s.Name, content)
+	target, err := s.sendTarget()
+	if err != nil {
+		return err
+	}
+	return s.sendTextOnlyToTarget(target, content)
+}
+
+// sendTextOnlyToTarget is SendKeysChunked against an explicit tmux target. A
+// send to Claude must name Claude's pane by its ID, as in
+// sendKeysAndEnterCheckedToTarget.
+func (s *Session) sendTextOnlyToTarget(target, content string) error {
+	if s.claudeTrustGuard.Load() && !strings.HasPrefix(target, "%") {
+		return fmt.Errorf("%w: %q is not a pane ID", ErrAgentPaneUnconfirmed, target)
+	}
+	if err := s.refuseAtClaudeTrustPrompt(target); err != nil {
+		return err
+	}
+	return s.sendKeysChunkedToTarget(target, content)
 }
 
 // sendKeysChunkedToTarget is SendKeysChunked against an explicit tmux target.

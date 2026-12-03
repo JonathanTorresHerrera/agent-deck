@@ -147,3 +147,30 @@ func TestClaudeBackgroundShellsPending(t *testing.T) {
 		t.Errorf("awaiting a background agent must stay active, got %s", got)
 	}
 }
+
+// menuBelowAwaitedAgent is a turn waiting for background agents while one of
+// them asks a question: an open menu at the bottom of the screen.
+const menuBelowAwaitedAgent = "✻ Waiting for 2 background agents to finish\n\n" +
+	"╭──────────────────────────────────────╮\n" +
+	"│ Bash command                         │\n" +
+	"│   npm test                           │\n" +
+	"│ Do you want to proceed?              │\n" +
+	"│ ❯ 1. Yes                             │\n" +
+	"│   2. No                              │\n" +
+	"╰──────────────────────────────────────╯\n"
+
+// The busy check returns at an open Claude menu before anything sets up the
+// state tracker, and the background-work check that follows writes to it.
+// ClassifyPaneFrame judges every look of a pinned send's status, so a panic
+// here would end the process.
+func TestClassifyPaneFrame_MenuBelowAwaitedAgentDoesNotPanic(t *testing.T) {
+	if !hasOpenInteractiveMenu(menuBelowAwaitedAgent) || !claudeBackgroundWorkPending(menuBelowAwaitedAgent) {
+		t.Fatal("the frame must show an open menu and an awaited background agent")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("ClassifyPaneFrame panicked: %v", r)
+		}
+	}()
+	t.Logf("verdict: %s", ClassifyPaneFrame("claude", menuBelowAwaitedAgent))
+}
