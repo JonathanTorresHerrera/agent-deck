@@ -14,7 +14,9 @@ func nativeHarnessCommitResult(source *Instance, account string) *HarnessSwitchR
 	sourceIdentity := identityForInstance(source)
 	targetIdentity := sourceIdentity
 	targetIdentity.Account = account
-	return nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, sourceIdentity, targetIdentity)
+	result := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, sourceIdentity, targetIdentity)
+	result.transcriptProof = proofInstalled // as the executor declares after its install
+	return result
 }
 
 // This exercises the native executor and real targeted storage adapter through
@@ -473,8 +475,22 @@ func TestCompletedNativeJournal_AllowsScopedStorageRepairFromExactSource(t *test
 	// the scoped registry mutation; ExecuteHarnessSwitch returns this result
 	// instead of repeating lifecycle work.
 	require.True(t, journalMatchesRequest(journal, inst[0], preview, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "claude", Account: "spare"}}))
-	require.NoError(t, storage.CommitNativeHarnessSwitch(inst[0], resultFromCompletedJournal(preview, journal)))
+	// The journal alone proves nothing about the conversation: storage refuses
+	// to move the account until the repair is proven (recordRepairAllowed).
+	unproven := resultFromCompletedJournal(preview, journal)
+	require.ErrorIs(t, storage.CommitNativeHarnessSwitch(inst[0], unproven), ErrAccountChangeUnproven)
 	got, err := storage.Load()
+	require.NoError(t, err)
+	require.Equal(t, "personal", got[0].Account, "an unproven account change must not be written")
+
+	proven := resultFromCompletedJournal(preview, journal)
+	proven.transcriptProof = proofRecordRepairVerified
+	require.NoError(t, storage.CommitNativeHarnessSwitch(inst[0], proven))
+	require.True(t, proven.AccountCommitted)
+	// The same result committed again (the CLI's or the TUI's own commit after
+	// the executor's) only confirms the target.
+	require.NoError(t, storage.CommitNativeHarnessSwitch(inst[0], proven))
+	got, err = storage.Load()
 	require.NoError(t, err)
 	require.Equal(t, "spare", got[0].Account)
 }

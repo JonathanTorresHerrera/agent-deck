@@ -581,11 +581,23 @@ func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitc
 		// it must not retry the source-bound CAS or replay lifecycle work.
 		committed, err = s.db.ConfirmNativeHarnessSwitchTarget(target)
 	} else {
+		// An account moves only with its conversation: the result must say
+		// how the conversation got to where the target account looks for it.
+		if nativeSwitchMovesAccount(source, target) && result.transcriptProof.IsZero() {
+			return fmt.Errorf("commit native harness switch: %w", ErrAccountChangeUnproven)
+		}
 		committed, err = s.db.CommitNativeHarnessSwitch(source, target)
+		if err == nil {
+			// The source-bound CAS ran once. Every later commit of this same
+			// result (the executor's own, then the CLI's or the TUI's) only
+			// confirms the target, instead of failing on the source it moved.
+			result.nativeStorageAcknowledgement = true
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("commit native harness switch: %w", err)
 	}
+	result.AccountCommitted = nativeSwitchMovesAccount(source, target)
 	// A completed-journal retry starts from the old registry row. Reconcile the
 	// exact already-executed mutation here; no stop/start/prompt lifecycle work
 	// is replayed merely to repair storage.
