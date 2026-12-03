@@ -57,6 +57,20 @@ func newCodexRSFixture(t *testing.T) *codexRSFixture {
 	return f
 }
 
+// addAcctC configures a third account, acct-c, and returns its Codex home.
+// Profiles are searched in name order, so acct-c comes after acct-b.
+func (f *codexRSFixture) addAcctC(t *testing.T) string {
+	t.Helper()
+	acctC := filepath.Join(filepath.Dir(f.acctB), "acct-c")
+	require.NoError(t, SaveUserConfig(&UserConfig{Profiles: map[string]ProfileSettings{
+		"acct-a": {Codex: ProfileCodexSettings{ConfigDir: f.acctA}},
+		"acct-b": {Codex: ProfileCodexSettings{ConfigDir: f.acctB}},
+		"acct-c": {Codex: ProfileCodexSettings{ConfigDir: acctC}},
+	}}))
+	ClearUserConfigCache()
+	return acctC
+}
+
 // codexRSLine is one rollout line; tag tells lines apart.
 func codexRSLine(tag string) string {
 	return `{"timestamp":"2026-09-23T08:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + tag + `"}]}}`
@@ -225,6 +239,28 @@ func TestCodexResumeSource_DivergenceRefuse(t *testing.T) {
 	requireCodexRSUnchanged(t, target, targetState)
 	requireCodexRSUnchanged(t, other, otherState)
 	requireNoCodexRSLitter(t, f.acctA, f.acctB)
+}
+
+// Three mutually diverged copies: renaming one still leaves two that conflict,
+// so the refusal names all three and asks for every other copy to be renamed.
+func TestCodexResumeSource_ThreeWayDivergenceNamesEveryCopy(t *testing.T) {
+	f := newCodexRSFixture(t)
+	acctC := f.addAcctC(t)
+	copies := []string{
+		writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"), codexRSLine("A2")),
+		writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("B2")),
+		writeCodexCopy(t, acctC, f.cwd, codexRSLine("L1"), codexRSLine("C2")),
+	}
+
+	_, err := f.inst.codexResumePlan(codexRSID)
+	require.True(t, errors.Is(err, ErrCodexResumeSourceDivergent), "got %v", err)
+	var div *CodexResumeDivergenceError
+	require.True(t, errors.As(err, &div))
+	require.Len(t, div.Copies, 3)
+	for _, p := range copies {
+		require.Contains(t, err.Error(), p)
+	}
+	require.Contains(t, err.Error(), "rename every other copy listed to <its name>.diverged-<YYYYMMDD-HHMMSS>")
 }
 
 func TestCodexResumeSource_HeadMismatchRefuses(t *testing.T) {

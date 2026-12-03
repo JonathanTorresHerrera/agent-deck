@@ -222,7 +222,7 @@ func (e *CodexResumeDivergenceError) Error() string {
 		}
 		b.WriteString(")")
 	}
-	b.WriteString(". Keep the copy you want: rename the other to <its name>.diverged-<YYYYMMDD-HHMMSS> (it is then ignored), then start the session again.")
+	b.WriteString(". Keep the copy you want and rename every other copy listed to <its name>.diverged-<YYYYMMDD-HHMMSS> (renamed copies are ignored), then start the session again.")
 	return b.String()
 }
 
