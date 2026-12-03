@@ -364,6 +364,26 @@ func TestSwitchRecordOnly_TheRecordAndTheLiveTranscriptDisagree(t *testing.T) {
 		}
 	})
 
+	// Same copies, but the session runs: it may write to the hook's copy
+	// between this check and the stop, after which the switch exports the
+	// record's copy again. So it refuses before it stops anything.
+	t.Run("a running session whose hook names another account refuses, whatever the copies hold", func(t *testing.T) {
+		f := newSwitchLeftoverFixture(t)
+		f.running = true
+		f.transcript(t, "personal", f.project)
+		work := f.transcript(t, "work", f.project)
+		storage := newTestStorage(t)
+		inst := f.claude("hook-live-elsewhere", "personal")
+		inst.ClaudeTranscriptPath = work
+		require.NoError(t, storage.Save([]*Instance{inst}))
+
+		_, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("spare"), NoStart: true, Storage: storage})
+		require.ErrorIs(t, err, ErrRecordAccountMismatch)
+		require.Zero(t, f.stops, "nothing was stopped")
+		require.NoDirExists(t, filepath.Join(f.home, ".claude-spare", "projects"), "nothing is staged or installed")
+		require.Equal(t, "personal", recordOnlyStoredRow(t, storage, inst.ID).Account)
+	})
+
 	t.Run("a switch records where it put the conversation", func(t *testing.T) {
 		f := newSwitchLeftoverFixture(t)
 		work := f.transcript(t, "work", f.project)

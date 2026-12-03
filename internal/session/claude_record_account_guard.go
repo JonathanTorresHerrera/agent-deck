@@ -11,9 +11,10 @@ import (
 
 // ErrRecordAccountMismatch is returned when Claude's own hook shows that a
 // session writes its transcript under another configured account than the
-// one its record names, and the record's own copy does not hold that
-// transcript. A switch would copy the stale copy the record's account holds,
-// so it refuses until the record is fixed. Test for it with errors.Is.
+// one its record names: always while the session runs, and once it is stopped
+// only when the record's own copy does not hold that transcript. A switch
+// would copy the stale copy the record's account holds, so it refuses until
+// the record is fixed. Test for it with errors.Is.
 var ErrRecordAccountMismatch = errors.New("session record names another account than its transcript")
 
 // claudeTranscriptElsewhere reports the configured account, other than the
@@ -92,9 +93,12 @@ func checkRecordAccountMatchesTranscript(cfg *UserConfig, inst *Instance) error 
 	}
 	// The hook path is only where Claude last wrote. A switch made before the
 	// path moved with the account leaves it naming a copy that the record's own
-	// copy, the one the switch exports, may hold byte for byte. Nothing is lost
-	// then, so the switch goes on.
-	if recordCopyHoldsTranscript(inst, path) {
+	// copy, the one the switch exports, may hold byte for byte. For a stopped
+	// session nothing is lost then, so the switch goes on: nothing writes while
+	// the switch holds the session's lock, which starts take too. A running
+	// session may be writing to the hook's copy right now, and the switch
+	// exports the record's copy again only after the stop, so it refuses.
+	if !nativeSwitchRunning(inst) && recordCopyHoldsTranscript(inst, path) {
 		return nil
 	}
 	return fmt.Errorf("%w: the hook says this session writes %s under account %s, but the record says %s; fix the record first (`agent-deck session set %s account %s`, record-only when %s's copy holds everything)",
