@@ -97,6 +97,7 @@ func TestLegacyErrorCodeMapping(t *testing.T) {
 		core.CodeAlreadyRunning: {ErrCodeInvalidOperation, 1},
 		core.CodeNotRunning:     {ErrCodeInvalidOperation, 1},
 		core.CodeSpawnFailed:    {ErrCodeInvalidOperation, 1},
+		core.CodeMessageNotSent: {ErrCodeDeliveryFailed, 1},
 		core.CodeMissingArg:     {ErrCodeInvalidOperation, 1},
 		core.CodeInvalidInput:   {ErrCodeInvalidOperation, 1},
 	}

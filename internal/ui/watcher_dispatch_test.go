@@ -162,7 +162,8 @@ func TestDeliverToConductorPane_SendKeysErrorPropagates(t *testing.T) {
 
 // TestDeliverToConductorPane_StatusActiveIsToolAgnosticSuccess: for an agent
 // without an introspectable composer (codex/cursor), a status transition to
-// "active" is the success signal — no composer capture is even required.
+// "active" is the success signal — no composer is needed. The loop's one look
+// at the screen before the status is for Claude's folder-trust prompt.
 func TestDeliverToConductorPane_StatusActiveIsToolAgnosticSuccess(t *testing.T) {
 	p := &fakeConductorPane{statuses: []string{"active"}, captures: []string{nonComposerPane()}}
 	if err := deliverToConductorPaneTuned(p, "[slack] u: hi", 40, 0); err != nil {
@@ -171,8 +172,8 @@ func TestDeliverToConductorPane_StatusActiveIsToolAgnosticSuccess(t *testing.T) 
 	if p.enterCalls != 0 {
 		t.Errorf("active status should succeed without retry Enter, got %d", p.enterCalls)
 	}
-	if p.captureCalls != 0 {
-		t.Errorf("active status should short-circuit before capture, got %d", p.captureCalls)
+	if p.captureCalls != 1 {
+		t.Errorf("active status should succeed on the first look, got %d captures", p.captureCalls)
 	}
 }
 

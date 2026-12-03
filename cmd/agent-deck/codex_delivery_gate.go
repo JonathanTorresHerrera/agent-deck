@@ -22,11 +22,22 @@ import (
 // dialog_blocked, both retry-safe, so callers queue them), and readiness-
 // waited sends wait for the turn to end first.
 
-// deliveryDialogBlocked: no input sent because a Codex modal owns the
-// keyboard (update prompt, approval, trust or another selection menu). Typed
-// text would answer it and Enter would pick its default. Nothing was typed,
-// so a retry once the modal closes is safe.
+// deliveryDialogBlocked: no input sent because a dialog owns the keyboard: a
+// Codex modal (update prompt, approval, trust or another selection menu) or
+// Claude's folder-trust prompt. Typed text would answer it and Enter would
+// pick its default. Nothing was typed, so a retry once it closes is safe.
 const deliveryDialogBlocked = "dialog_blocked"
+
+// reasonTrustPrompt names Claude's folder-trust prompt, the same reason a Codex
+// trust prompt reports. With deliveryDialogBlocked nothing was typed; with
+// deliverySendFailed the prompt came up after the text, which may have been
+// typed.
+const reasonTrustPrompt = send.CodexDialogTrust
+
+// reasonAgentPaneUnconfirmed is deliveryComposerBlocked's reason when a Claude
+// send can't confirm the session's Claude pane (the live first pane of its
+// first window). Nothing was typed, so a retry is safe.
+const reasonAgentPaneUnconfirmed = send.AgentPaneUnconfirmed
 
 // Machine-readable reasons for the nothing-typed refusals, reported as
 // `reason_code` next to `delivery` in --json output.

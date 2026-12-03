@@ -188,7 +188,12 @@ func longestLineBytes(content string) int {
 // discipline cannot be read at all the bool is false and the caller must fall
 // back to the universal floor rather than inventing a capacity.
 func (s *Session) PaneLineCapacity() (int, bool) {
-	ld, err := s.paneLineDiscipline(s.Name)
+	return s.paneLineCapacityOf(s.Name)
+}
+
+// paneLineCapacityOf is PaneLineCapacity against an explicit tmux target.
+func (s *Session) paneLineCapacityOf(target string) (int, bool) {
+	ld, err := s.paneLineDiscipline(target)
 	if err != nil {
 		return 0, false
 	}

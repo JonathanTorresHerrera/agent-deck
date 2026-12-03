@@ -47,12 +47,12 @@ file) takes it from there:
    `<send_id>.result`, so it finishes even if the worker dies.
 3. The child's result decides the next state: `submitted` when the harness
    confirmed it, `typed` otherwise. Only refusals that guarantee nothing was
-   typed (`target_busy`, `composer_blocked`, Codex `acceptance_refused`)
-   go back to `queued` and are retried. Anything else (`menu_open`, a
-   readiness timeout, `no_evidence`, a crash) may have typed the text: the
-   record stays `typed` with `reason: "outcome unknown (…)"` and the
-   transcript decides. It is never `failed`, because a client that resends
-   on `failed` would double the message.
+   typed (`target_busy`, `composer_blocked`, `dialog_blocked`, Codex
+   `acceptance_refused`) go back to `queued` and are retried. Anything else
+   (`menu_open`, a readiness timeout, `no_evidence`, a crash) may have typed
+   the text: the record stays `typed` with `reason: "outcome unknown (…)"`
+   and the transcript decides. It is never `failed`, because a client that
+   resends on `failed` would double the message.
 4. A separate watcher checks the native transcript from the byte offset before the
    send until the text lands: state `landed` with `landed_row_id`, the same
    id `recall timeline`/`follow` give that row. Only delivery counts: a user

@@ -299,3 +299,10 @@ func TestPatch54_RejectsPathSeat(t *testing.T) {
 		t.Fatal("seat names with path separators must not be read")
 	}
 }
+
+// The Usage and Checked lines read this machine's seat-usage file for a local
+// session's account. A remote row is drawn by renderRemotePreview, and its
+// Account names a slot on the remote host, whose readings are not on this machine.
+func TestPatch54_RemoteSessionNotApplicable(t *testing.T) {
+	t.Skip("RemoteSession N/A: renderSeatUsageLines takes a local *session.Instance and reads this machine's seat-usage file; remote rows are drawn by renderRemotePreview and their Account names a slot on the remote host")
+}
