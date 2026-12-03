@@ -84,12 +84,24 @@ func newSetAccountFixture(t *testing.T, extra string) *setAccountFixture {
 }
 
 // session saves and returns a stopped Claude session on account ("" blank).
+// A hookPath, when given, is recorded the way Claude's hook records it.
 func (f *setAccountFixture) session(t *testing.T, id, account, hookPath string) *Instance {
 	t.Helper()
 	inst := &Instance{ID: id, Title: id, ProjectPath: setAccountProject, GroupPath: "test", Tool: "claude", Command: "claude",
-		Account: account, ClaudeSessionID: setAccountSID, ClaudeTranscriptPath: hookPath, Status: StatusStopped, CreatedAt: time.Now()}
+		Account: account, ClaudeSessionID: setAccountSID, Status: StatusStopped, CreatedAt: time.Now()}
 	require.NoError(t, f.storage.Save([]*Instance{inst}))
 	require.Equal(t, account, recordOnlyStoredRow(t, f.storage, id).Account, "the fixture row keeps its account")
+	if hookPath != "" {
+		// A full save never writes the transcript path; the hook's writer does,
+		// and only for a path without symlinks (a macOS temp dir has one).
+		recorded, err := filepath.EvalSymlinks(hookPath)
+		require.NoError(t, err)
+		hook, err := f.storage.RecordClaudeTranscriptLocation(id, setAccountSID, recorded, "")
+		require.NoError(t, err)
+		require.True(t, hook.Recorded, "the hook records %s", recorded)
+		inst.ClaudeTranscriptPath = recorded
+		require.Equal(t, recorded, recordOnlyStoredRow(t, f.storage, id).ClaudeTranscriptPath, "the fixture row keeps the hook's path")
+	}
 	return inst
 }
 
