@@ -1,0 +1,435 @@
+package session
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// `agent-deck session set <id> account <name>` (WO-DECK-RESUME-STALE-01, item 5).
+//
+// A Claude or Codex session's account names the config dir (or CODEX_HOME)
+// its conversation is resumed from. Writing the field alone, as SetField does,
+// moves the session away from its conversation, and the copy the old command
+// made afterwards keyed the project by the WSL spelling, wrote through the
+// -mnt-d- symlink entry or into a dir claude.exe never reads, and only warned
+// when it failed. SetAccount replaces that. It changes only the record when
+// that provably loses nothing, and otherwise runs the real switch, which moves
+// a stopped session's conversation and refuses a running one.
+
+// SessionSetAccountTrigger is the trigger the receipts of
+// `agent-deck session set <id> account <name>` carry.
+const SessionSetAccountTrigger = "session-set"
+
+// AccountNamesConversation reports whether a tool's account decides where its
+// conversation is resumed from: Claude- and Codex-compatible tools. Their
+// account changes go through SetAccount, and a full save refuses one made any
+// other way (the same test, savedAccountChange). For every other tool the
+// account is a plain field (SetField).
+//
+//	func AccountNamesConversation(tool string) bool
+func AccountNamesConversation(tool string) bool { return accountNamesConversation(tool) }
+
+// SetAccountOptions configures SetAccount.
+type SetAccountOptions struct {
+	// Storage commits the change. It is required: no caller-side save follows.
+	Storage *Storage
+	// ArchiveDestination lets the real switch archive a copy in the target
+	// account that is newer than the source's, or diverges from it, instead
+	// of refusing (HarnessSwitchOptions.ArchiveDestination).
+	ArchiveDestination bool
+}
+
+// SetAccountResult says what SetAccount did.
+type SetAccountResult struct {
+	OldAccount string
+	NewAccount string
+	// NoOp: the session already had the account. Nothing ran, and no receipt
+	// was written.
+	NoOp bool
+	// RecordOnly: only the record changed, and nothing was copied. Proof says
+	// why nothing was lost.
+	RecordOnly bool
+	// Proof is the record-only proof (same_config_dir, blank_record,
+	// verified_superset), or the one the switch committed with (installed,
+	// fresh, ...).
+	Proof               string
+	AccountCommitted    bool
+	TranscriptInstalled bool
+	// Destination is the conversation file the new account resumes: the copy
+	// the switch installed, or the copy a record-only change now records. It
+	// is empty when there is none, or when the recorded path was kept.
+	Destination string
+	// DestinationArchived is where the switch moved a copy it replaced in
+	// the target account.
+	DestinationArchived string
+	AttemptID           string
+	OperationID         string
+	Conversation        string
+	Warnings            []string
+}
+
+// SetAccount gives inst, a Claude- or Codex-compatible session, the named
+// account ("" is the inherited default).
+//
+//   - The account it already has: nothing runs (NoOp).
+//   - Otherwise, under the switch source lock, it decides whether moving the
+//     record alone loses nothing:
+//     -- blank_record: a Claude record with no account, whose config dir
+//     depends on the reading process, gets the account it already runs
+//     under. No other account may hold its exact transcript, and Claude's
+//     hook and a running pane must not show it writes elsewhere.
+//     -- same_config_dir: both accounts resolve to the same config dir.
+//     -- verified_superset (Claude): the target account's copy holds every
+//     byte the recorded account's copy has, where the session resumes it,
+//     and a running session is shown to run on the target.
+//     It then commits the record through the scoped compare-and-swap, still
+//     under the lock, and writes a receipt.
+//   - Otherwise it runs ExecuteHarnessSwitch with RequireStopped and NoStart:
+//     a stopped session's conversation is copied, then the account moves; a
+//     running one is refused with ErrSwitchSourceRunning. The executor
+//     writes the receipt.
+//
+// A refusal changes nothing. A non-nil result means storage holds the new
+// account (or already did: NoOp); an error that comes with one says what
+// failed after that commit, such as writing the receipt. Without a result,
+// the error carries the receipt (SwitchAttemptID) and, when the switch ran,
+// its progress (HarnessSwitchProgressFor).
+//
+//	func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error)
+func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccountOptions) (*SetAccountResult, error) {
+	if inst == nil {
+		return nil, fmt.Errorf("set account: session is nil")
+	}
+	if !accountNamesConversation(inst.Tool) {
+		return nil, fmt.Errorf("set account of session %s: a %s session's account names no conversation; set it as any other field", inst.ID, inst.Tool)
+	}
+	if opts.Storage == nil {
+		return nil, fmt.Errorf("set account of session %s: storage is required", inst.ID)
+	}
+	account = strings.TrimSpace(account)
+	oldAccount := inst.Account
+	if account == strings.TrimSpace(oldAccount) {
+		return &SetAccountResult{OldAccount: oldAccount, NewAccount: oldAccount, NoOp: true}, nil
+	}
+	target := SwitchPreviewTarget{Harness: inst.Tool, Account: account}
+	// Made before anything can change the record: it names the old account.
+	attempt := NewSwitchAttempt(inst, target, SessionSetAccountTrigger)
+	if cfg == nil {
+		return nil, attempt.Finish("failed", "preflight", fmt.Errorf("the account configuration is unavailable"))
+	}
+	lock, err := AcquireSwitchSourceLock(inst.ID)
+	if err != nil {
+		return nil, attempt.Finish("failed", "preflight", fmt.Errorf("%w: %v", ErrSwitchBusy, err))
+	}
+	decision, err := decideSetAccount(cfg, inst, target)
+	if err != nil {
+		lock.Release()
+		return nil, attempt.Finish("failed", "preflight", err)
+	}
+	if !decision.proof.IsZero() {
+		return commitSetAccountRecordOnly(inst, account, decision, opts.Storage, lock, attempt)
+	}
+	// The executor takes the source lock itself (it is not reentrant), and
+	// checks everything again under it.
+	lock.Release()
+	result, err := ExecuteHarnessSwitch(cfg, inst, HarnessSwitchOptions{
+		Target:             target,
+		NoStart:            true,
+		Storage:            opts.Storage,
+		Trigger:            SessionSetAccountTrigger,
+		RequireStopped:     true,
+		ArchiveDestination: opts.ArchiveDestination,
+	})
+	if result == nil || !result.Committed || (err != nil && !result.AccountCommitted) {
+		if err == nil {
+			err = fmt.Errorf("the switch of session %s did not commit account %q", inst.ID, account)
+		}
+		if decision.why != "" {
+			err = fmt.Errorf("%w (record-only was not possible: %s)", err, decision.why)
+		}
+		return nil, err
+	}
+	out := &SetAccountResult{OldAccount: oldAccount, NewAccount: inst.Account, Proof: result.transcriptProof.String(),
+		RecordOnly: result.RecordOnly, AccountCommitted: result.AccountCommitted, TranscriptInstalled: result.TranscriptInstalled,
+		DestinationArchived: result.DestinationArchived, AttemptID: result.AttemptID, Conversation: result.Conversation,
+		Warnings: append([]string(nil), result.Warnings...)}
+	if result.TranscriptInstalled {
+		out.Destination = result.DestinationPath
+	}
+	if result.Progress != nil {
+		out.OperationID = result.Progress.OperationID
+	}
+	// A non-nil err here failed after storage took the new account: the
+	// journal acknowledgement, or the receipt.
+	return out, err
+}
+
+// setAccountDecision is what SetAccount does with a request, decided under
+// the switch source lock.
+type setAccountDecision struct {
+	// proof is the record-only proof; the zero value runs the real switch.
+	proof AccountChangeProof
+	// transcriptPath is the Claude copy the record names after a record-only
+	// change; "" keeps the recorded path.
+	transcriptPath string
+	// why says, when the real switch runs, why the record alone could not move.
+	why string
+}
+
+// decideSetAccount decides, under the switch source lock, whether moving only
+// inst's record to target loses nothing (a record-only proof), whether the
+// request must be refused (an error), or whether the real switch must run.
+func decideSetAccount(cfg *UserConfig, inst *Instance, target SwitchPreviewTarget) (setAccountDecision, error) {
+	// Another process may have switched the session while this one waited.
+	if err := inst.checkStoredRecordUnchanged(); err != nil {
+		return setAccountDecision{}, err
+	}
+	preview := PreviewSwitch(cfg, inst, target)
+	undecidedBlank := blankClaudeRecordUndecided(cfg, inst)
+	if preview.Refusal != nil && !(undecidedBlank && preview.Refusal.Code == "blank-account") {
+		return setAccountDecision{}, fmt.Errorf("switch refused [%s]: %s", preview.Refusal.Code, preview.Refusal.Message)
+	}
+	if preview.TargetAccount != "" && preview.TargetAccountStat != AccountStatusConfigured {
+		return setAccountDecision{}, fmt.Errorf("target account %q is not configured; authentication is not verified by Agent Deck", preview.TargetAccount)
+	}
+	if undecidedBlank {
+		// The switch can't move such a session: its source is refused as
+		// blank (ErrClaudeSourceAccountBlank). Recording the account is the
+		// documented way out.
+		return blankRecordDecision(cfg, inst, preview)
+	}
+	if preview.TargetAccount == "" {
+		return setAccountDecision{why: "the inherited default account is resolved by the switch"}, nil
+	}
+	claude := IsClaudeCompatible(inst.Tool)
+	targetDir := cleanConfigDir(preview.TargetAccountDir)
+	if sourceDir := recordedConfigDir(cfg, inst, claude); sourceDir != "" && targetDir != "" && sameConfigDir(sourceDir, targetDir) {
+		return setAccountDecision{proof: ProofSameConfigDir}, nil
+	}
+	if !claude {
+		return setAccountDecision{why: "a Codex conversation moves only through the switch, which resolves its conversation ID first"}, nil
+	}
+	dest, why := claudeTargetCopyHoldsSource(cfg, inst, preview)
+	if dest == "" {
+		return setAccountDecision{why: why}, nil
+	}
+	if nativeSwitchRunning(inst) {
+		// The session must be shown to write the target's copy, or it may
+		// still append to the source after this check (F2 R2).
+		if ok, why := runsOnRepairTarget(&switchJournal{}, inst, preview, true); !ok {
+			return setAccountDecision{why: why}, nil
+		}
+	}
+	return setAccountDecision{proof: ProofVerifiedSuperset, transcriptPath: dest}, nil
+}
+
+// commitSetAccountRecordOnly commits a record-only decision under lock, which
+// it releases, and writes the attempt's receipt after that.
+func commitSetAccountRecordOnly(inst *Instance, account string, decision setAccountDecision, storage *Storage, lock *ConfigFileLock, attempt *SwitchAttempt) (*SetAccountResult, error) {
+	oldAccount := inst.Account
+	result, err := storage.CommitRecordOnlyAccountChange(inst, account, decision.proof, decision.transcriptPath)
+	lock.Release()
+	attempt.Reason = decision.proof.String()
+	if err != nil {
+		return nil, attempt.Finish("failed", "record_repair", err)
+	}
+	attempt.RecordOnly, attempt.AccountCommitted = true, result.AccountCommitted
+	out := &SetAccountResult{OldAccount: oldAccount, NewAccount: inst.Account, RecordOnly: true, Proof: decision.proof.String(),
+		AccountCommitted: result.AccountCommitted, Destination: decision.transcriptPath, AttemptID: attempt.ID,
+		Conversation: result.Conversation}
+	// An error here is the receipt's own: the record has changed.
+	return out, attempt.Finish("success", "record_repair", nil)
+}
+
+// blankClaudeRecordUndecided reports whether inst is a Claude session whose
+// record names no account, and whose config dir depends on the process that
+// reads it: accounts are configured, and no [conductors.*] or [groups.*]
+// config_dir decides it. locateExactClaudeSource refuses such a source.
+func blankClaudeRecordUndecided(cfg *UserConfig, inst *Instance) bool {
+	if !IsClaudeCompatible(inst.Tool) || strings.TrimSpace(inst.Account) != "" || len(ConfiguredClaudeAccountDirs(cfg)) == 0 {
+		return false
+	}
+	_, level := GetClaudeConfigDirSourceForInstance(inst)
+	return level != "group" && level != "conductor"
+}
+
+// blankRecordDecision decides a request to record an account for a Claude
+// session whose record names none (blankClaudeRecordUndecided). Recording the
+// account the session already runs under copies nothing (blank_record). That
+// holds only while no other account holds its exact transcript, and neither
+// Claude's hook nor a running pane shows that it writes somewhere else.
+// Anything else is refused: the record would name an account whose copy may
+// be stale or missing, under a receipt that looks clean.
+func blankRecordDecision(cfg *UserConfig, inst *Instance, preview *SwitchPreview) (setAccountDecision, error) {
+	target := preview.TargetAccount
+	targetDir := cleanConfigDir(preview.TargetAccountDir)
+	if target == "" || targetDir == "" {
+		return setAccountDecision{}, fmt.Errorf("account %q has no Claude config dir", target)
+	}
+	transcriptPath := ""
+	if sid := strings.TrimSpace(inst.ClaudeSessionID); sid != "" {
+		if err := validateExactSessionID(sid); err != nil {
+			return setAccountDecision{}, fmt.Errorf("invalid Claude session ID: %w", err)
+		}
+		name := sid + ".jsonl"
+		dirs := ConfiguredClaudeAccountDirs(cfg)
+		for _, location := range exactTranscriptLocations(cfg, "", name) {
+			// Locations name one account per real file; another name for the
+			// target's own home is still the target.
+			if !sameConfigDir(dirs[accountOfLocation(location)], targetDir) {
+				return setAccountDecision{}, fmt.Errorf("%w; refusing to record account %s: another account holds its exact transcript, so the record could name a stale or empty copy. Nothing was changed",
+					blankClaudeAccountError(inst), target)
+			}
+		}
+		if path, ok := hookTranscriptOutside(inst, targetDir); ok {
+			return setAccountDecision{}, fmt.Errorf("%w: Claude's hook says this session writes %s, outside account %s's config dir %s; refusing to record that account. Nothing was changed",
+				ErrRecordAccountMismatch, path, target, targetDir)
+		}
+		matches, _, _, err := scanProjectsForExactTranscript(filepath.Join(targetDir, "projects"), name)
+		if err == nil && len(matches) == 1 {
+			transcriptPath = matches[0]
+		}
+	}
+	if nativeSwitchRunning(inst) {
+		if paneDir, ok := nativeSwitchPaneConfigDir(inst); ok {
+			paneDir = cleanConfigDir(paneDir)
+			if !sameConfigDir(paneDir, targetDir) && !sameConfigDir(filepath.Join(paneDir, "projects"), filepath.Join(targetDir, "projects")) {
+				return setAccountDecision{}, fmt.Errorf("session %s runs on config dir %s (its pane's CLAUDE_CONFIG_DIR), not on account %s's %s; record the account it runs under. Nothing was changed",
+					inst.ID, paneDir, target, targetDir)
+			}
+		}
+	}
+	return setAccountDecision{proof: ProofBlankRecord, transcriptPath: transcriptPath}, nil
+}
+
+// hookTranscriptOutside returns the transcript Claude's hook last recorded for
+// inst when it is a real <ClaudeSessionID>.jsonl whose projects dir, through
+// symlinks, is not configDir's. Like claudeTranscriptElsewhere, a path it
+// can't read positively (unset, relative, another spelling, gone) is no
+// evidence; unlike it, any other dir counts, a configured account or not.
+func hookTranscriptOutside(inst *Instance, configDir string) (string, bool) {
+	sid, path := strings.TrimSpace(inst.ClaudeSessionID), strings.TrimSpace(inst.ClaudeTranscriptPath)
+	if path == "" || !filepath.IsAbs(path) || validateExactSessionID(sid) != nil {
+		return "", false
+	}
+	path = filepath.Clean(path)
+	if filepath.Base(path) != sid+".jsonl" || !regularNonSymlinkFile(path) {
+		return "", false
+	}
+	written, err := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(path)))
+	if err != nil {
+		return "", false
+	}
+	if filepath.Clean(written) == realProjectsDir(configDir) {
+		return "", false
+	}
+	return path, true
+}
+
+// recordedConfigDir is the config dir (Claude) or CODEX_HOME (Codex) inst's
+// record resolves to, or "" when the record alone does not decide it.
+func recordedConfigDir(cfg *UserConfig, inst *Instance, claude bool) string {
+	account := strings.TrimSpace(inst.Account)
+	switch {
+	case claude && account != "":
+		return cleanConfigDir(cfg.GetProfileClaudeConfigDir(account))
+	case claude:
+		// A blank record decided by its group or conductor.
+		return cleanConfigDir(GetClaudeConfigDirForInstance(inst))
+	case account != "":
+		return cleanConfigDir(cfg.GetProfileCodexConfigDir(account))
+	}
+	return ""
+}
+
+// claudeTargetCopyHoldsSource returns the target account's copy of inst's
+// conversation when moving only the record to it loses nothing
+// (verified_superset). That copy must be where a restarted session resumes it,
+// reached through real directories, and hold every byte of the copy the
+// record names now: the same bytes, or that copy is a strict prefix of it. A
+// record whose account holds no copy has nothing to lose. When Claude's hook
+// says the session writes under another account than the record's, that must
+// be the target, and the hook's file this copy. Otherwise it returns "" and
+// why.
+func claudeTargetCopyHoldsSource(cfg *UserConfig, inst *Instance, preview *SwitchPreview) (string, string) {
+	if strings.TrimSpace(inst.ClaudeSessionID) == "" {
+		return "", "the record names no conversation"
+	}
+	targetDir := claudeRepairTargetDir(inst, preview)
+	if targetDir == "" {
+		return "", "the target account has no Claude config dir"
+	}
+	var dest string
+	source, err := locateExactClaudeSource(inst)
+	switch {
+	case err == nil:
+		// Where the switch would install its copy.
+		dest = filepath.Join(targetDir, "projects", filepath.Base(filepath.Dir(source)), filepath.Base(source))
+	case errors.Is(err, errNoExactContextArtifact):
+		source = ""
+		if dest = claudeResumableCopy(inst, targetDir); dest == "" {
+			return "", "neither the recorded account nor the target account holds the conversation where the session resumes"
+		}
+	default:
+		return "", err.Error()
+	}
+	if err := claudeSourceResumesHere(inst, dest); err != nil {
+		return "", err.Error()
+	}
+	if err := ensureNoSymlinkPath(dest); err != nil {
+		return "", "the target account's copy is not reached through real directories: " + err.Error()
+	}
+	if !regularNonSymlinkFile(dest) {
+		return "", "the target account has no copy at " + dest
+	}
+	if source != "" {
+		holds, why, err := copyHoldsSource(source, dest)
+		if err != nil {
+			return "", "the two copies could not be compared: " + err.Error()
+		}
+		if !holds {
+			return "", why
+		}
+	}
+	if account, hookPath, ok := claudeTranscriptElsewhere(cfg, inst); ok {
+		if !sameConfigDir(cleanConfigDir(cfg.GetProfileClaudeConfigDir(account)), targetDir) {
+			return "", fmt.Sprintf("Claude's hook says the session writes %s under account %s", hookPath, account)
+		}
+		if !sameExistingFile(hookPath, dest) {
+			return "", fmt.Sprintf("Claude's hook says the session writes %s, not the target account's copy %s", hookPath, dest)
+		}
+	}
+	return dest, ""
+}
+
+// claudeResumableCopy is the target account's exact copy of inst's
+// conversation where a session started in its working dir resumes it: the
+// file Claude's hook recorded, when it lies in that account, else the first
+// canonical spelling of the working dir that holds a real file. "" when there
+// is none.
+func claudeResumableCopy(inst *Instance, targetDir string) string {
+	name := strings.TrimSpace(inst.ClaudeSessionID) + ".jsonl"
+	if path, ok := recordedExactTranscript(inst.ClaudeTranscriptPath, filepath.Join(targetDir, "projects"), name); ok {
+		return path
+	}
+	candidates, err := claudeExactCandidatePaths(inst, targetDir)
+	if err != nil {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if ensureNoSymlinkPath(candidate) == nil && regularNonSymlinkFile(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// sameExistingFile reports whether a and b both exist and are one file.
+func sameExistingFile(a, b string) bool {
+	ai, errA := os.Stat(a)
+	bi, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ai, bi)
+}
