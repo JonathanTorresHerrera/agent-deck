@@ -449,7 +449,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	var sourceInfo os.FileInfo // nil if the source is gone already, so it is checked again
 	if inst.ClaudeSessionID != "" {
 		setSwitchStep(opts, "resolve_session_id")
-		source, err := provenClaudeSource(inst)
+		source, err := provenClaudeSource(cfg, inst)
 		if err != nil {
 			return switchFailedBeforeStop(journalPath, journal, closable, err)
 		}
@@ -487,7 +487,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		// checked against this hash.
 		if info, err := os.Stat(sourcePath); err != nil || info.Size() != sourceBytes ||
 			!os.SameFile(sourceInfo, info) || !info.ModTime().Equal(sourceInfo.ModTime()) {
-			source, err := provenClaudeSource(inst)
+			source, err := provenClaudeSource(cfg, inst)
 			if err != nil {
 				return switchFailedBeforeStop(journalPath, j, closable, err)
 			}
@@ -648,17 +648,24 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	result.AccountCommitted = storageAcknowledged
 	result.TranscriptInstalled = j.Destination != ""
 	result.transcriptProof = nativeSwitchCommitProof(j)
+	setNativeSwitchTranscript(result, j)
 	if !opts.NoStart && wasRunning {
 		setSwitchStep(opts, "resuming")
 		if err := startNativeSwitchInstance(inst); err != nil {
 			result.Committed = false
 			inst.Account = oldAccount
-			if restoreErr := revertNativeSwitchStorage(opts.Storage, inst, storageAcknowledged, j.Target, j.Source); restoreErr != nil {
+			inst.ClaudeTranscriptPath = cleanJournalTranscript(j.SourcePath)
+			if restoreErr := revertNativeSwitchJournalStorage(opts.Storage, inst, storageAcknowledged, j); restoreErr != nil {
+				// Storage still names the target: so must memory.
+				keepCommittedSwitchTarget(inst, j)
 				j.Failure = fmt.Sprintf("target start failed: %v; persisted account restore failed: %v", err, restoreErr)
-			} else if restartErr := startNativeSwitchInstance(inst); restartErr != nil {
-				j.Failure = fmt.Sprintf("target start failed: %v; source rollback failed: %v", err, restartErr)
 			} else {
-				j.Failure = "target start failed; source account restored"
+				result.AccountCommitted = false
+				if restartErr := startNativeSwitchInstance(inst); restartErr != nil {
+					j.Failure = fmt.Sprintf("target start failed: %v; source rollback failed: %v", err, restartErr)
+				} else {
+					j.Failure = "target start failed; source account restored"
+				}
 			}
 			j.State, j.UpdatedAt = switchFailed, time.Now()
 			_ = writeSwitchJournal(journalPath, j)
@@ -884,13 +891,18 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 		if err := startNativeSwitchInstance(inst); err != nil {
 			result.Committed = false
 			restoreSwitchIdentity(inst, oldIdentity, oldIdentity.Command)
-			if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
-				err = fmt.Errorf("%w; cleanup: %v", err, cleanupErr)
-			}
-			storageErr := revertNativeSwitchStorage(opts.Storage, inst, storageAcknowledged, j.Target, j.Source)
+			storageErr := revertNativeSwitchJournalStorage(opts.Storage, inst, storageAcknowledged, j)
 			var rollbackErr error
 			if storageErr == nil {
+				result.AccountCommitted = false
+				// Only once storage no longer names the target may its copy go.
+				if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
+					err = fmt.Errorf("%w; cleanup: %v", err, cleanupErr)
+				}
 				rollbackErr = startNativeSwitchInstance(inst)
+			} else {
+				// Storage still names the target, whose copy stays: so must memory.
+				keepCommittedSwitchTarget(inst, j)
 			}
 			j.State, j.Failure = switchFailed, err.Error()
 			if storageErr != nil {
@@ -1099,9 +1111,16 @@ func noteTranscriptInstalled(opts HarnessSwitchOptions) {
 
 // provenClaudeSource reads a native Claude switch's exact source and checks its
 // identity, and that it is keyed to the dir the restarted session resumes in (it
-// would restart with an empty conversation otherwise).
-func provenClaudeSource(inst *Instance) (ContextArtifact, error) {
-	export, err := ExportClaudeContext(inst, 0)
+// would restart with an empty conversation otherwise). First it refuses a
+// session whose hook shows it writes under another account than its record
+// names (ErrRecordAccountMismatch): the record's account then holds a stale
+// copy, which the export would take.
+func provenClaudeSource(cfg *UserConfig, inst *Instance) (ContextArtifact, error) {
+	err := checkRecordAccountMatchesTranscript(cfg, inst)
+	var export *ContextExport
+	if err == nil {
+		export, err = ExportClaudeContext(inst, 0)
+	}
 	if err == nil {
 		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
 	}
@@ -1150,10 +1169,16 @@ func commitNativeSwitchAccount(path string, j *switchJournal, inst *Instance, ac
 		return false, rollbackErr
 	}
 	if storage == nil {
+		// The caller's own commit writes it to storage. The target starts
+		// first, and must not look like it writes under the old account.
+		if IsClaudeCompatible(j.Target.Tool) {
+			inst.ClaudeTranscriptPath = cleanJournalTranscript(j.Destination)
+		}
 		return false, nil
 	}
 	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, j.Source, identityForInstance(inst))
 	stub.transcriptProof = nativeSwitchCommitProof(j)
+	setNativeSwitchTranscript(stub, j)
 	if err := storage.CommitNativeHarnessSwitch(inst, stub); err != nil {
 		cause := fmt.Errorf("persist account to session record: %w", err)
 		_, rollbackErr := switchFailedAfterStop(path, j, inst, wasRunning, cause)
@@ -1174,6 +1199,54 @@ func revertNativeSwitchStorage(storage *Storage, inst *Instance, storageAcknowle
 	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, committed, restored)
 	stub.transcriptProof = proofRollback
 	return storage.CommitNativeHarnessSwitch(inst, stub)
+}
+
+// revertNativeSwitchJournalStorage is revertNativeSwitchStorage for j's own
+// commit. A Claude record also gets back the transcript path j copied from.
+func revertNativeSwitchJournalStorage(storage *Storage, inst *Instance, storageAcknowledged bool, j *switchJournal) error {
+	if !storageAcknowledged || storage == nil {
+		return nil
+	}
+	stub := nativeHarnessSwitchResult(&HarnessSwitchResult{Committed: true}, j.Target, j.Source)
+	stub.transcriptProof = proofRollback
+	if IsClaudeCompatible(j.Source.Tool) {
+		stub.transcriptPath, stub.transcriptPathSet = cleanJournalTranscript(j.SourcePath), true
+	}
+	return storage.CommitNativeHarnessSwitch(inst, stub)
+}
+
+// keepCommittedSwitchTarget puts j's committed target back in memory after
+// storage could not be rolled back, so the record a later save writes is the
+// one storage holds, with the transcript that account has.
+func keepCommittedSwitchTarget(inst *Instance, j *switchJournal) {
+	inst.Account = j.Target.Account
+	if IsCodexCompatible(inst.Tool) {
+		inst.runtimeCodexHome = j.Target.CodexHome
+	}
+	if IsClaudeCompatible(inst.Tool) {
+		inst.ClaudeTranscriptPath = cleanJournalTranscript(j.Destination)
+	}
+}
+
+// setNativeSwitchTranscript makes result move a Claude record's transcript
+// path to the copy j installed, or clear it when j installed none. A commit
+// that moves the account without it would leave the path naming the old
+// account, and claudeTranscriptElsewhere would then refuse the session's next
+// start or switch.
+func setNativeSwitchTranscript(result *HarnessSwitchResult, j *switchJournal) {
+	if result == nil || j == nil || !IsClaudeCompatible(j.Target.Tool) {
+		return
+	}
+	result.transcriptPath, result.transcriptPathSet = cleanJournalTranscript(j.Destination), true
+}
+
+// cleanJournalTranscript is a transcript path a journal recorded, cleaned, or
+// "" when it recorded none.
+func cleanJournalTranscript(path string) string {
+	if path = strings.TrimSpace(path); path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
 }
 
 // nativeSwitchCommitProof is the proof a native switch commit carries: the
