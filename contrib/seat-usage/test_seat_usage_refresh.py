@@ -15,6 +15,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seat-usage-refresh")
@@ -153,6 +154,71 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.rec("claude-2")["health"]["login"], ahead["login"])
         self.assertEqual(self.rec("claude-5")["health"]["login"], unknown["login"])
         self.assertIsNone(self.rec("claude-5")["health"]["login"]["ends_at"])
+
+    def test_only_listed_keys_are_copied(self):
+        # Contract 6.I: a key Jev adds later does not flow into the seat files.
+        self.two_seats()
+        self.health_file({"claude-2": dict(HEALTH_ENTRY, future_key={"x": 1}, post_failure=None)})
+        self.run_main()
+        h = self.rec("claude-2")["health"]
+        self.assertNotIn("future_key", h)
+        self.assertNotIn("post_failure", h)
+        self.assertEqual(set(h), {"provider", "enabled", "signed_in", "sign_in_note", "sign_in_changed_at",
+                                  "probe", "login", "alert", "alert_since", "generated_at"})
+
+    def test_evaluated_at_is_the_seats_generated_at(self):
+        # Contract 6.I: each seat is judged by the run that computed it.
+        self.two_seats()
+        self.health_file({"claude-2": dict(HEALTH_ENTRY, evaluated_at="2026-12-03T07:00:00.000Z"),
+                          "claude-5": HEALTH_ENTRY})
+        self.run_main()
+        h2 = self.rec("claude-2")["health"]
+        self.assertEqual(h2["generated_at"], "2026-12-03T07:00:00.000Z")
+        self.assertEqual(h2["evaluated_at"], "2026-12-03T07:00:00.000Z")
+        h5 = self.rec("claude-5")["health"]
+        self.assertEqual(h5["generated_at"], "2026-12-03T08:15:02.123Z")
+        self.assertNotIn("evaluated_at", h5)
+
+    # -- runs side by side (contract 6.N) ----------------------------------
+
+    def test_temp_name_is_unique_to_the_process(self):
+        self.two_seats()
+        os.makedirs(os.path.join(self.out, "claude-2.json.tmp"))  # another run's fixed temp name
+        self.run_main()
+        self.assertEqual(self.rec("claude-2")["seat"], "claude-2")
+
+    def test_failed_rename_leaves_no_temp_file(self):
+        self.two_seats()
+        os.makedirs(self.out, exist_ok=True)
+        with mock.patch.object(self.mod.os, "replace", side_effect=OSError("busy")):
+            self.run_main("--seat", "claude-2")
+        self.assertEqual([f for f in os.listdir(self.out) if f.endswith(".tmp")], [])
+
+    def test_file_that_vanishes_is_skipped(self):
+        self.two_seats()
+        self.stale("gone", 0, checked=False)
+        self.stale("claude-old", 8)
+        real = os.path.getmtime
+
+        def getmtime(p):
+            if os.path.basename(p) == "gone.json":
+                raise FileNotFoundError(p)
+            return real(p)
+
+        with mock.patch.object(self.mod.os.path, "getmtime", side_effect=getmtime):
+            self.run_main()
+        self.assertEqual(len(self.archived()), 1)
+        self.assertTrue(self.archived()[0].startswith("claude-old."))
+
+    def test_archive_folder_that_cannot_be_made(self):
+        self.two_seats()
+        self.stale("claude-old", 8)
+        with open(os.path.join(self.out, "archive"), "w") as f:
+            f.write("a file where the folder should be")
+        out = self.run_main()
+        self.assertIn("3 seat(s)", out)  # claude-2, claude-5 and the codex default
+        self.assertTrue(os.path.exists(os.path.join(self.out, "claude-old.json")))
+        self.assertEqual(self.rec("claude-2")["seat"], "claude-2")
 
     def test_health_with_null_parts(self):
         self.two_seats()

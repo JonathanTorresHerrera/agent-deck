@@ -202,10 +202,18 @@ def find_key(o, key):
     return None
 
 
+# The keys copied from each seat's health entry, and nothing else, so a key
+# Jev adds later does not flow into the seat files (contract 6.I).
+HEALTH_KEYS = ("provider", "enabled", "signed_in", "sign_in_note", "sign_in_changed_at",
+               "probe", "login", "alert", "alert_since", "evaluated_at")
+
+
 def seat_health():
-    """seat -> health entry from Jev's <router home>/seat-health.json, each with
-    the file's generated_at and without what is internal to Jev (notified,
-    probe.last_logged_at). Missing or unreadable file: {}."""
+    """seat -> health entry from Jev's <router home>/seat-health.json: the keys
+    in HEALTH_KEYS (probe without last_logged_at), plus generated_at = the
+    seat's evaluated_at when present, else the file's generated_at, so the
+    deck judges each seat by the run that computed it. Missing or unreadable
+    file: {}."""
     doc = load_json(os.path.join(ROUTER, "seat-health.json"))
     if not isinstance(doc, dict) or not isinstance(doc.get("seats"), dict):
         return {}
@@ -213,10 +221,10 @@ def seat_health():
     for name, entry in doc["seats"].items():
         if not isinstance(entry, dict):
             continue
-        h = {k: v for k, v in entry.items() if k != "notified"}
+        h = {k: entry[k] for k in HEALTH_KEYS if k in entry}
         if isinstance(h.get("probe"), dict):
             h["probe"] = {k: v for k, v in h["probe"].items() if k != "last_logged_at"}
-        h["generated_at"] = doc.get("generated_at")
+        h["generated_at"] = entry.get("evaluated_at") or doc.get("generated_at")
         out[name] = h
     return out
 
@@ -256,15 +264,20 @@ def archive_stale(keep):
                 checked = None
         if checked is None or checked.tzinfo is None:
             # No usable checked_at (an unreadable file): its mtime is the last write.
-            checked = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc)
+            try:
+                checked = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc)
+            except OSError:
+                continue  # gone: another run archived or rewrote it
         if now - checked <= timedelta(days=ARCHIVE_AFTER_DAYS):
             continue
         dest_dir = os.path.join(OUT, "archive")
-        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
         dest = os.path.join(dest_dir, f"{fname[:-5]}.{stamp}.json")
         try:
+            os.makedirs(dest_dir, mode=0o700, exist_ok=True)
             os.replace(path, dest)
             print(f"seat-usage-refresh: archived {fname} (checked {checked.strftime('%Y-%m-%dT%H:%M:%SZ')}) to archive/")
+        except FileNotFoundError:
+            continue  # moved by another run in the meantime
         except OSError as e:
             print(f"seat-usage-refresh: archive {fname}: {e}", file=sys.stderr)
 
@@ -273,10 +286,19 @@ def write(rec):
     os.makedirs(OUT, mode=0o700, exist_ok=True)
     rec["checked_at"] = now_iso()
     path = os.path.join(OUT, rec["seat"] + ".json")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(rec, f, indent=1)
-    os.replace(tmp, path)
+    # A temp name of this process only: two runs side by side never rename
+    # each other's half-written file into place.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv):
@@ -325,7 +347,10 @@ def main(argv):
         except Exception as e:
             print(f"seat-usage-refresh: {alias}: {e}", file=sys.stderr)
     if not want:
-        archive_stale(set(written) | aliased)
+        try:  # the archive step never changes how the usage part ended
+            archive_stale(set(written) | aliased)
+        except Exception as e:
+            print(f"seat-usage-refresh: archive: {e}", file=sys.stderr)
     print(f"seat-usage-refresh: {len(names)} seat(s) at {now_iso()}")
     return 0
 
