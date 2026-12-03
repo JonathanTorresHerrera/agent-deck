@@ -429,6 +429,32 @@ func TestCodexResumeSource_TwoLiveCopiesInOneHomeRefuse(t *testing.T) {
 	require.Contains(t, err.Error(), second)
 }
 
+// A date directory in another home that cannot be listed may hold the newest
+// copy. Reading it as empty would let the older target copy be resumed, so
+// selection fails and names the directory.
+func TestCodexResumeSource_UnreadableDirRefuses(t *testing.T) {
+	f := newCodexRSFixture(t)
+	target := writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"), codexRSLine("L2"))
+	newer := writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("L2"), codexRSLine("L3"))
+	targetState := codexRSState(t, target)
+	day := filepath.Dir(newer)
+	lockDirForTest(t, day)
+	if _, err := os.ReadDir(day); err == nil {
+		t.Skip("this user ignores directory permissions; the unreadable-directory path is not exercisable")
+	}
+
+	plan, err := f.inst.codexResumePlan(codexRSID)
+	require.Error(t, err)
+	require.Nil(t, plan)
+	require.Contains(t, err.Error(), day)
+	require.False(t, f.inst.codexResumeInstallPending())
+
+	require.ErrorContains(t, f.inst.reconcileCodexResumeSource(), day)
+	requireCodexRSUnchanged(t, target, targetState)
+	// acct-b stays locked until cleanup, so only acct-a is walked.
+	requireNoCodexRSLitter(t, f.acctA)
+}
+
 func TestCodexResumePlan_Memoized(t *testing.T) {
 	f := newCodexRSFixture(t)
 	writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"))
@@ -476,6 +502,30 @@ func TestCodexRolloutPathsInHome_Classifies(t *testing.T) {
 	require.Equal(t, []string{exact}, live)
 	require.Equal(t, []string{archived}, arch)
 	require.ElementsMatch(t, []string{cont, zst}, uncomparable)
+}
+
+// The directory walk keeps filepath.Glob's reach: it follows a symlinked date
+// directory, and a dangling link or a stray file where a directory is expected
+// is skipped, not an error.
+func TestCodexRolloutPathsInHome_FollowsSymlinkedDirs(t *testing.T) {
+	home := t.TempDir()
+	elsewhere := t.TempDir()
+	name := "rollout-2026-09-24T09-58-25-" + codexRSID + ".jsonl"
+	require.NoError(t, os.WriteFile(filepath.Join(elsewhere, name), []byte("x\n"), 0o644))
+	month := filepath.Join(home, "sessions", "2026", "09")
+	require.NoError(t, os.MkdirAll(month, 0o755))
+	if err := os.Symlink(elsewhere, filepath.Join(month, "24")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(home, "missing"), filepath.Join(month, "25")))
+	require.NoError(t, os.WriteFile(filepath.Join(home, "sessions", ".DS_Store"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(month, "notes"), []byte("x"), 0o644))
+
+	live, arch, uncomparable, err := codexRolloutPathsInHome(codexRSID, home)
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(month, "24", name)}, live)
+	require.Empty(t, arch)
+	require.Empty(t, uncomparable)
 }
 
 func TestCodexRolloutContains(t *testing.T) {

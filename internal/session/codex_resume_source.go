@@ -333,7 +333,9 @@ func classifyCodexRolloutName(name, id string) codexRolloutNameKind {
 // codexRolloutPathsInHome returns every rollout for id under home: all exact
 // live matches (sessions/YYYY/MM/DD), not just the first; all exact archived
 // matches (archived_sessions); and the uncomparable ones (reverted
-// continuations and compressed rollouts) from both trees.
+// continuations and compressed rollouts) from both trees. A directory that
+// exists but cannot be read is an error, not an empty match: it may hold the
+// newest copy.
 func codexRolloutPathsInHome(id, home string) (live, archived, uncomparable []string, err error) {
 	id = strings.TrimSpace(id)
 	home = strings.TrimSpace(home)
@@ -342,18 +344,22 @@ func codexRolloutPathsInHome(id, home string) (live, archived, uncomparable []st
 	}
 	home = ExpandPath(home)
 	name := "rollout-*" + id + "*"
+	if _, err := filepath.Match(name, ""); err != nil {
+		return nil, nil, nil, fmt.Errorf("locate Codex rollouts: %w", err)
+	}
 	trees := []struct {
-		pattern  string
+		root     string
+		depth    int
 		archived bool
 	}{
-		{filepath.Join(home, "sessions", "*", "*", "*", name), false},
-		{filepath.Join(home, "archived_sessions", name), true},
-		{filepath.Join(home, "archived_sessions", "*", "*", "*", name), true},
+		{filepath.Join(home, "sessions"), 3, false},
+		{filepath.Join(home, "archived_sessions"), 0, true},
+		{filepath.Join(home, "archived_sessions"), 3, true},
 	}
 	for _, tree := range trees {
-		matches, globErr := filepath.Glob(tree.pattern)
-		if globErr != nil {
-			return nil, nil, nil, fmt.Errorf("locate Codex rollouts: %w", globErr)
+		matches, err := codexMatchRollouts(tree.root, tree.depth, name)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 		for _, m := range matches {
 			switch classifyCodexRolloutName(filepath.Base(m), id) {
@@ -369,6 +375,53 @@ func codexRolloutPathsInHome(id, home string) (live, archived, uncomparable []st
 		}
 	}
 	return live, archived, uncomparable, nil
+}
+
+// codexMatchRollouts returns the paths filepath.Glob returns for
+// root/*/.../*/pattern with depth "*" levels, in the same order: it follows
+// symlinked directories and skips entries that are not directories. Glob
+// ignores I/O errors, so an unreadable directory looked empty; here only a
+// missing one is empty, and any other failure to read one is returned.
+func codexMatchRollouts(root string, depth int, pattern string) ([]string, error) {
+	dirs := []string{root}
+	for level := 0; level <= depth; level++ {
+		var next []string
+		for _, dir := range dirs {
+			entries, err := codexReadRolloutDir(dir)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range entries {
+				if level == depth {
+					if ok, _ := filepath.Match(pattern, e.Name()); !ok {
+						continue
+					}
+				}
+				next = append(next, filepath.Join(dir, e.Name()))
+			}
+		}
+		dirs = next
+	}
+	return dirs, nil
+}
+
+// codexReadRolloutDir lists dir, through a symlink, sorted by name. A missing
+// path, or one that is not a directory, holds no rollouts.
+func codexReadRolloutDir(dir string) ([]os.DirEntry, error) {
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return nil, nil
+		}
+		var entries []os.DirEntry
+		if entries, err = os.ReadDir(dir); err == nil {
+			return entries, nil
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("read Codex rollout directory %s: %w", dir, err)
 }
 
 // codexStatRollout returns the file info of a rollout candidate (through a
