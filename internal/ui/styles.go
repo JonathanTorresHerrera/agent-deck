@@ -560,6 +560,8 @@ func initStyles() {
 
 	// LogoBorderStyle
 	LogoBorderStyle = lipgloss.NewStyle().Foreground(ColorBorder)
+
+	applyModernStyles() // Patch 57
 }
 
 // Helper Functions
