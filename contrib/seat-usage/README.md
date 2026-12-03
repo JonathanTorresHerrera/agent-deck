@@ -11,8 +11,10 @@ Install (per host):
     cp seat-usage-refresh.{service,timer} ~/.config/systemd/user/
     systemctl --user daemon-reload && systemctl --user enable --now seat-usage-refresh.timer
 
-Runs hourly (timer) and after every successful seat switch (agent-deck calls it
-from `SwitchAttempt.Finish`; `AGENTDECK_SEAT_USAGE_REFRESH=off` disables that).
+Runs every 15 minutes (timer) and after every successful seat switch (agent-deck
+calls it from `SwitchAttempt.Finish`; `AGENTDECK_SEAT_USAGE_REFRESH=off` disables
+that). Jev writes its usage and seat-health files every 15 minutes, so with an
+hourly timer the deck could show a change up to an hour late.
 It reads local files only: Claude seats' `.claude.json` plus Jev's usage tap and
 `/usage` probe files, and Codex seats' `auth.json` claims plus the newest
 `rate_limits` event in their session logs. A Codex seat nobody has used shows its
