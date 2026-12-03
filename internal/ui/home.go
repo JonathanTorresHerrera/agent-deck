@@ -8554,7 +8554,10 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.nativeProgress != nil && !msg.destinationDivergent {
 			if msg.err != nil && msg.nativeProgress.Status != "failed" {
-				if p, err := session.RecordHarnessSwitchProgress(current, msg.nativeProgress.OperationID, msg.account, "switching_account", "failed", msg.err.Error()); err == nil {
+				// Bounded: this runs on the update loop, and a start or
+				// restart of the same session holds its switch lock until
+				// the spawn finishes. On timeout the last recorded step stays.
+				if p, err := session.RecordHarnessSwitchProgressWithin(current, msg.nativeProgress.OperationID, msg.account, "switching_account", "failed", msg.err.Error(), 2*time.Second); err == nil {
 					msg.nativeProgress = p
 				}
 			}

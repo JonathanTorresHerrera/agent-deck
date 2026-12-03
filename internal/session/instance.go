@@ -10199,6 +10199,9 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 	if err := i.guardCodexRecovery(true); err != nil {
 		return err
 	}
+	// The Codex id the guard compared across homes. Restart may still find
+	// one further down (disk probe, pane env); that one is checked there.
+	guardedCodexID := strings.TrimSpace(i.CodexSessionID)
 	release, lockErr := acquireInstanceSpawnLock(i.ID)
 	if lockErr != nil {
 		return lockErr
@@ -10527,6 +10530,15 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 	// The Codex id is settled now (recorded, found on disk above, or read from
 	// the pane): see forceRecreate where it is declared.
 	if IsCodexCompatible(i.Tool) {
+		// An id found after guardCodexRecovery has not been compared across
+		// Codex homes yet. Diverged copies refuse here, before the respawn
+		// fast path resumes one of them or the recreate path kills anything.
+		if id := strings.TrimSpace(i.CodexSessionID); id != "" && id != guardedCodexID {
+			if _, err := i.codexResumePlan(id); errors.Is(err, ErrCodexResumeSourceDivergent) {
+				i.recordPrepareFailure("codex resume "+id, err)
+				return err
+			}
+		}
 		forceRecreate = i.restartMustRecreateForResumeInstall()
 		if forceRecreate {
 			i.logRestartResumeSourceRecreate()

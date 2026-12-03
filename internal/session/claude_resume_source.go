@@ -252,9 +252,8 @@ func claudePrimaryProjectKey(inst *Instance) string {
 }
 
 // claudePrimaryTranscriptPath is the primary path sessionHasConversationData
-// tests: <configDir>/projects/<claudePrimaryProjectKey>/<sid>.jsonl. It
-// duplicates that function's computation because this change does not edit
-// it. Keep the two in step, or make sessionHasConversationData call this.
+// tests: <configDir>/projects/<claudePrimaryProjectKey>/<sid>.jsonl.
+// sessionHasConversationData calls it, so the two cannot drift apart.
 func claudePrimaryTranscriptPath(inst *Instance, configDir, sid string) (string, error) {
 	if configDir == "" {
 		configDir = filepath.Join(os.Getenv("HOME"), ".claude")

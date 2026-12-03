@@ -389,10 +389,37 @@ func harnessSwitchSteps(targetAccount string, prior []HarnessSwitchStep) []Harne
 // to the same receipt used by the native executor. It never changes a session
 // account, starts a process, or installs/trusts hooks.
 func RecordHarnessSwitchProgress(inst *Instance, operationID, targetAccount, step, status, reason string) (*HarnessSwitchProgress, error) {
+	return recordHarnessSwitchProgress(inst, operationID, targetAccount, step, status, reason, 0)
+}
+
+// RecordHarnessSwitchProgressWithin is RecordHarnessSwitchProgress for a
+// caller that must not block, such as the TUI's update loop. A start or
+// restart of the same session holds the session's switch lock until its spawn
+// finishes, so this waits at most wait for it and then returns an error
+// wrapping ErrSwitchBusy, having written nothing.
+func RecordHarnessSwitchProgressWithin(inst *Instance, operationID, targetAccount, step, status, reason string, wait time.Duration) (*HarnessSwitchProgress, error) {
+	if wait <= 0 {
+		return nil, fmt.Errorf("progress wait must be positive")
+	}
+	return recordHarnessSwitchProgress(inst, operationID, targetAccount, step, status, reason, wait)
+}
+
+// recordHarnessSwitchProgress waits for the switch lock without a bound when
+// wait is 0.
+func recordHarnessSwitchProgress(inst *Instance, operationID, targetAccount, step, status, reason string, wait time.Duration) (*HarnessSwitchProgress, error) {
 	if inst == nil || !validSwitchIdentity(inst.ID) || operationID == "" {
 		return nil, fmt.Errorf("progress requires exact session and operation IDs")
 	}
-	lock, err := acquireHarnessSwitchSourceLock(inst.ID)
+	var lock *ConfigFileLock
+	var err error
+	if wait > 0 {
+		var path string
+		if path, err = harnessSwitchSourceLockPath(inst.ID); err == nil {
+			lock, err = AcquireConfigFileLockTimeout(path, wait)
+		}
+	} else {
+		lock, err = acquireHarnessSwitchSourceLock(inst.ID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrSwitchBusy, err)
 	}
