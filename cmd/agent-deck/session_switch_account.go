@@ -37,7 +37,9 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		fmt.Println("The conversation file is COPIED into the target account's config dir (the")
 		fmt.Println("source account keeps its copy), the session's account field is updated, and")
 		fmt.Println("a running session is restarted so `claude --resume` continues the")
-		fmt.Println("conversation under the new account.")
+		fmt.Println("conversation under the new account. When the target account already holds")
+		fmt.Println("the conversation, the switch may update the account field alone and copy")
+		fmt.Println("nothing.")
 		fmt.Println()
 		fmt.Println("If the session has no recorded conversation id and the only candidate is the")
 		fmt.Println("newest transcript in its working directory (which may belong to another")
@@ -130,14 +132,18 @@ func handleSessionSwitchAccount(profile string, args []string) {
 	}
 
 	if switchErr != nil {
-		// The account WAS switched and the conversation migrated (both now
-		// persisted); only the restart failed.
+		message := switchErr.Error()
 		if errors.Is(switchErr, session.ErrAccountSwitchRestartFailed) {
-			out.Error(fmt.Sprintf("account switched to %q and conversation migrated, but %v", account, switchErr),
-				ErrCodeInvalidOperation)
-		} else {
-			out.Error(switchErr.Error(), ErrCodeInvalidOperation)
+			// The account WAS switched and the conversation migrated (both
+			// now persisted); only the restart failed.
+			message = fmt.Sprintf("account switched to %q and conversation migrated, but %v", account, switchErr)
 		}
+		// A switch that committed can still end in an error (its restart, or
+		// its receipt): the flags tell a --json caller what moved.
+		out.ErrorWithData(message, ErrCodeInvalidOperation, map[string]any{
+			"attempt_id": result.AttemptID, "operation_id": result.OperationID,
+			"account_committed": result.AccountCommitted, "record_only": result.RecordOnly, "transcript_installed": result.TranscriptInstalled,
+		})
 		os.Exit(1)
 	}
 
