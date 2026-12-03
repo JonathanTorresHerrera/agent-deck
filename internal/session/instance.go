@@ -5221,15 +5221,21 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 
 	// #1873: refuse to spawn while this instance still owns a process tree from
 	// an earlier spawn. Runs before anything is mutated or launched, so a
-	// refusal leaves the session exactly as it was and signals nothing — and
-	// before recordInstanceSpawn is deferred, so a refusal does not stamp a
-	// spawn that never happened. That stamp is what a concurrent caller reads
-	// to decide it can return "already started"; a refusal must not hand it
-	// that answer.
+	// refusal leaves the session exactly as it was and signals nothing.
 	if err := i.guardOwnedProcessesBeforeSpawn("start"); err != nil {
 		return err
 	}
-	defer recordInstanceSpawn(i.ID)
+	// The spawn stamp is what a concurrent caller reads to decide it can return
+	// "already started", so it is recorded only once tmux has started the
+	// process. A refusal or failure before that (the resume-source reconcile,
+	// prepareCommand, the tmux start) started nothing and must not hand that
+	// caller that answer.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 
 	// Starting a session is an access: keeps the "last opened" timestamp (⏱
 	// in the preview header) truthful across restarts, and anchors the
@@ -5443,6 +5449,7 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 		i.recordTmuxStartFailure(command, err)
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
+	spawned = true
 
 	// gen AND the wake channel are both produced here, in the caller, so no
 	// bump can slip into the gap before the watcher subscribes (see
@@ -5653,12 +5660,19 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) er
 		}
 	}
 
-	// #1873: same fail-closed ownership gate as Start(), in the same position
-	// relative to the spawn stamp. A second spawn path is still a second tree.
+	// #1873: same fail-closed ownership gate as Start(). A second spawn path is
+	// still a second tree.
 	if err := i.guardOwnedProcessesBeforeSpawn("start"); err != nil {
 		return err
 	}
-	defer recordInstanceSpawn(i.ID)
+	// As in Start(): the spawn stamp is recorded only once tmux has started the
+	// process, so a refusal or failure before that stamps nothing.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 
 	// Starting a session is an access — see Start().
 	i.MarkAccessed()
@@ -5864,6 +5878,7 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) er
 		i.recordTmuxStartFailure(diagnosticCommand, err)
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
+	spawned = true
 
 	// One generation for this spawn, shared by the ownership claim and the
 	// fast-death watcher (sister path to Start()).
@@ -10162,6 +10177,16 @@ func (i *Instance) reconcileResumeSourceBeforeStart() error {
 	return i.reconcileResumeSourceForSpawn()
 }
 
+// paneMayStillRunProbe is the tmux probe paneMayStillRun runs for a session
+// that is not nil, as a variable so tests can answer for tmux. Production never
+// replaces it.
+var paneMayStillRunProbe = func(s *tmux.Session) bool {
+	if exists, err := s.ProbeExists(); err == nil && !exists {
+		return false
+	}
+	return !s.IsPaneDead()
+}
+
 // paneMayStillRun reports whether this session's tmux pane may still run a
 // process: true unless the session is provably gone or its pane is dead. An
 // indeterminate probe counts as running.
@@ -10169,10 +10194,7 @@ func (i *Instance) paneMayStillRun() bool {
 	if i.tmuxSession == nil {
 		return false
 	}
-	if exists, err := i.tmuxSession.ProbeExists(); err == nil && !exists {
-		return false
-	}
-	return !i.tmuxSession.IsPaneDead()
+	return paneMayStillRunProbe(i.tmuxSession)
 }
 
 // resumeSourceFailureLabel names the resume in a prepare-failure record, the
@@ -10230,10 +10252,16 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return err
 		}
 	}
-	// Deferred only once the gate has passed: a refused restart started nothing,
-	// so it must not leave a spawn stamp that makes a concurrent caller believe
-	// a replacement is already running.
-	defer recordInstanceSpawn(i.ID)
+	// The spawn stamp makes a concurrent caller believe a replacement is already
+	// running, so it is recorded only once a process has started: a respawned
+	// pane or a recreated session. A restart refused or failed before that (the
+	// resume-source checks, KillAndWait, prepareCommand, tmux) started nothing.
+	spawned := false
+	defer func() {
+		if spawned {
+			recordInstanceSpawn(i.ID)
+		}
+	}()
 	// Registered AFTER the gate and BEFORE the tmux work, so it runs on every
 	// exit of this function — including each per-tool respawn-pane fast path —
 	// while the spawn lock is still held (deferred release() was registered
@@ -10369,6 +10397,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			mcpLog.Debug("respawn_pane_claude_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Claude session: %w", err)
 		}
+		spawned = true
 
 		mcpLog.Debug("respawn_pane_claude_succeeded")
 
@@ -10422,6 +10451,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			sessionLog.Info("restart_gemini_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Gemini session: %w", err)
 		}
+		spawned = true
 
 		sessionLog.Info("restart_gemini_respawn_succeeded")
 
@@ -10480,6 +10510,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			sessionLog.Info("restart_opencode_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart OpenCode session: %w", err)
 		}
+		spawned = true
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
@@ -10575,6 +10606,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			sessionLog.Info("restart_codex_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Codex session: %w", err)
 		}
+		spawned = true
 
 		// If no session ID, start async detection
 		if i.CodexSessionID == "" {
@@ -10617,6 +10649,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			sessionLog.Info("restart_cursor_respawn_failed", slog.String("error", err.Error()))
 			return fmt.Errorf("failed to restart Cursor session: %w", err)
 		}
+		spawned = true
 
 		sessionLog.Info("restart_cursor_respawn_succeeded")
 		i.sweepDuplicateToolSessions()
@@ -10675,6 +10708,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 				)
 				return fmt.Errorf("failed to restart %s session: %w", i.Tool, err)
 			}
+			spawned = true
 
 			sessionLog.Info("restart_generic_respawn_succeeded", slog.String("tool", i.Tool))
 
@@ -10858,6 +10892,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart tmux session: %w", err)
 	}
+	spawned = true
 
 	mcpLog.Debug("restart_start_succeeded")
 
