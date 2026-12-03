@@ -5420,6 +5420,13 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 		paneNow := send.CaptureOutcome(captured, captureErr)
 		obs.Observe(paneNow)
 		if paneNow.OK {
+			if !sawActiveAfterSend && tmux.ClaudeTrustPromptOpen(captured) {
+				// The prompt came up after the text was typed, so it stopped
+				// the message. Stop here: once a person answers it, the input
+				// box is empty again, and the verdict below would read that as
+				// the message taken. A turn that already started outranks it.
+				return deliverySendFailed, tmux.ErrClaudeTrustPromptAfterText
+			}
 			content := tmux.StripANSI(captured)
 			unsentPromptDetected = send.ComposerHoldsPasteMarker(captured, tmux.StripANSI) || send.HasUnsentComposerPrompt(content, message)
 			queueAcknowledged = claudeQueueAcknowledged(content)
