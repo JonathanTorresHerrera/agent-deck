@@ -368,8 +368,10 @@ func TestExecuteSend_TrustPromptAfterEnterIsNamed(t *testing.T) {
 				}
 				fields := res.jsonFields()
 				fields["success"] = false
-				if outcome, _ := classifyChild(fields, 1); outcome == childNotSent {
-					t.Errorf("a queued send would be retried, though its text may have been typed: %v", fields)
+				// Neither retried nor failed: a client that resends a failed
+				// send would double a message that may have been typed.
+				if outcome, _ := classifyChild(fields, 1); outcome != childUnknown {
+					t.Errorf("a queued send would be retried or failed, though its text may have been typed: %v", fields)
 				}
 			}
 			if detail := sendEventDetail(res, err, time.Now()); detail["stopped_by"] != tc.stoppedBy {
