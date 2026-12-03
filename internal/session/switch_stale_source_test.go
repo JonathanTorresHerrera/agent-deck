@@ -92,6 +92,37 @@ func TestSwitchStaleSource_AStaleCopyIsRefusedBeforeAnythingIsStopped(t *testing
 	require.False(t, attempt.AccountCommitted)
 }
 
+// The record was removed after this copy was loaded. A switch that commits to
+// storage could never commit: it would stop the session, fail that commit, and
+// leave the session stopped with no record to start it from. It refuses before
+// it stops anything.
+func TestSwitchStaleSource_ARemovedRecordIsRefusedBeforeAnythingIsStopped(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	storage := newTestStorage(t)
+	inst := storedRunningClaude(t, f, storage, "removed-copy")
+	require.NoError(t, storage.db.DeleteInstance(inst.ID))
+	starts := recordSwitchStarts(t)
+
+	result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("personal"), Storage: storage})
+
+	require.Zero(t, f.stops, "a removed record must not stop the session")
+	require.Empty(t, *starts, "nothing is started")
+	require.Nil(t, result)
+	require.ErrorIs(t, err, ErrStaleSessionRecord)
+	require.NotErrorIs(t, err, ErrSwitchRecordChanged, "that error says the session was stopped")
+	require.ErrorContains(t, err, "removed", "the error says the record was removed")
+	require.Equal(t, "work", inst.Account, "the copy is left as it was")
+	require.NoFileExists(t, personalCopy(f), "nothing is copied")
+	require.Empty(t, switchJournalsOf(t, inst.ID), "no journal is saved")
+	attempt := lastSwitchAttempt(t, f.home)
+	require.Equal(t, "failed", attempt.Outcome)
+	require.Equal(t, "preflight", attempt.Step)
+	require.False(t, attempt.AccountCommitted)
+	rows, err := storage.Load()
+	require.NoError(t, err)
+	require.Empty(t, rows, "nothing writes the record back")
+}
+
 // The record changes after the switch read it, while the switch stops the
 // session. The commit fails, and the switch must not restart the session on
 // work, which the record no longer names. It leaves the session stopped, says
