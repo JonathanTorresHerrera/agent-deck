@@ -1205,8 +1205,10 @@ func (i *Instance) logClaudeResumeUndecidable(sid, reason string) {
 // since, it returns the divergence error. The existing file is backed up to
 // <dst>.pre-resume-<unixnanos> first, and the copy is written through a temp
 // file and a rename, dropping suppressed records as today's import does.
-// No file other than the destination (and its sidecar dir, which is only
-// added to) is ever opened for writing.
+// No file other than the destination (and its sidecar dir) is ever opened for
+// writing. The sidecar dir is merged after the copy verifies: a sidecar file
+// that differs is backed up to <file>.pre-resume-<stamp> and replaced, and a
+// failed verification never touches it.
 func installClaudeResumeSource(inst *Instance, plan *claudeResumeSourcePlan) (string, error) {
 	if inst == nil || plan == nil || plan.Verdict != resumeSourceInstall || plan.Superset == nil {
 		return "", errors.New("install Claude resume source: not an install plan")
@@ -1286,6 +1288,11 @@ func installClaudeResumeSourceLocked(inst *Instance, plan *claudeResumeSourcePla
 		sessionLog.Warn("claude_resume_source_sync_failed", slog.String("path", logging.SanitizeValue(dst)), slog.String("error", logging.SanitizeValue(err.Error())))
 	}
 	fsyncDir(filepath.Dir(dst))
+	if verr := verifyClaudeResumeInstall(inst, plan.SessionID, dst, plan.Superset.LastUUID); verr != nil {
+		return backup, rollbackClaudeResumeInstall(dst, backup, written, verr)
+	}
+	// The sidecar dir is merged only after the transcript passed verification,
+	// because the rollback above restores the transcript and nothing else.
 	srcSide, dstSide := strings.TrimSuffix(src, ".jsonl"), strings.TrimSuffix(dst, ".jsonl")
 	if info, err := os.Lstat(srcSide); err == nil && info.IsDir() {
 		if err := mergeClaudeSidecarDir(srcSide, dstSide, stamp); err != nil {
@@ -1294,9 +1301,6 @@ func installClaudeResumeSourceLocked(inst *Instance, plan *claudeResumeSourcePla
 				slog.String("target", logging.SanitizeValue(dstSide)),
 				slog.String("error", logging.SanitizeValue(err.Error())))
 		}
-	}
-	if verr := verifyClaudeResumeInstall(inst, plan.SessionID, dst, plan.Superset.LastUUID); verr != nil {
-		return backup, rollbackClaudeResumeInstall(dst, backup, written, verr)
 	}
 	return backup, nil
 }

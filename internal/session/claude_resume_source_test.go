@@ -557,6 +557,40 @@ func TestClaudeResumeSource_SupersetBeatsLargerStale(t *testing.T) {
 	}
 }
 
+// A failed verification rolls the transcript back and must leave the sidecar
+// dir alone: the rollback restores only the transcript.
+func TestClaudeResumeSource_FailedVerifyLeavesSidecarsAlone(t *testing.T) {
+	f := newCRSFixture(t)
+	oldConv := crsConv("u1", "u2")
+	target := crsWrite(t, f.path("acct-a"), oldConv)
+	source := crsWrite(t, f.path("acct-c"), crsConv("u1", "u2", "u3"))
+	dstSide := strings.TrimSuffix(target, ".jsonl")
+	sidecar := filepath.Join(dstSide, "tool-results", "t1.txt")
+	crsWrite(t, sidecar, "old")
+	crsWrite(t, filepath.Join(strings.TrimSuffix(source, ".jsonl"), "tool-results", "t1.txt"), "new")
+
+	plan := crsSelect(t, f)
+	if plan.Verdict != resumeSourceInstall || plan.Superset == nil {
+		t.Fatalf("plan = %v (%s), want an install", plan.Verdict, plan.Reason)
+	}
+	bad := *plan
+	sup := *plan.Superset
+	sup.LastUUID = "absent"
+	bad.Superset = &sup
+	if _, err := installClaudeResumeSourceLocked(f.inst, &bad); err == nil {
+		t.Fatal("install: err = nil, want a verification failure")
+	}
+	if got := crsRead(t, target); got != oldConv {
+		t.Errorf("transcript was not restored: ends at %q", crsLastUUID(t, target))
+	}
+	if got := crsRead(t, sidecar); got != "old" {
+		t.Errorf("sidecar = %q, want it untouched (old)", got)
+	}
+	if backups := crsGlob(t, sidecar+".pre-resume-*"); len(backups) != 0 {
+		t.Errorf("sidecar backups = %v, want none", backups)
+	}
+}
+
 func TestClaudeResumeSource_DivergentImportsNothing(t *testing.T) {
 	f := newCRSFixture(t)
 	shared := crsConv("u1", "u2")
