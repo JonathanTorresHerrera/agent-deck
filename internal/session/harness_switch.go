@@ -1143,8 +1143,11 @@ func noteTranscriptInstalled(opts HarnessSwitchOptions) {
 // would restart with an empty conversation otherwise). First it refuses a
 // session whose hook shows it writes under another account than its record
 // names (ErrRecordAccountMismatch): the record's account then holds a stale
-// copy, which the export would take.
+// copy, which the export would take. A running session must also not move its
+// conversation when it exits.
 func provenClaudeSource(cfg *UserConfig, inst *Instance) (ContextArtifact, error) {
+	// The stop continues from this attempt's scan, never from an earlier one.
+	worktreeScans.Delete(inst.ID)
 	err := checkRecordAccountMatchesTranscript(cfg, inst)
 	var export *ContextExport
 	if err == nil {
@@ -1152,6 +1155,9 @@ func provenClaudeSource(cfg *UserConfig, inst *Instance) (ContextArtifact, error
 	}
 	if err == nil {
 		err = claudeSourceResumesHere(inst, export.Manifest.Artifact.Path)
+	}
+	if err == nil && nativeSwitchRunning(inst) {
+		err = preflightOwnWorktree(inst)
 	}
 	if err != nil {
 		return ContextArtifact{}, fmt.Errorf("exact source preflight failed: %w", err)
