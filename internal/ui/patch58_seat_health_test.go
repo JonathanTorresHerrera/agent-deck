@@ -730,6 +730,21 @@ func TestPatch58_NewerReadingBeatsSignedOut(t *testing.T) {
 			t.Fatalf("reading %s: %d badge items", c.observed, n)
 		}
 	}
+	// Contract 8.C: usage_observed_at alone is not a reading. With no window, a
+	// newer usage_observed_at leaves the seat signed out, in the preview and the badge.
+	noWin := strings.Replace(p58RecordAt("claude-2", health, "2026-12-03T08:25:00Z"),
+		`"windows":[{"name":"seven_day","label":"week","used_pct":30,"resets_at":"2026-12-08T10:00:00Z","observed_at":"2026-12-03T08:25:00Z"}]`,
+		`"windows":[]`, 1)
+	if !strings.Contains(noWin, `"windows":[]`) {
+		t.Fatalf("fixture: windows not emptied: %s", noWin)
+	}
+	p58Dir(t, map[string]string{"claude-2": noWin})
+	if u := p58Line(t, p58Preview(t, "claude-2", "claude", 200), "Usage:"); !strings.HasPrefix(u, "Usage:   signed out") {
+		t.Fatalf("no window, newer usage_observed_at: usage line %q", u)
+	}
+	if n := len(seatAttention()); n != 1 {
+		t.Fatalf("no window, newer usage_observed_at: %d badge items, want 1", n)
+	}
 	// Only a window's own observed_at newer than the health counts too.
 	rec := strings.Replace(p58RecordAt("claude-2", health, "2026-12-03T08:00:00Z"),
 		`"observed_at":"2026-12-03T08:00:00Z"`, `"observed_at":"2026-12-03T08:25:00Z"`, 1)

@@ -169,11 +169,8 @@ func seatSignedOut(u *seatUsage) bool {
 	if !ok {
 		return true
 	}
-	newest := seatNewestReading(u)
-	if t, ok := parseSeatTime(u.UsageObservedAt); ok && t.After(newest) {
-		newest = t
-	}
-	return !newest.After(at)
+	// Only a window's own reading counts; usage_observed_at alone is not one (contract 8.C).
+	return !seatNewestReading(u).After(at)
 }
 
 // seatLoginCommand is how a seat signs in again.
