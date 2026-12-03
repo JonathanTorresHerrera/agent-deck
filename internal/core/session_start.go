@@ -104,7 +104,29 @@ func failMessage(ctx context.Context, profile string, out SessionStartOut, cause
 	return &Error{Code: CodeMessageNotSent, Message: MessageNotSentText(out.ID, out.Title, cause), Data: data, Cause: cause}
 }
 
+// startFailure is the error of a Start, StartWithMessage or Restart call that
+// failed. A session held by an account switch, or by another start or restart,
+// gets its own code, so callers can tell "try again later" from a broken session.
+func startFailure(verb string, err error) error {
+	code := CodeInvalid
+	if errors.Is(err, session.ErrSwitchInProgress) {
+		code = CodeSwitchInProgress
+	}
+	return &Error{Code: code, Message: fmt.Sprintf("failed to %s session: %v", verb, err), Cause: err}
+}
+
+// sessionStart starts one session. If an account switch committed between
+// loading the session and starting it, Start refuses the stale copy with
+// session.ErrStaleSessionRecord; it is then loaded again and started once more.
 func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionStartOut, error) {
+	out, err := deps.sessionStartOnce(ctx, in)
+	if errors.Is(err, session.ErrStaleSessionRecord) {
+		out, err = deps.sessionStartOnce(ctx, in)
+	}
+	return out, err
+}
+
+func (deps Deps) sessionStartOnce(ctx context.Context, in SessionStartIn) (SessionStartOut, error) {
 	d, err := loadSessionData(in.Profile)
 	if err != nil {
 		return SessionStartOut{}, err
@@ -151,7 +173,7 @@ func (deps Deps) sessionStart(ctx context.Context, in SessionStartIn) (SessionSt
 		err = inst.Start()
 	}
 	if err != nil {
-		return SessionStartOut{}, &Error{Code: CodeInvalid, Message: fmt.Sprintf("failed to start session: %v", err), Cause: err}
+		return SessionStartOut{}, startFailure("start", err)
 	}
 	// #2099: nil from Start only means tmux accepted the spawn.
 	if err := inst.VerifySpawned(SpawnVerifyWait); err != nil {

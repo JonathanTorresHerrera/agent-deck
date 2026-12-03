@@ -35,8 +35,9 @@ package session
 //     nothing is found, so it never returns "not here" on its own
 // 11. BuildClaudeToCodexHandoffPrompt      (handoff.go) — hands a whole transcript
 //     to another tool
-// 12. LocateConversationConfigDir          (migrate_locate.go) — its caller
-//     (switch-account) MIGRATES the file it names
+// 12. LocateConversationConfigDir          (migrate_locate.go) — superset
+//     selection; locateConversationConfigDirByStat is the usage-limit path's
+//     stat-only variant
 // 13. MigrateConversation                  (migrate.go) — same, directly
 // 14. RestoreOrphanedConversationBackup    (migrate.go) — restores a .bak over a
 //     local project dir

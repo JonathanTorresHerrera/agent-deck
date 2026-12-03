@@ -3465,6 +3465,45 @@ func (s *Session) IsPaneDead() bool {
 	return strings.TrimSpace(string(out)) == "1"
 }
 
+// ProbePaneDead asks tmux whether the pane the agent runs in, the first pane
+// of the session's first window, has exited. Unlike IsPaneDead it never reads
+// the pane cache: that cache is kept by session name for up to 4 s, so its
+// "dead" can describe an earlier pane of a session that had the same name. It
+// returns an error when tmux gives no conclusive answer (the call failed or
+// timed out, or it named no pane or no exit flag). A caller that needs proof
+// that the pane's process is gone must count that error as "may still run".
+func (s *Session) ProbePaneDead() (bool, error) {
+	window := "=" + s.primaryWindowTarget()
+	out, err := s.runBoundedOutput("list-panes", "-t", window, "-F", tmuxFmt("#{pane_id}", "#{pane_dead}"))
+	if err != nil {
+		return false, fmt.Errorf("tmux list-panes -t %s failed: %s", window, tmuxErrorText(err))
+	}
+	dead, err := parseFirstPaneDead(string(out))
+	if err != nil {
+		return false, fmt.Errorf("tmux list-panes -t %s: %w", window, err)
+	}
+	return dead, nil
+}
+
+// parseFirstPaneDead reads the first line of list-panes output in the format
+// "#{pane_id}|#{pane_dead}": whether that pane has exited. Output that names no
+// pane or carries no 0/1 flag is an error, so a garbled answer is never read as
+// "exited".
+func parseFirstPaneDead(out string) (bool, error) {
+	first, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	paneID, dead, _ := strings.Cut(strings.TrimSpace(first), tmuxFieldSep)
+	if !strings.HasPrefix(paneID, "%") {
+		return false, errors.New("tmux listed no pane")
+	}
+	switch strings.TrimSpace(dead) {
+	case "1":
+		return true, nil
+	case "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("tmux gave pane %s no exit flag", paneID)
+}
+
 // PaneDeadExitStatus returns the exit code of the process that ran in the
 // session's primary pane, and true, but ONLY when the pane died while
 // remain-on-exit was enabled so tmux still holds the dead pane and its exit

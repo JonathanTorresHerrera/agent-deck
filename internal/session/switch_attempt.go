@@ -29,6 +29,20 @@ type SwitchAttempt struct {
 	Step       string    `json:"step"`
 	Outcome    string    `json:"outcome"`
 	Error      string    `json:"error"`
+	// OperationID and Journal name the switch operation and the journal file
+	// (its base name) this attempt used, when it got that far.
+	OperationID string `json:"operation_id,omitempty"`
+	Journal     string `json:"journal,omitempty"`
+	// RecordOnly, AccountCommitted and TranscriptInstalled say what this
+	// attempt really did: repaired only the record, left storage holding the
+	// new account, installed a conversation in the target account.
+	RecordOnly          bool   `json:"record_only"`
+	AccountCommitted    bool   `json:"account_committed"`
+	TranscriptInstalled bool   `json:"transcript_installed"`
+	Reason              string `json:"reason,omitempty"`
+	// FinishedAt is when the receipt was written; Timestamp is when the
+	// attempt started.
+	FinishedAt time.Time `json:"finished_at"`
 }
 
 type SwitchAttemptError struct {
@@ -69,8 +83,22 @@ func NewSwitchAttempt(inst *Instance, target SwitchPreviewTarget, trigger string
 	return a
 }
 
+// recordProgress copies what the executor's progress says this attempt did.
+func (a *SwitchAttempt) recordProgress(p *HarnessSwitchProgress) {
+	if a == nil || p == nil {
+		return
+	}
+	a.OperationID = p.OperationID
+	if p.JournalPath != "" && p.JournalPath != p.ProgressPath {
+		a.Journal = filepath.Base(p.JournalPath)
+	}
+	a.RecordOnly, a.AccountCommitted, a.TranscriptInstalled = p.RecordOnly, p.AccountCommitted, p.TranscriptInstalled
+	a.Reason = p.Reason
+}
+
 func (a *SwitchAttempt) Finish(outcome, step string, cause error) error {
 	a.Outcome, a.Step = outcome, step
+	a.FinishedAt = time.Now().UTC()
 	if outcome == "success" && cause == nil {
 		kickSeatUsageRefresh(a.From, a.To) // Patch 54: preview usage follows the switch
 	}

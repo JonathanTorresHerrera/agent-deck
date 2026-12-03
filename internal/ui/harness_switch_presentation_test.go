@@ -287,6 +287,45 @@ func TestAccountSwitchFailureUsesFailureNotice(t *testing.T) {
 	}
 }
 
+// A native switch whose failure can't be recorded in time, because a start or
+// restart of the session holds its switch lock, still reports the failure,
+// and the receipt that shows an earlier step does not replace that notice.
+func TestNativeSwitchFailureShownWhenItsReceiptCannotBeUpdated(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	h := NewHome()
+	source := session.NewInstanceWithTool("source", t.TempDir(), "claude")
+	h.instancesMu.Lock()
+	h.instances = []*session.Instance{source}
+	h.instanceByID[source.ID] = source
+	h.switchGenerations[source.ID] = 1
+	h.instancesMu.Unlock()
+	lock, err := session.AcquireSwitchSourceLock(source.ID)
+	if err != nil {
+		t.Fatalf("hold the switch lock: %v", err)
+	}
+	defer lock.Release()
+	running := &session.HarnessSwitchProgress{InstanceID: source.ID, OperationID: "op-1", Status: "running", UpdatedAt: time.Now()}
+
+	_, _ = h.Update(accountSwitchedMsg{
+		sessionID: source.ID, generation: 1,
+		sourceTool: source.Tool, sourceAccount: source.Account,
+		sourceProject: source.ProjectPath, sourceTitle: source.Title, sourceGroup: source.GroupPath,
+		sourceCommand: source.Command, sourceStatus: source.Status,
+		sourceClaudeID: source.ClaudeSessionID, sourceCodexID: source.CodexSessionID, sourceCWD: source.EffectiveWorkingDir(),
+		targetHarness: "claude", account: "work", nativeProgress: running, err: errors.New("injected restart failure"),
+	})
+	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch failed" {
+		t.Fatalf("notice = visible:%t title:%q, want Account switch failed", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	}
+	if !strings.Contains(h.confirmDialog.noticeBody, "injected restart failure") {
+		t.Fatalf("notice body = %q, want the switch's error", h.confirmDialog.noticeBody)
+	}
+	h.presentHarnessSwitchProgress(running)
+	if h.confirmDialog.noticeTitle != "Account switch failed" {
+		t.Fatalf("after a poll the notice title = %q, want the failure kept", h.confirmDialog.noticeTitle)
+	}
+}
+
 // A refused switch because the destination is not provably stale (newer, or
 // genuinely divergent) must never be an acknowledge-only dead end: it offers
 // the explicit "Archive & Switch" retry instead of a plain failure notice.

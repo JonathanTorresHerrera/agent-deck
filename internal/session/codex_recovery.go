@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -62,13 +63,30 @@ func (i *Instance) guardCodexRecovery(restarting bool) error {
 		if err := validateExactSessionID(id); err != nil {
 			return fmt.Errorf("refusing Codex recovery: invalid recorded conversation ID: %w", err)
 		}
-		p := codexRolloutPathInHome(id, i.getCodexHomeDir())
-		if p == "" {
-			return fmt.Errorf("refusing Codex recovery: recorded conversation %s is unavailable in CODEX_HOME=%s; restore its rollout before restarting", id, i.getCodexHomeDir())
+		// WO-DECK-RESUME-STALE-01: compare the copies of the conversation in
+		// every configured Codex home, not only the target's. The plan's error
+		// is the refusal, returned unchanged: unavailable in every home,
+		// diverged copies, archived only, or not a verified main thread.
+		plan, err := i.codexResumePlan(id)
+		if err != nil {
+			if errors.Is(err, ErrCodexResumeSourceDivergent) {
+				i.recordPrepareFailure("codex resume "+id, err)
+			}
+			return err
 		}
-		head, ok := readCodexRolloutHead(p)
-		if !ok || head.Subagent || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(i.EffectiveWorkingDir())) {
-			return fmt.Errorf("refusing Codex recovery: recorded conversation is not a verified main thread for this session")
+		// The head checks: the copy the resume will read (the superset, or the
+		// target when selection steps aside) must be a main thread recorded for
+		// this session's working directory. Selection has checked it already;
+		// this guard does not depend on that.
+		switch plan.Verdict {
+		case codexResumeTargetCurrent, codexResumeInstall, codexResumeUndecidable:
+			read := plan.Superset
+			if read == nil {
+				read = plan.Target
+			}
+			if !codexMainThreadHead(i, read) {
+				return errCodexNotMainThread
+			}
 		}
 		i.CodexSessionID = id
 		return nil
