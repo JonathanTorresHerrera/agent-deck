@@ -41,7 +41,8 @@ type SetAccountOptions struct {
 	// account that is newer than the source's, or diverges from it, instead
 	// of refusing (HarnessSwitchOptions.ArchiveDestination). No resume reads
 	// an archived copy, so SetAccount refuses it unless the recorded copy
-	// holds every turn of the target's (setAccountArchiveRisk).
+	// holds every turn of the target's (setAccountArchiveRisk), and the switch
+	// checks that again when it archives (HarnessSwitchOptions.ArchiveOnlyIfHeld).
 	ArchiveDestination bool
 }
 
@@ -138,10 +139,14 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 		return commitSetAccountRecordOnly(inst, account, decision, opts.Storage, lock, attempt)
 	}
 	if opts.ArchiveDestination {
-		if risk := setAccountArchiveRisk(cfg, inst, target); risk != "" {
+		if risk, divergent := setAccountArchiveRisk(cfg, inst, target); risk != "" {
 			lock.Release()
-			return nil, attempt.Finish("failed", "preflight", fmt.Errorf("refusing --archive-destination for session %s: %s, and no resume reads an archived copy; %s. Nothing was changed",
-				inst.ID, risk, setAccountStartOnce(inst)))
+			err := fmt.Errorf("refusing --archive-destination for session %s: %s, and no resume reads an archived copy; %s. Nothing was changed",
+				inst.ID, risk, setAccountStartOnce(inst))
+			if divergent {
+				err = fmt.Errorf("%w: %v", ErrSwitchDestinationDivergent, err)
+			}
+			return nil, attempt.Finish("failed", "preflight", err)
 		}
 	}
 	// The executor takes the source lock itself (it is not reentrant), and
@@ -154,6 +159,7 @@ func SetAccount(cfg *UserConfig, inst *Instance, account string, opts SetAccount
 		Trigger:            SessionSetAccountTrigger,
 		RequireStopped:     true,
 		ArchiveDestination: opts.ArchiveDestination,
+		ArchiveOnlyIfHeld:  true,
 	})
 	if result == nil || !result.Committed || !result.AccountCommitted {
 		if err == nil {
@@ -301,6 +307,7 @@ func blankRecordDecision(cfg *UserConfig, inst *Instance, preview *SwitchPreview
 			accounts = append(accounts, account)
 		}
 		sort.Strings(accounts)
+		targetProjects := realProjectsDir(targetDir)
 		for _, account := range accounts {
 			// Another name for the target's own home is still the target.
 			if sameConfigDir(dirs[account], targetDir) {
@@ -316,9 +323,18 @@ func blankRecordDecision(cfg *UserConfig, inst *Instance, preview *SwitchPreview
 			if err != nil {
 				continue
 			}
-			found, _, _, err := scanProjectsForExactTranscript(projects, name)
+			// Projects that are the target's own, through a symlink.
+			if projects = filepath.Clean(projects); projects == targetProjects {
+				continue
+			}
+			found, _, skipped, err := scanProjectsForExactTranscript(projects, name)
 			if err != nil {
 				return setAccountDecision{}, fmt.Errorf("refusing to record account %s: account %s's projects could not be searched for the transcript (%v), so a copy there can't be ruled out. Nothing was changed", target, account, err)
+			}
+			// Claude writes through a symlinked project dir; the scan does not.
+			if len(skipped) > 0 {
+				return setAccountDecision{}, fmt.Errorf("refusing to record account %s: account %s may hold the transcript behind a symlinked project dir (%s), which this check does not follow, so a copy there can't be ruled out. Nothing was changed",
+					target, account, strings.Join(skipped, "; "))
 			}
 			if len(found) > 0 {
 				return setAccountDecision{}, fmt.Errorf("%w; refusing to record account %s: another account holds its exact transcript, so the record could name a stale or empty copy. Nothing was changed",
@@ -488,34 +504,36 @@ func setAccountStartOnce(inst *Instance) string {
 // setAccountArchiveRisk says why archiving the target account's copy of
 // inst's conversation, as --archive-destination lets the switch do, could
 // drop turns, or "" when it can't: there is no copy to archive, or the
-// recorded copy holds its last conversation record (the rule superset
-// selection installs by). A Codex rollout the switch refuses to overwrite is
-// not a prefix of the recorded one, so it always holds something the recorded
-// one lacks.
-func setAccountArchiveRisk(cfg *UserConfig, inst *Instance, target SwitchPreviewTarget) string {
+// recorded copy holds it (claudeCopyHolds: the same bytes, a strict prefix,
+// or its last conversation record by uuid, the rule superset selection
+// installs by). divergent is true when the target's copy exists and may hold
+// more, what the switch refuses as ErrSwitchDestinationDivergent. A Codex
+// rollout the switch refuses to overwrite is not a prefix of the recorded one,
+// so it always holds something the recorded one lacks.
+func setAccountArchiveRisk(cfg *UserConfig, inst *Instance, target SwitchPreviewTarget) (risk string, divergent bool) {
 	if !IsClaudeCompatible(inst.Tool) {
-		return "a Codex rollout the switch refuses to overwrite holds content the recorded one lacks"
+		return "a Codex rollout the switch refuses to overwrite holds content the recorded one lacks", false
 	}
 	targetDir := claudeRepairTargetDir(inst, PreviewSwitch(cfg, inst, target))
 	if targetDir == "" {
-		return "the target account has no Claude config dir"
+		return "the target account has no Claude config dir", false
 	}
 	source, err := locateExactClaudeSource(inst)
 	if errors.Is(err, errNoExactContextArtifact) {
-		return ""
+		return "", false
 	}
 	if err != nil {
-		return err.Error()
+		return err.Error(), false
 	}
 	// Where the switch would install its copy (executeNativeClaudeSwitch).
 	dest := filepath.Join(targetDir, "projects", filepath.Base(filepath.Dir(source)), filepath.Base(source))
 	if _, err := os.Lstat(dest); absentPathErr(err) {
-		return ""
+		return "", false
 	}
-	if claudeCopyHoldsLastRecord(source, dest) {
-		return ""
+	if claudeCopyHolds(source, dest) {
+		return "", false
 	}
-	return fmt.Sprintf("account %q's copy %s may hold turns the recorded copy lacks", target.Account, dest)
+	return fmt.Sprintf("account %q's copy %s may hold turns the recorded copy lacks", target.Account, dest), true
 }
 
 // setAccountGuidanceError replaces the message of a refused switch with what
@@ -545,7 +563,7 @@ func setAccountRefusalGuidance(cfg *UserConfig, inst *Instance, target SwitchPre
 		return &setAccountGuidanceError{cause: err, message: fmt.Sprintf("%v: Claude's hook says session %s last wrote %s under account %s, and account %s's copy does not hold it, so moving the record can't be proven safe; %s. Nothing was changed",
 			ErrRecordAccountMismatch, inst.ID, path, account, inst.Account, setAccountStartOnce(inst))}
 	case errors.Is(err, ErrSwitchDestinationDivergent):
-		if risk := setAccountArchiveRisk(cfg, inst, target); risk != "" {
+		if risk, _ := setAccountArchiveRisk(cfg, inst, target); risk != "" {
 			return fmt.Errorf("%w; do not archive it: %s; %s", err, risk, setAccountStartOnce(inst))
 		}
 		return fmt.Errorf("%w; the recorded copy holds every turn of it, so re-run with --archive-destination to archive it and move the conversation anyway", err)

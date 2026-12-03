@@ -3,7 +3,6 @@ package session
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -122,29 +121,12 @@ func realProjectsDir(configDir string) string {
 // (locateExactClaudeSource, what a native switch exports) holds the transcript
 // at path: the same bytes, those bytes as a strict prefix, or, for copies
 // whose bytes differ, the uuid of its last conversation record (the rule
-// superset selection installs by, claudeCopyHoldsLastRecord). Any error, a
-// missing copy, or anything but two regular files is false.
+// superset selection installs by; claudeCopyHolds). Any error, a missing
+// copy, or anything but two regular files is false.
 func recordCopyHoldsTranscript(inst *Instance, path string) bool {
 	own, err := locateExactClaudeSource(inst)
 	if err != nil {
 		return false
 	}
-	ownInfo, err := os.Lstat(own)
-	if err != nil || !ownInfo.Mode().IsRegular() {
-		return false
-	}
-	pathInfo, err := os.Lstat(path)
-	if err != nil || !pathInfo.Mode().IsRegular() {
-		return false
-	}
-	if ownInfo.Size() == pathInfo.Size() {
-		a, errA := sha256File(own)
-		b, errB := sha256File(path)
-		if errA == nil && errB == nil && a == b {
-			return true
-		}
-	} else if held, err := strictBytePrefix(path, own); err == nil && held {
-		return true
-	}
-	return claudeCopyHoldsLastRecord(own, path)
+	return claudeCopyHolds(own, path)
 }

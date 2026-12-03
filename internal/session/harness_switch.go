@@ -40,6 +40,13 @@ type HarnessSwitchOptions struct {
 	// predates the source's) is always archived automatically regardless of
 	// this flag.
 	ArchiveDestination bool
+	// ArchiveOnlyIfHeld narrows ArchiveDestination: a destination that is not
+	// provably stale is archived only when the staged source holds its last
+	// conversation record (claudeCopyHoldsLastRecord, the rule superset
+	// selection installs by), checked under the destination's install lock. A
+	// Codex rollout has no such record, so nothing is archived. `session set
+	// <id> account` sets it: no resume reads an archived copy.
+	ArchiveOnlyIfHeld bool
 	// RequireStopped refuses a running session with ErrSwitchSourceRunning,
 	// before any journal is replayed or written, so nothing has changed when
 	// it does: `session set … account` moves only a stopped session's
@@ -626,7 +633,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		// resolver used to locate the source.
 		dst := filepath.Join(ExpandPath(targetDir), "projects", filepath.Base(filepath.Dir(sourcePath)), filepath.Base(sourcePath))
 		j.Destination = dst
-		archived, err := installStagedArtifact(stagePath, dst, sourceHash, opts.ArchiveDestination)
+		archived, err := installStagedArtifact(stagePath, dst, sourceHash, opts.ArchiveDestination, opts.ArchiveOnlyIfHeld)
 		if err != nil {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
 		}
@@ -878,7 +885,7 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	j.Destination = destination
 	_, destinationStatErr := os.Lstat(destination)
 	j.DestinationCreated = os.IsNotExist(destinationStatErr)
-	archived, err := installStagedArtifact(stagePath, destination, sourceHash, opts.ArchiveDestination)
+	archived, err := installStagedArtifact(stagePath, destination, sourceHash, opts.ArchiveDestination, opts.ArchiveOnlyIfHeld)
 	if err != nil {
 		if wasRunning {
 			return switchFailedAfterStop(journalPath, j, inst, wasRunning, err)
@@ -1706,8 +1713,9 @@ func backupStaleSidecarFile(target string) (string, error) {
 // newer, or whose staleness cannot be determined, still refuses by default;
 // archiveDestination authorizes archiving it anyway (the CLI
 // --archive-destination flag / TUI "Archive destination copy and switch"
-// action).
-func installStagedArtifact(stage, destination, expectedHash string, archiveDestination bool) (archivedPath string, err error) {
+// action); with archiveOnlyIfHeld, only when the stage holds the
+// destination's last conversation record.
+func installStagedArtifact(stage, destination, expectedHash string, archiveDestination, archiveOnlyIfHeld bool) (archivedPath string, err error) {
 	if expectedHash == "" {
 		return "", fmt.Errorf("staged source hash is required")
 	}
@@ -1783,6 +1791,11 @@ func installStagedArtifact(stage, destination, expectedHash string, archiveDesti
 		}
 		if !stale && !archiveDestination {
 			return "", fmt.Errorf("%w; preserving both files and refusing overwrite: %s", ErrSwitchDestinationDivergent, destination)
+		}
+		// Here, under the install lock and as late as the checks above: a
+		// copy that gained turns since the caller looked is not archived.
+		if !stale && archiveOnlyIfHeld && !claudeCopyHoldsLastRecord(stage, destination) {
+			return "", fmt.Errorf("%w; it may hold turns the source lacks, so it is not archived: %s", ErrSwitchDestinationDivergent, destination)
 		}
 		archivedPath, err = archiveStaleDestination(destination)
 		if err != nil {

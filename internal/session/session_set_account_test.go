@@ -392,6 +392,30 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 			want: want{err: ErrClaudeSourceAccountBlank, account: "",
 				errContains: []string{"account acct-b (projects/" + setAccountHostKey + ")", "session set blank-other account acct-b"}},
 		},
+		"a blank record, its transcript behind another account's symlinked project dir": {
+			target: "acct-a",
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", first)
+				real := filepath.Join(f.home, "elsewhere", setAccountHostKey)
+				require.NoError(t, os.MkdirAll(real, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(real, setAccountSID+".jsonl"), []byte(first+second), 0o600))
+				projects := filepath.Join(f.dirs["acct-b"], "projects")
+				require.NoError(t, os.MkdirAll(projects, 0o700))
+				require.NoError(t, os.Symlink(real, filepath.Join(projects, setAccountHostKey)))
+				return f.session(t, "blank-linked", "", "")
+			},
+			want: want{account: "", errContains: []string{"symlinked project dir", "can't be ruled out"}},
+		},
+		"a blank record, another account's projects are the target's through a symlink": {
+			target: "acct-a",
+			setup: func(t *testing.T, f *setAccountFixture) *Instance {
+				f.write(t, "acct-a", first)
+				require.NoError(t, os.MkdirAll(f.dirs["acct-b"], 0o700))
+				require.NoError(t, os.Symlink(filepath.Join(f.dirs["acct-a"], "projects"), filepath.Join(f.dirs["acct-b"], "projects")))
+				return f.session(t, "blank-alias", "", "")
+			},
+			want: want{recordOnly: true, proof: "blank_record", account: "acct-a", recorded: "acct-a"},
+		},
 		"a blank record whose hook names a file outside the named account": {
 			target: "acct-a",
 			setup: func(t *testing.T, f *setAccountFixture) *Instance {
@@ -509,7 +533,7 @@ func TestSessionSetAccount_RecordOnlyOnlyWhenProvablyLossless(t *testing.T) {
 				f.write(t, "acct-b", first, setAccountTurn("only there", "03:10:00"))
 				return f.session(t, "target-diverged-archive", "acct-a", "")
 			},
-			want: want{account: "acct-a", errContains: []string{"refusing --archive-destination", "may hold turns the recorded copy lacks", "start it once"}},
+			want: want{err: ErrSwitchDestinationDivergent, account: "acct-a", errContains: []string{"refusing --archive-destination", "may hold turns the recorded copy lacks", "start it once"}},
 		},
 		"the target holds the record's last message, in other bytes": {
 			target: "acct-b",

@@ -519,6 +519,32 @@ func claudeCopyHoldsLastRecord(holder, other string) bool {
 	return err == nil && sawAny && found[uuid]
 }
 
+// claudeCopyHolds reports whether the Claude transcript copy holder holds
+// other: the same bytes, other as a strict prefix of holder's, or, when their
+// bytes differ, other's last conversation record by uuid
+// (claudeCopyHoldsLastRecord). Any error, or anything but two regular files,
+// is false.
+func claudeCopyHolds(holder, other string) bool {
+	holderInfo, err := os.Lstat(holder)
+	if err != nil || !holderInfo.Mode().IsRegular() {
+		return false
+	}
+	otherInfo, err := os.Lstat(other)
+	if err != nil || !otherInfo.Mode().IsRegular() {
+		return false
+	}
+	if holderInfo.Size() == otherInfo.Size() {
+		a, errA := sha256File(holder)
+		b, errB := sha256File(other)
+		if errA == nil && errB == nil && a == b {
+			return true
+		}
+	} else if held, err := strictBytePrefix(other, holder); err == nil && held {
+		return true
+	}
+	return claudeCopyHoldsLastRecord(holder, other)
+}
+
 // readClaudeCopyTail fills HasData and the Last* fields. A read error leaves
 // tailErr set and HasData true, so the copy can never be judged a stub and
 // silently replaced.
