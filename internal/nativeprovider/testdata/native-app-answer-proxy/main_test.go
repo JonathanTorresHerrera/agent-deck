@@ -1,0 +1,1121 @@
+//go:build linux && amd64
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
+	unix "syscall"
+)
+
+const machine = "22222222-2222-4222-8222-222222222222"
+const instance = "33333333-3333-4333-8333-333333333333"
+const epoch = "44444444-4444-4444-8444-444444444444"
+const thread = "55555555-5555-4555-8555-555555555555"
+const generation = "66666666-6666-4666-8666-666666666666"
+const requestID = "77777777-7777-4777-8777-777777777777"
+const commandID = "88888888-8888-4888-8888-888888888888"
+const deliveryID = "99999999-9999-4999-8999-999999999999"
+
+func fixture(t *testing.T) (*scenario, native.Request, native.Response) {
+	t.Helper()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	binding := native.Binding{PersonID: owner, MachineID: machine, DeckSessionID: session}
+	source := native.Source{NativeRevision: revision, NativePatchSHA256: strings.Repeat("a", 64)}
+	options := []native.QuestionOption{{Label: "First", Description: "One"}, {Label: "Second", Description: "Two"}}
+	event := native.QuestionEvent{CallID: "fixed-call", TurnID: "fixed-turn", IsBlocking: true,
+		Questions: []native.Question{{ID: "fixed-question", Header: "Choice", Question: "Select", Options: &options}}}
+	digest, err := native.PromptCommitment(instance, generation, thread, event)
+	if err != nil {
+		t.Fatal("prompt fixture")
+	}
+	prompt := native.Observation{Origin: "ordinary_question", Incarnation: instance, Generation: generation,
+		NativeThreadID: thread, FullPromptSHA256: digest, Source: source, Event: event}
+	ready := readiness{Protocol: readyProtocol, Status: "ready", PID: 42, UID: uint32(os.Geteuid()),
+		BindingSHA256: strings.Repeat("b", 64), Binding: binding, Source: source,
+		Incarnation: instance, Epoch: epoch, NativeThreadID: thread, Limits: fixedLimits}
+	s := &scenario{ready: ready, end: now.Add(120 * time.Second), now: func() time.Time { return now }, sharedEnd: 220_000_000_000, sharedLast: 100_000_000_000,
+		sharedClock: func() (int64, error) { return 100_000_000_000, nil }, namespaceCheck: func() error { return nil }}
+	request := native.Request{Protocol: native.Protocol, Operation: "observe", RequestKey: requestID,
+		Binding: binding, Incarnation: instance, Epoch: epoch}
+	response := native.Response{Protocol: native.Protocol, Operation: "observe", RequestKey: requestID,
+		Binding: binding, Incarnation: instance, Epoch: epoch, Status: "observed", Source: source,
+		Prompt: &prompt, Lifecycle: &native.Lifecycle{NativeThreadID: thread, Generation: generation, State: "busy"}}
+	return s, request, response
+}
+
+func requestBytes(t *testing.T, r native.Request) []byte {
+	t.Helper()
+	raw, err := native.EncodeRequest(r)
+	if err != nil {
+		t.Fatal("request fixture")
+	}
+	return raw
+}
+
+func answerFor(s *scenario, observe native.Request) native.Request {
+	r := observe
+	r.Operation = "answer"
+	r.CommandID = commandID
+	r.DeliveryID = deliveryID
+	now := s.now()
+	format := "2006-01-02T15:04:05.000Z"
+	r.Authority = &native.Authority{Epoch: epoch, VerifiedAt: now.Add(-time.Second).Format(format),
+		ExpiresAt: now.Add(time.Second).Format(format), CommandCreatedAt: now.Format(format), CommandExpiresAt: now.Add(time.Minute).Format(format)}
+	r.Expected = &native.Expected{Generation: generation, NativeThreadID: thread, FullPromptSHA256: s.prompt.FullPromptSHA256}
+	ordinal := 2
+	r.OptionOrdinal = &ordinal
+	return r
+}
+
+func prepared(t *testing.T) (*scenario, native.Request, native.Request, native.Response) {
+	t.Helper()
+	s, observe, response := fixture(t)
+	for i := 0; i < 2; i++ {
+		frame, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil)
+		if err != nil || done || len(frame) == 0 {
+			t.Fatal("observation setup")
+		}
+	}
+	a := answerFor(s, observe)
+	frame, done, err := s.exchange(context.Background(), requestBytes(t, a), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		return native.Response{}, native.ErrUncertain
+	}, nil)
+	if err != nil || done || frame != nil {
+		t.Fatal("uncertain setup")
+	}
+	digest, err := native.ActionCommitment(a)
+	if err != nil {
+		t.Fatal("commitment fixture")
+	}
+	r := observe
+	r.Operation = "receipt"
+	r.CommandID = a.CommandID
+	r.DeliveryID = a.DeliveryID
+	r.RequestSHA256 = digest
+	proof := native.Receipt{RequestSHA256: digest, CommandID: a.CommandID, DeliveryID: a.DeliveryID, RequestKey: a.RequestKey,
+		Binding: a.Binding, Incarnation: a.Incarnation, Epoch: a.Epoch, Operation: "answer", NativeThreadID: thread,
+		Generation: generation, FullPromptSHA256: a.Expected.FullPromptSHA256, OptionOrdinal: a.OptionOrdinal, Outcome: "applied", Entered: true, Code: "accepted"}
+	response = native.Response{Protocol: native.Protocol, Operation: "receipt", RequestKey: a.RequestKey,
+		Binding: a.Binding, Incarnation: a.Incarnation, Epoch: a.Epoch, Status: "receipt", Receipt: &proof}
+	return s, a, r, response
+}
+
+func TestOriginalReceiptRecoversAfterAuthorityExpiryWithoutAnotherAnswer(t *testing.T) {
+	s, a, request, response := prepared(t)
+	original, _ := native.EncodeRequest(a)
+	later := s.now().Add(2 * time.Second)
+	s.now = func() time.Time { return later }
+	if native.AuthorityCurrent(*a.Authority, later) {
+		t.Fatal("expiry setup")
+	}
+	called := 0
+	idle := 0
+	frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
+		called++
+		raw, _ := native.EncodeRequest(*prior)
+		if !bytes.Equal(raw, original) || actual != request {
+			t.Fatal("original request changed")
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || deadline.After(s.end) {
+			t.Fatal("deadline widened")
+		}
+		return response, nil
+	}, func(digest string) error {
+		idle++
+		if digest != request.RequestSHA256 {
+			t.Fatal("idle commitment")
+		}
+		return nil
+	})
+	if err != nil || !done || len(frame) == 0 || called != 1 || idle != 1 || s.counts != (counts{Observe: 2, Answer: 1, Receipt: 1}) {
+		t.Fatal("recovery contract")
+	}
+	body, err := native.Unframe(frame)
+	if err != nil {
+		t.Fatal("frame")
+	}
+	decoded, err := native.DecodeResponse(body, request, s.ready.Source, &a)
+	if err != nil || decoded.Receipt == nil || decoded.Receipt.RequestSHA256 != request.RequestSHA256 {
+		t.Fatal("actual codec recovery")
+	}
+}
+
+func TestForbiddenOrRepeatedActionsNeverReachNative(t *testing.T) {
+	for _, operation := range []string{"observe", "answer", "stop", "revoke", "resume"} {
+		t.Run(operation, func(t *testing.T) {
+			s, a, r, _ := prepared(t)
+			raw := requestBytes(t, a)
+			if operation != "answer" {
+				r.Operation = operation
+				r.CommandID = ""
+				r.DeliveryID = ""
+				r.RequestSHA256 = ""
+				raw, _ = json.Marshal(r)
+			}
+			called := false
+			_, _, err := s.exchange(context.Background(), raw, func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				called = true
+				return native.Response{}, nil
+			}, nil)
+			if err == nil || called {
+				t.Fatal("forbidden dispatch")
+			}
+		})
+	}
+}
+
+func TestReceiptSubstitutionAndMissingIdleStayUncertain(t *testing.T) {
+	for _, field := range []string{"command", "delivery", "key", "digest", "incarnation"} {
+		t.Run(field, func(t *testing.T) {
+			s, _, r, response := prepared(t)
+			switch field {
+			case "command":
+				r.CommandID = machine
+			case "delivery":
+				r.DeliveryID = machine
+			case "key":
+				r.RequestKey = machine
+			case "digest":
+				r.RequestSHA256 = strings.Repeat("f", 64)
+			case "incarnation":
+				r.Incarnation = machine
+			}
+			called, idleCalls := 0, 0
+			_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				called++
+				return response, nil
+			}, func(string) error { idleCalls++; return nil })
+			if err == nil || done || called != 0 || idleCalls != 0 || s.recovered != nil {
+				t.Fatal("substitution admitted or wrong boundary")
+			}
+		})
+	}
+	t.Run("refusing-idle", func(t *testing.T) {
+		s, _, r, response := prepared(t)
+		called, idleCalls := 0, 0
+		_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+			called++
+			return response, nil
+		}, func(digest string) error {
+			idleCalls++
+			if digest != s.commitment {
+				t.Fatal("idle commitment")
+			}
+			return refused
+		})
+		if err == nil || done || called != 0 || idleCalls != 1 || s.recovered != nil {
+			t.Fatal("idle refusal not reached")
+		}
+	})
+	t.Run("missing-idle", func(t *testing.T) {
+		s, _, r, response := prepared(t)
+		called := 0
+		_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+			called++
+			return response, nil
+		}, nil)
+		if err == nil || done || called != 0 || s.recovered != nil {
+			t.Fatal("missing idle admitted")
+		}
+	})
+}
+
+func TestLostReceiptNeverPermitsReplay(t *testing.T) {
+	s, _, r, _ := prepared(t)
+	calls := 0
+	f := func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		calls++
+		return native.Response{}, native.ErrClosed
+	}
+	for i := 0; i < 2; i++ {
+		_, done, err := s.exchange(context.Background(), requestBytes(t, r), f, func(string) error { return nil })
+		if err == nil || done {
+			t.Fatal("lost receipt passed")
+		}
+	}
+	if calls != 1 || s.recovered != nil {
+		t.Fatal("receipt retried")
+	}
+}
+
+func TestFinitePromptAndIdentityAreJoinedBeforeAnswer(t *testing.T) {
+	for _, field := range []string{"pairing", "source", "thread", "ordinal", "prompt", "free-text"} {
+		t.Run(field, func(t *testing.T) {
+			s, o, response := fixture(t)
+			for i := 0; i < 2; i++ {
+				_, _, err := s.exchange(context.Background(), requestBytes(t, o), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil)
+				if err != nil {
+					t.Fatal("setup")
+				}
+			}
+			a := answerFor(s, o)
+			switch field {
+			case "pairing":
+				a.Binding.MachineID = instance
+			case "source":
+				s.ready.Source.NativePatchSHA256 = strings.Repeat("d", 64)
+			case "thread":
+				a.Expected.NativeThreadID = machine
+			case "ordinal":
+				v := 1
+				a.OptionOrdinal = &v
+			case "prompt":
+				a.Expected.FullPromptSHA256 = strings.Repeat("d", 64)
+			}
+			raw := requestBytes(t, a)
+			if field == "free-text" {
+				raw = append(raw[:len(raw)-1], []byte(",\"text\":\"private-canary\"}")...)
+			}
+			called := false
+			_, _, err := s.exchange(context.Background(), raw, func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				called = true
+				return native.Response{}, native.ErrUncertain
+			}, nil)
+			if err == nil || called {
+				t.Fatal("changed finite request forwarded")
+			}
+		})
+	}
+}
+
+func TestObserveAndConnectionBoundsRemainFinite(t *testing.T) {
+	s, r, response := fixture(t)
+	calls := 0
+	f := func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		calls++
+		return response, nil
+	}
+	for i := 0; i < 5; i++ {
+		if _, _, err := s.exchange(context.Background(), requestBytes(t, r), f, nil); err != nil {
+			t.Fatal("within bound")
+		}
+	}
+	if _, _, err := s.exchange(context.Background(), requestBytes(t, r), f, nil); err == nil || calls != 5 {
+		t.Fatal("sixth observation")
+	}
+	s, r, response = fixture(t)
+	s.connections = 16
+	if _, _, err := s.exchange(context.Background(), requestBytes(t, r), f, nil); err == nil || calls != 5 {
+		t.Fatal("connection bound")
+	}
+}
+
+func TestAbsoluteEndAndCancellationCannotPublishRecovery(t *testing.T) {
+	for _, kind := range []string{"expired", "cancelled", "during-idle"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, r, response := prepared(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			if kind == "expired" {
+				s.end = s.now()
+			}
+			if kind == "cancelled" {
+				cancel()
+			}
+			_, done, err := s.exchange(ctx, requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				calls++
+				return response, nil
+			}, func(string) error { s.end = s.now(); return nil })
+			if err == nil || done || calls != 0 || s.recovered != nil {
+				t.Fatal("deadline/cancellation bypass")
+			}
+			if kind == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatal("primary cancellation replaced")
+			}
+		})
+	}
+}
+
+func TestMetadataRejectsDuplicateUnknownMissingAndInvalidUnicode(t *testing.T) {
+	valid := []byte(`{"totalSeconds":120,"maxConnections":16,"ioSeconds":5,"payloadBytes":65536}`)
+	var got limits
+	if decodeMetadata(valid, &got) != nil || got != fixedLimits {
+		t.Fatal("valid metadata")
+	}
+	for _, raw := range [][]byte{[]byte(`{"totalSeconds":120,"maxConnections":16,"ioSeconds":5,"payloadBytes":65536,"payloadBytes":65536}`), []byte(`{"totalSeconds":120,"maxConnections":16,"ioSeconds":5}`), []byte(`{"totalSeconds":120,"maxConnections":16,"ioSeconds":5,"payloadBytes":65536,"extra":0}`), []byte(`{"totalSeconds":120,"maxConnections":16,"ioSeconds":5,"payloadBytes":"\ud800"}`)} {
+		if decodeMetadata(raw, &got) == nil {
+			t.Fatal("malformed metadata accepted")
+		}
+	}
+}
+
+func TestPrivateRecordReadbackDetectsReplacementAndPending(t *testing.T) {
+	for _, kind := range []string{"replace", "pending", "link", "mode"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			if os.Chmod(root, 0700) != nil {
+				t.Fatal("root")
+			}
+			name := "app-binding.json"
+			raw := []byte(`{"fixed":1}`)
+			if os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+				t.Fatal("write")
+			}
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("open")
+			}
+			defer store.close(nil)
+			first, err := store.read(name)
+			if err != nil || !bytes.Equal(first, raw) {
+				t.Fatal("read")
+			}
+			switch kind {
+			case "replace":
+				if os.Rename(filepath.Join(root, name), filepath.Join(root, "old")) != nil {
+					t.Fatal("rename")
+				}
+				if os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+					t.Fatal("replace")
+				}
+			case "pending":
+				if os.WriteFile(filepath.Join(root, "."+name+".pending"), nil, 0600) != nil {
+					t.Fatal("pending")
+				}
+			case "link":
+				if os.Link(filepath.Join(root, name), filepath.Join(root, "alias")) != nil {
+					t.Fatal("link")
+				}
+			case "mode":
+				if os.Chmod(filepath.Join(root, name), 0640) != nil {
+					t.Fatal("chmod")
+				}
+			}
+			if store.revalidate() == nil {
+				t.Fatal("changed custody accepted")
+			}
+		})
+	}
+}
+
+func TestSharedDeadlineCannotResetOrUseFloatParsing(t *testing.T) {
+	now := time.Unix(1796126400, 123456789)
+	end, err := scenarioEnd("161123456790", now, 100123456789)
+	if err != nil || end.Sub(now) != 61*time.Second+time.Nanosecond {
+		t.Fatal("lossless end")
+	}
+	for _, v := range []string{"100123456789", "220123456790", "1.61123456790e11", "0161123456790", "-1", "9223372036854775808"} {
+		if _, err := scenarioEnd(v, now, 100123456789); err == nil {
+			t.Fatal("deadline accepted")
+		}
+	}
+	for _, wall := range []time.Time{now.Add(-24 * time.Hour), now.Add(24 * time.Hour)} {
+		shifted, e := scenarioEnd("161123456790", wall, 100123456789)
+		if e != nil || shifted.Sub(wall) != end.Sub(now) {
+			t.Fatal("wall time changed shared remaining budget")
+		}
+	}
+	late, e := scenarioEnd("161123456790", now, 101123456789)
+	if e != nil || late.Sub(now) != 60*time.Second+time.Nanosecond {
+		t.Fatal("setup did not consume shared budget")
+	}
+}
+
+func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
+	// This is a local synthetic native peer, not a Rust handler witness. The
+	// fixture nevertheless calls the real New/Exchange/socket/codec paths.
+	root := t.TempDir()
+	if os.Chmod(root, 0700) != nil {
+		t.Fatal("root")
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(root, "app-native.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal("listener")
+	}
+	defer listener.Close()
+	if os.Chmod(filepath.Join(root, "app-native.sock"), 0600) != nil {
+		t.Fatal("socket mode")
+	}
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal("store")
+	}
+	defer store.close(nil)
+	s, o, observed := fixture(t)
+	s.now = time.Now
+	s.end = time.Now().Add(5 * time.Second)
+	s.ready.PID = int32(os.Getpid())
+	identity, err := store.socket("app-native.sock")
+	if err != nil {
+		t.Fatal("socket identity")
+	}
+	proxy, err := native.New(native.Options{SocketPath: filepath.Join(root, "app-native.sock"), Directory: store.root, Socket: identity,
+		PeerPID: int32(os.Getpid()), PeerUID: uint32(os.Geteuid()), Binding: s.ready.Binding, Incarnation: instance, Epoch: epoch, Source: s.ready.Source, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal("actual New")
+	}
+	settled := make(chan error, 1)
+	go func() {
+		var original *native.Request
+		for i := 0; i < 4; i++ {
+			if listener.SetDeadline(s.end) != nil {
+				settled <- refused
+				return
+			}
+			conn, e := listener.AcceptUnix()
+			if e != nil {
+				settled <- refused
+				return
+			}
+			e = func() error {
+				defer conn.Close()
+				if conn.SetDeadline(s.end) != nil {
+					return refused
+				}
+				frame, e := io.ReadAll(io.LimitReader(conn, native.MaxPayload+5))
+				if e != nil {
+					return refused
+				}
+				body, e := native.Unframe(frame)
+				if e != nil {
+					return refused
+				}
+				r, e := native.DecodeRequest(body)
+				if e != nil {
+					return refused
+				}
+				if i == 2 {
+					if r.Operation != "answer" {
+						return refused
+					}
+					saved := r
+					original = &saved
+					return nil
+				}
+				response := observed
+				if i == 3 {
+					if original == nil || r.Operation != "receipt" {
+						return refused
+					}
+					digest, e := native.ActionCommitment(*original)
+					if e != nil {
+						return refused
+					}
+					response = native.Response{Protocol: native.Protocol, Operation: "receipt", RequestKey: r.RequestKey, Binding: r.Binding, Incarnation: r.Incarnation, Epoch: r.Epoch, Status: "receipt",
+						Receipt: &native.Receipt{RequestSHA256: digest, CommandID: original.CommandID, DeliveryID: original.DeliveryID, RequestKey: original.RequestKey, Binding: original.Binding, Incarnation: original.Incarnation, Epoch: original.Epoch, Operation: "answer", NativeThreadID: thread, Generation: generation, FullPromptSHA256: original.Expected.FullPromptSHA256, OptionOrdinal: original.OptionOrdinal, Outcome: "applied", Entered: true, Code: "accepted"}}
+				} else if r.Operation != "observe" {
+					return refused
+				}
+				out, e := encode(response, r, s.ready.Source, original)
+				if e != nil {
+					return e
+				}
+				n, e := conn.Write(out)
+				if e != nil || n != len(out) {
+					return refused
+				}
+				return conn.CloseWrite()
+			}()
+			if e != nil {
+				settled <- e
+				return
+			}
+		}
+		settled <- nil
+	}()
+	defer func() {
+		listener.Close()
+		select {
+		case <-settled:
+		case <-time.After(6 * time.Second):
+			t.Error("synthetic peer not settled")
+		}
+	}()
+	ctx, cancel := context.WithDeadline(context.Background(), s.end)
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		if _, done, e := s.exchange(ctx, requestBytes(t, o), proxy.Exchange, nil); e != nil || done {
+			t.Fatal("actual observation")
+		}
+	}
+	a := answerFor(s, o)
+	a.Authority.ExpiresAt = s.now().Add(30 * time.Second).Format("2006-01-02T15:04:05.000Z")
+	frame, done, err := s.exchange(ctx, requestBytes(t, a), proxy.Exchange, nil)
+	if err != nil || done || frame != nil || !s.uncertain {
+		t.Fatal("actual lost acknowledgement")
+	}
+	r := o
+	r.Operation = "receipt"
+	r.CommandID = a.CommandID
+	r.DeliveryID = a.DeliveryID
+	r.RequestSHA256 = s.commitment
+	frame, done, err = s.exchange(ctx, requestBytes(t, r), proxy.Exchange, func(digest string) error {
+		if digest != s.commitment {
+			return refused
+		}
+		return nil
+	})
+	if err != nil || !done || len(frame) == 0 || s.recovered == nil {
+		t.Fatal("actual receipt recovery")
+	}
+}
+
+func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
+	s, _, _ := fixture(t)
+	now := s.now()
+	shared := int64(100_000_000_000)
+	end := strconv.FormatInt(shared+int64(120*time.Second), 10)
+	namespace := namespaceIdentity{"4", "4026531834"}
+	b := bindingRecord{Protocol: "ops-native-app-answer-binding-v2", ScenarioStartMonotonicNS: strconv.FormatInt(shared, 10), ScenarioEndMonotonicNS: end, TimeNamespace: namespace, UID: uint32(os.Geteuid()), Binding: s.ready.Binding, Source: s.ready.Source, SourceEpoch: strings.Repeat("c", 64)}
+	b.Qualification.BridgeRevision = strings.Repeat("d", 40)
+	b.Qualification.EvidenceSHA256 = strings.Repeat("e", 64)
+	braw, _ := json.Marshal(b)
+	a := admission{Protocol: "ops-native-app-answer-admission-v1", NativePID: s.ready.PID, UID: s.ready.UID, BindingSHA256: digest(braw), Binding: b.Binding, Source: b.Source, ScenarioEndMonotonicNS: end, TimeNamespace: namespace}
+	r := s.ready
+	r.BindingSHA256 = a.BindingSHA256
+	r.ScenarioEndMonotonicNS = end
+	r.TimeNamespace = namespace
+	araw, _ := json.Marshal(a)
+	rraw, _ := json.Marshal(r)
+	if _, got, e := admit(braw, araw, rraw, uint32(os.Geteuid()), now, shared, namespace); e != nil || !got.Equal(now.Add(120*time.Second)) {
+		t.Fatal("valid admission")
+	}
+	for _, field := range []string{"pid", "pairing", "source", "hash", "end", "limits", "namespace", "namespace-format"} {
+		t.Run(field, func(t *testing.T) {
+			changed := r
+			switch field {
+			case "pid":
+				changed.PID++
+			case "pairing":
+				changed.Binding.MachineID = instance
+			case "source":
+				changed.Source.NativePatchSHA256 = strings.Repeat("f", 64)
+			case "hash":
+				changed.BindingSHA256 = strings.Repeat("f", 64)
+			case "end":
+				changed.ScenarioEndMonotonicNS = strconv.FormatInt(shared+int64(119*time.Second), 10)
+			case "limits":
+				changed.Limits.MaxConnections = 17
+			case "namespace":
+				changed.TimeNamespace.Inode = "4026531835"
+			case "namespace-format":
+				changed.TimeNamespace.Device = "04"
+			}
+			raw, _ := json.Marshal(changed)
+			if _, _, e := admit(braw, araw, raw, uint32(os.Geteuid()), now, shared, namespace); e == nil {
+				t.Fatal("changed parent join admitted")
+			}
+		})
+	}
+	if _, _, e := admit(braw, araw, rraw, uint32(os.Geteuid()), now, shared, namespaceIdentity{"4", "4026531835"}); e == nil {
+		t.Fatal("own namespace mismatch")
+	}
+}
+
+func TestPublishedRecordsAreExclusiveAndSettled(t *testing.T) {
+	root := t.TempDir()
+	if os.Chmod(root, 0700) != nil {
+		t.Fatal("root")
+	}
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal("store")
+	}
+	defer store.close(nil)
+	value := map[string]any{"protocol": "fixed-control", "accepted": false}
+	end := time.Now().Add(time.Second)
+	if store.publish("app-proxy-ready.json", value, end) != nil {
+		t.Fatal("publication")
+	}
+	if store.publish("app-proxy-ready.json", value, end) == nil {
+		t.Fatal("overwrite")
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".app-proxy-ready.json.pending")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("pending retained on success")
+	}
+	if store.publish("app-proxy-answer.json", value, time.Now()) == nil {
+		t.Fatal("late publication")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "app-proxy-answer.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("late result exists")
+	}
+}
+
+func TestSharedClockRollbackExpiryAndNamespaceFailureStopBeforeForward(t *testing.T) {
+	for _, kind := range []string{"rollback", "expired", "clock-failure", "namespace"} {
+		t.Run(kind, func(t *testing.T) {
+			s, r, response := fixture(t)
+			called := false
+			switch kind {
+			case "rollback":
+				s.sharedClock = func() (int64, error) { return s.sharedLast - 1, nil }
+			case "expired":
+				s.sharedClock = func() (int64, error) { return s.sharedEnd, nil }
+			case "clock-failure":
+				s.sharedClock = func() (int64, error) { return 0, errors.New("private-clock-canary") }
+			case "namespace":
+				s.namespaceCheck = func() error { return refused }
+			}
+			_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				called = true
+				return response, nil
+			}, nil)
+			if err == nil || done || called || !errors.Is(err, refused) {
+				t.Fatal("clock or namespace bypass")
+			}
+		})
+	}
+}
+
+func TestActiveSharedFiveSecondsCannotExtendUnderControlledLocalClock(t *testing.T) {
+	s, r, response := fixture(t)
+	counter := s.sharedLast
+	s.sharedClock = func() (int64, error) { return counter, nil }
+	_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		counter += int64(5 * time.Second)
+		return response, nil
+	}, nil)
+	if err == nil || done || s.prompt != nil {
+		t.Fatal("shared active deadline bypass")
+	}
+}
+
+func TestIdleRequiresExactOriginalCommitmentAndSharedNamespace(t *testing.T) {
+	for _, kind := range []string{"valid", "commitment", "namespace", "end", "history"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, _, _ := prepared(t)
+			s.ready.ScenarioEndMonotonicNS = "220000000000"
+			s.ready.TimeNamespace = namespaceIdentity{"4", "4026531834"}
+			idle := idleRecord{Protocol: "ops-native-app-answer-idle-v1", BindingSHA256: s.ready.BindingSHA256, Binding: s.ready.Binding, Source: s.ready.Source, Incarnation: instance, Epoch: epoch, NativeThreadID: thread, ActionCommitment: s.commitment, Lifecycle: "safe_idle", HandlerCompletions: 1, AnswerAcksDropped: 1,
+				History: history{Bytes: 1, SHA256: strings.Repeat("a", 64), Reopened: true, WriterFlushed: true, ExactCallAndTurn: true, ExactFiniteAnswer: true, SavedVerifiedAnswers: 1, SentinelPreserved: true}, ScenarioEndMonotonicNS: s.ready.ScenarioEndMonotonicNS, TimeNamespace: s.ready.TimeNamespace}
+			switch kind {
+			case "commitment":
+				idle.ActionCommitment = strings.Repeat("f", 64)
+			case "namespace":
+				idle.TimeNamespace.Inode = "4026531835"
+			case "end":
+				idle.ScenarioEndMonotonicNS = "220000000001"
+			case "history":
+				idle.History.SavedVerifiedAnswers = 2
+			}
+			root := t.TempDir()
+			if os.Chmod(root, 0700) != nil {
+				t.Fatal("root")
+			}
+			raw, _ := json.Marshal(idle)
+			if os.WriteFile(filepath.Join(root, "app-native-idle.json"), raw, 0600) != nil {
+				t.Fatal("write")
+			}
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("store")
+			}
+			defer store.close(nil)
+			if got := s.idle(store, s.commitment); (got == nil) != (kind == "valid") {
+				t.Fatal("idle join")
+			}
+		})
+	}
+}
+
+func TestOwnedDescriptorClosePreservesPrimaryAndActuallyCloses(t *testing.T) {
+	root := t.TempDir()
+	if os.Chmod(root, 0700) != nil {
+		t.Fatal("root")
+	}
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal("store")
+	}
+	fd := store.fd
+	marker := errors.New("private-primary-canary")
+	if store.close(marker) != marker {
+		t.Fatal("primary replaced")
+	}
+	var st unix.Stat_t
+	if !errors.Is(unix.Fstat(fd, &st), unix.EBADF) {
+		t.Fatal("directory descriptor retained")
+	}
+	n := &namespaceHandle{fd: -1}
+	if n.close(marker) != marker {
+		t.Fatal("namespace primary replaced")
+	}
+	store, err = openStore(root)
+	if err != nil {
+		t.Fatal("second store")
+	}
+	if unix.Close(store.fd) != nil {
+		t.Fatal("controlled close")
+	}
+	if store.close(marker) != marker {
+		t.Fatal("secondary close replaced primary")
+	}
+}
+
+func TestFiniteOptionRemainsAvailableWhenOtherIsLocalOnly(t *testing.T) {
+	for _, kind := range []string{"finite", "other-ordinal", "free-text", "other-key", "secret", "no-second-finite"} {
+		t.Run(kind, func(t *testing.T) {
+			s, o, response := fixture(t)
+			question := &response.Prompt.Event.Questions[0]
+			question.IsOther = true
+			if kind == "secret" {
+				question.IsSecret = true
+			}
+			if kind == "no-second-finite" {
+				options := (*question.Options)[:1]
+				question.Options = &options
+			}
+			digest, e := native.PromptCommitment(instance, generation, thread, response.Prompt.Event)
+			if e != nil {
+				t.Fatal("other prompt setup")
+			}
+			response.Prompt.FullPromptSHA256 = digest
+			observed := 0
+			for i := 0; i < 2; i++ {
+				frame, done, err := s.exchange(context.Background(), requestBytes(t, o), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+					observed++
+					return response, nil
+				}, nil)
+				if err != nil || done || len(frame) == 0 {
+					t.Fatal("actual Other-present observation rejected")
+				}
+			}
+			if observed != 2 || !s.prompt.Event.Questions[0].IsOther {
+				t.Fatal("Other-present prompt not reached")
+			}
+			a := answerFor(s, o)
+			if kind == "other-ordinal" {
+				v := 3
+				a.OptionOrdinal = &v
+			}
+			raw := requestBytes(t, a)
+			if kind == "free-text" {
+				raw = append(raw[:len(raw)-1], []byte(",\"text\":\"private-canary\"}")...)
+			}
+			if kind == "other-key" {
+				raw = append(raw[:len(raw)-1], []byte(",\"other\":true}")...)
+			}
+			calls := 0
+			frame, done, err := s.exchange(context.Background(), raw, func(_ context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
+				calls++
+				if actual.OptionOrdinal == nil || *actual.OptionOrdinal != 2 || prior != nil || actual.Expected.FullPromptSHA256 != digest {
+					t.Fatal("finite request changed")
+				}
+				return native.Response{}, native.ErrUncertain
+			}, nil)
+			if kind == "finite" {
+				if err != nil || done || frame != nil || calls != 1 || !s.uncertain || s.original == nil {
+					t.Fatal("finite Other-present option blocked")
+				}
+			} else {
+				if err == nil || done || calls != 0 || s.original != nil {
+					t.Fatal("local-only Other path forwarded")
+				}
+			}
+		})
+	}
+}
+
+func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
+	for _, kind := range []string{"unchanged", "pending-before-link", "pending-after-link", "final-after-link", "content-after-link", "extra-link"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			if os.Chmod(root, 0700) != nil {
+				t.Fatal("root")
+			}
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("store")
+			}
+			defer store.close(nil)
+			name := "app-proxy-ready.json"
+			pending := "." + name + ".pending"
+			value := map[string]any{"accepted": false}
+			raw, _ := json.Marshal(value)
+			links, unlinks, syncs, injected := 0, 0, 0, 0
+			var original unix.Stat_t
+			replace := func(target string) {
+				if os.Rename(filepath.Join(root, target), filepath.Join(root, "retained-"+target)) != nil {
+					t.Fatal("controlled rename")
+				}
+				if os.WriteFile(filepath.Join(root, target), raw, 0600) != nil {
+					t.Fatal("equal-byte replacement")
+				}
+				injected++
+			}
+			ops := publicationOps{
+				link: func(from int, old string, to int, next string, flags int) error {
+					links++
+					if from != store.fd || to != store.fd || old != pending || next != name || flags != 0 {
+						t.Fatal("fixed link changed")
+					}
+					if statAt(from, old, &original, atSymlinkNoFollow) != nil || original.Nlink != 1 {
+						t.Fatal("original pending inode")
+					}
+					if kind == "pending-before-link" {
+						replace(pending)
+					}
+					return linkAt(from, old, to, next, flags)
+				},
+				unlink: func(fd int, target string, flags int) error {
+					unlinks++
+					var current unix.Stat_t
+					if fd != store.fd || target != pending || flags != 0 || statAt(fd, target, &current, atSymlinkNoFollow) != nil || current.Dev != original.Dev || current.Ino != original.Ino || current.Nlink != 2 {
+						t.Fatal("unowned pending removal")
+					}
+					return unlinkAt(fd, target, flags)
+				},
+				sync: func(fd int) error {
+					syncs++
+					if syncs == 1 {
+						switch kind {
+						case "pending-after-link":
+							replace(pending)
+						case "final-after-link":
+							replace(name)
+						case "content-after-link":
+							if os.WriteFile(filepath.Join(root, pending), []byte(`{"accepted":true}`), 0600) != nil {
+								t.Fatal("content change")
+							}
+							injected++
+						case "extra-link":
+							if os.Link(filepath.Join(root, pending), filepath.Join(root, "extra")) != nil {
+								t.Fatal("extra link")
+							}
+							injected++
+						}
+					}
+					return unix.Fsync(fd)
+				},
+			}
+			err = store.publishWith(name, value, time.Now().Add(time.Second), ops)
+			if links != 1 {
+				t.Fatal("publication transition not reached")
+			}
+			if kind == "unchanged" {
+				var final unix.Stat_t
+				if err != nil || unlinks != 1 || syncs != 2 || injected != 0 || !store.absent(pending) || statAt(store.fd, name, &final, atSymlinkNoFollow) != nil || final.Ino != original.Ino || final.Dev != original.Dev || final.Nlink != 1 {
+					t.Fatal("owned publication failed")
+				}
+				got, e := store.read(name)
+				if e != nil || !bytes.Equal(got, raw) {
+					t.Fatal("published body")
+				}
+			} else {
+				if err == nil || unlinks != 0 || injected != 1 || store.absent(pending) {
+					t.Fatal("substituted staging custody accepted or removed")
+				}
+			}
+		})
+	}
+}
+
+func TestStandardClockAdapterUsesOneMonotonicClock(t *testing.T) {
+	var first, second unix.Timespec
+	if clockGettime(clockMonotonic, &first) != nil || clockGettime(clockMonotonic, &second) != nil {
+		t.Fatal("monotonic call")
+	}
+	if first.Sec < 0 || first.Nsec < 0 || first.Nsec >= 1_000_000_000 || second.Sec < first.Sec || second.Sec == first.Sec && second.Nsec < first.Nsec {
+		t.Fatal("monotonic values")
+	}
+	if clockGettime(0, &second) != unix.EINVAL || clockGettime(clockMonotonic, nil) != unix.EINVAL {
+		t.Fatal("foreign clock admitted")
+	}
+}
+
+func TestStandardStatAdapterStaysAnchoredAndDoesNotFollowLinks(t *testing.T) {
+	root := t.TempDir()
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("directory")
+	}
+	defer unix.Close(fd)
+	if os.WriteFile(filepath.Join(root, "record"), []byte("synthetic"), 0600) != nil || os.Symlink("record", filepath.Join(root, "link")) != nil {
+		t.Fatal("fixtures")
+	}
+	var a, b unix.Stat_t
+	if statAt(fd, "record", &a, atSymlinkNoFollow) != nil || statAt(fd, "link", &b, atSymlinkNoFollow) != nil || a.Mode&unix.S_IFMT != unix.S_IFREG || b.Mode&unix.S_IFMT != unix.S_IFLNK || a.Ino == b.Ino {
+		t.Fatal("no-follow")
+	}
+	if statAt(fd, "absent", &b, atSymlinkNoFollow) != unix.ENOENT {
+		t.Fatal("errno")
+	}
+}
+
+func TestStandardLinkAndUnlinkPreserveTheOwnedInode(t *testing.T) {
+	root := t.TempDir()
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("directory")
+	}
+	defer unix.Close(fd)
+	if os.WriteFile(filepath.Join(root, "pending"), []byte("synthetic"), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	var original, current unix.Stat_t
+	if statAt(fd, "pending", &original, atSymlinkNoFollow) != nil || linkAt(fd, "pending", fd, "final", 0) != nil || statAt(fd, "final", &current, atSymlinkNoFollow) != nil || original.Ino != current.Ino || current.Nlink != 2 {
+		t.Fatal("link")
+	}
+	if linkAt(fd, "pending", fd, "final", 0) != unix.EEXIST {
+		t.Fatal("exclusive link")
+	}
+	if unlinkAt(fd, "pending", 0) != nil || statAt(fd, "final", &current, atSymlinkNoFollow) != nil || original.Ino != current.Ino || current.Nlink != 1 {
+		t.Fatal("unlink")
+	}
+}
+
+func TestStandardAdaptersRejectPathsFlagsAndInvalidDescriptors(t *testing.T) {
+	root := t.TempDir()
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("directory")
+	}
+	defer unix.Close(fd)
+	if os.WriteFile(filepath.Join(root, "retained"), []byte("synthetic"), 0600) != nil {
+		t.Fatal("fixture")
+	}
+	var info unix.Stat_t
+	for _, name := range []string{"", ".", "..", "../retained", "/retained", "child/retained", "bad\x00name", strings.Repeat("a", 256)} {
+		if statAt(fd, name, &info, atSymlinkNoFollow) != unix.EINVAL || linkAt(fd, name, fd, "final", 0) != unix.EINVAL || linkAt(fd, "retained", fd, name, 0) != unix.EINVAL || unlinkAt(fd, name, 0) != unix.EINVAL {
+			t.Fatal("path admitted")
+		}
+	}
+	if statAt(fd, "retained", &info, 0) != unix.EINVAL || statAt(fd, "retained", nil, atSymlinkNoFollow) != unix.EINVAL || statAt(-1, "retained", &info, atSymlinkNoFollow) != unix.EINVAL || linkAt(fd, "retained", fd, "final", 1) != unix.EINVAL || unlinkAt(fd, "retained", 1) != unix.EINVAL {
+		t.Fatal("flags or descriptor admitted")
+	}
+	if raw, e := os.ReadFile(filepath.Join(root, "retained")); e != nil || string(raw) != "synthetic" {
+		t.Fatal("refusal changed file")
+	}
+	if _, e := os.Lstat(filepath.Join(root, "final")); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal("refusal linked file")
+	}
+}
+
+// Controlled original-clock records. No socket, clock syscall or process is used.
+func originalClockRecords(t *testing.T, start, end string) (bindingRecord, admission, readiness, namespaceIdentity) {
+	t.Helper()
+	s, _, _ := fixture(t)
+	ns := namespaceIdentity{"4", "4026531834"}
+	b := bindingRecord{Protocol: "ops-native-app-answer-binding-v2", UID: uint32(os.Geteuid()), Binding: s.ready.Binding, Source: s.ready.Source,
+		SourceEpoch: strings.Repeat("c", 64), ScenarioStartMonotonicNS: start, ScenarioEndMonotonicNS: end, TimeNamespace: ns}
+	b.Qualification.BridgeRevision = strings.Repeat("d", 40)
+	b.Qualification.EvidenceSHA256 = strings.Repeat("e", 64)
+	raw, e := json.Marshal(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	a := admission{Protocol: "ops-native-app-answer-admission-v1", NativePID: s.ready.PID, UID: b.UID, BindingSHA256: digest(raw), Binding: b.Binding, Source: b.Source, ScenarioEndMonotonicNS: end, TimeNamespace: ns}
+	r := s.ready
+	r.BindingSHA256 = a.BindingSHA256
+	r.ScenarioEndMonotonicNS = end
+	r.TimeNamespace = ns
+	return b, a, r, ns
+}
+func admitClockRecords(t *testing.T, b bindingRecord, a admission, r readiness, local time.Time, shared int64, ns namespaceIdentity) (time.Time, error) {
+	t.Helper()
+	br, e := json.Marshal(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	ar, e := json.Marshal(a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rr, e := json.Marshal(r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, end, e := admit(br, ar, rr, uint32(os.Geteuid()), local, shared, ns)
+	return end, e
+}
+func TestOriginalClockConsumesSetupAndConvertsFromEarlierLocalSample(t *testing.T) {
+	const start int64 = 9007199254740993
+	const end int64 = start + int64(120*time.Second)
+	b, a, r, ns := originalClockRecords(t, strconv.FormatInt(start, 10), strconv.FormatInt(end, 10))
+	local := time.Unix(100, 0)
+	got, e := admitClockRecords(t, b, a, r, local, start+int64(30*time.Second), ns)
+	if e != nil || !got.Equal(local.Add(90*time.Second)) {
+		t.Fatal("setup must consume original interval")
+	}
+	// A delayed shared-clock bracket uses the earlier local sample, never a new end.
+	delayed, e := admitClockRecords(t, b, a, r, local, start+int64(31*time.Second), ns)
+	if e != nil || !delayed.Equal(local.Add(89*time.Second)) || !delayed.Before(got) {
+		t.Fatal("delayed conversion widened")
+	}
+	for _, now := range []int64{start - 1, end, end + 1} {
+		if _, e := admitClockRecords(t, b, a, r, local, now, ns); e == nil {
+			t.Fatal("future origin or expired original admitted")
+		}
+	}
+}
+func TestOriginalBindingClockSubstitutionCannotBeHiddenByResealedHashes(t *testing.T) {
+	for _, kind := range []string{"end", "namespace", "span", "start-leading-zero", "start-overflow", "end-overflow"} {
+		t.Run(kind, func(t *testing.T) {
+			b, a, r, ns := originalClockRecords(t, "100000000000", "220000000000")
+			local := time.Unix(100, 0)
+			if _, e := admitClockRecords(t, b, a, r, local, 130000000000, ns); e != nil {
+				t.Fatal("positive admission did not reach boundary")
+			}
+			switch kind {
+			case "end":
+				b.ScenarioEndMonotonicNS = "219999999999"
+			case "namespace":
+				b.TimeNamespace.Inode = "4026531835"
+			case "span":
+				b.ScenarioStartMonotonicNS = "99999999999"
+			case "start-leading-zero":
+				b.ScenarioStartMonotonicNS = "0100000000000"
+			case "start-overflow":
+				b.ScenarioStartMonotonicNS = "9223372036854775808"
+			case "end-overflow":
+				b.ScenarioEndMonotonicNS = "9223372036854775808"
+			}
+			// Reseal every binding hash so the new clock join, not an old hash, rejects.
+			br, _ := json.Marshal(b)
+			a.BindingSHA256 = digest(br)
+			r.BindingSHA256 = a.BindingSHA256
+			if _, e := admitClockRecords(t, b, a, r, local, 130000000000, ns); e == nil {
+				t.Fatal("substituted clock admitted")
+			}
+		})
+	}
+}
+func TestOriginalBindingRejectsNumericMissingDuplicateAndLegacyClockShape(t *testing.T) {
+	b, a, r, ns := originalClockRecords(t, "9007199254740993", "9007319254740993")
+	local := time.Unix(100, 0)
+	br, _ := json.Marshal(b)
+	ar, _ := json.Marshal(a)
+	rr, _ := json.Marshal(r)
+	if _, _, e := admit(br, ar, rr, uint32(os.Geteuid()), local, 9007199254740993, ns); e != nil {
+		t.Fatal("lossless positive")
+	}
+	for _, mutate := range []func([]byte) []byte{
+		func(v []byte) []byte {
+			return bytes.Replace(v, []byte(`"scenarioStartMonotonicNs":"9007199254740993"`), []byte(`"scenarioStartMonotonicNs":9007199254740993`), 1)
+		},
+		func(v []byte) []byte {
+			return bytes.Replace(v, []byte(`"scenarioStartMonotonicNs":"9007199254740993",`), nil, 1)
+		},
+		func(v []byte) []byte {
+			return append(append([]byte{}, v[:len(v)-1]...), []byte(`,"scenarioStartMonotonicNs":"9007199254740993"}`)...)
+		},
+		func(v []byte) []byte { return bytes.Replace(v, []byte("binding-v2"), []byte("binding-v1"), 1) },
+	} {
+		changed := mutate(br)
+		if bytes.Equal(changed, br) {
+			t.Fatal("mutation not reached")
+		}
+		a.BindingSHA256 = digest(changed)
+		r.BindingSHA256 = a.BindingSHA256
+		ar, _ = json.Marshal(a)
+		rr, _ = json.Marshal(r)
+		if _, _, e := admit(changed, ar, rr, uint32(os.Geteuid()), local, 9007199254740993, ns); e == nil {
+			t.Fatal("invalid original clock shape")
+		}
+	}
+}
