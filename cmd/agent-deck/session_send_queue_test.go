@@ -77,6 +77,25 @@ func TestSessionSendQueueStoppedTargetFailsAtOnce(t *testing.T) {
 	}
 }
 
+// TestSessionSendJSONToStoppedClaudeKeepsTheFailedRecord: a plain --json send
+// to a stopped Claude session still fails at once with a record. The look for
+// Claude's folder-trust prompt is only taken in a running session.
+func TestSessionSendJSONToStoppedClaudeKeepsTheFailedRecord(t *testing.T) {
+	home := t.TempDir()
+	id := addSessionJSON(t, home, "json-stopped", "claude")
+	stdout, stderr, code := runAgentDeckStdin(t, home, "hello", "session", "send", id, "--message-file", "-", "--json")
+	if code != 1 {
+		t.Fatalf("--json to a stopped target: exit %d %s %s", code, stdout, stderr)
+	}
+	var rec sendRecordJSON
+	if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+		t.Fatalf("JSON: %v %s", err, stdout)
+	}
+	if rec.State != "failed" || rec.Reason != "target not running" || rec.SendID == "" {
+		t.Fatalf("record: %+v", rec)
+	}
+}
+
 // TestSessionSendImages: acceptance (c)/(d) at the CLI boundary — Claude gets
 // @<copy under .agentdeck-images/>, Codex and non-images exit 2.
 func TestSessionSendImages(t *testing.T) {

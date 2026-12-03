@@ -627,11 +627,15 @@ func TestRemoteTrustPromptRefusalsReachTheCaller(t *testing.T) {
 		}
 	}
 	// A send answers the same on the remote host and through remote exec. With
-	// --wait (a plain --json send is queued), the readiness wait refuses; with
-	// --no-wait, the check before the first key does.
+	// --wait, the readiness wait refuses; with --no-wait, the check before the
+	// first key does; a send that would be queued (--json alone, or --queue) is
+	// refused before it is queued.
 	for _, args := range [][]string{
 		{"session", "send", "trust", "run the tests", "--json", "--wait", "--timeout", "10s"},
 		{"session", "send", "trust", "run the tests", "--no-wait"},
+		{"session", "send", "trust", "run the tests", "--json"},
+		{"session", "send", "trust", "run the tests", "--json", "--queue"},
+		{"session", "send", "trust", "run the tests", "--queue"},
 	} {
 		local, localErr, localCode := run(remote, args...)
 		forwarded, remoteErr, remoteCode := run(controller, append([]string{"remote", "lab"}, args...)...)

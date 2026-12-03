@@ -108,6 +108,24 @@ func startMessageNotSentJSON(id, title, tmuxName, claudeSessionID string, cause 
 	return messageNotSentJSON(data, cause)
 }
 
+// trustPromptWaiting is the one look a Claude send takes before it is queued.
+// Stub until the fix.
+func trustPromptWaiting(target sendRetryTarget) bool {
+	return false
+}
+
+// trustPromptRefusal is how `session send` reports a message that Claude's
+// folder-trust prompt stopped before anything was typed. Stub until the fix.
+func trustPromptRefusal(id, title string, err error) (string, map[string]interface{}) {
+	return "", nil
+}
+
+// childLeavesJournalToWorker reports whether a queue worker's child leaves a
+// refusal for the worker to log. Stub until the fix.
+func childLeavesJournalToWorker(queueWorker bool, sendErr error) bool {
+	return false
+}
+
 // exitMessageNotSent reports a session that is running and saved, but didn't
 // get its message. It logs that, and exits 1. Nothing is undone.
 func exitMessageNotSent(out *CLIOutput, profile, id, title string, data map[string]interface{}, cause error) {

@@ -4269,6 +4269,10 @@ const (
 	// submission, another session owning the identity, the acceptance lock
 	// held by another send). Nothing was typed, so a retry is safe.
 	deliveryAcceptanceRefused = "acceptance_refused"
+	// deliveryNotReady: no input sent because the session never became ready
+	// for it: the readiness wait, or the wait for Claude's slash commands,
+	// timed out. Nothing was typed, so a retry is safe.
+	deliveryNotReady = "not_ready"
 	// deliveryQueued: the message was typed and Entered once, and the
 	// target's hook-driven status reports it mid-turn (issue #2033). Claude
 	// holds such input as a queued message and takes it up when the turn
@@ -4287,6 +4291,18 @@ const (
 	// or may not have been queued, so it is NEVER retried on tmux.
 	deliverySocketWriteFailed = "socket_write_failed"
 )
+
+// The reason_code of a not_ready send: which wait timed out.
+const (
+	reasonReadinessTimeout   = "readiness_timeout"
+	reasonSlashNotRegistered = "slash_not_registered"
+)
+
+// notReadyFields is the --json delivery of a send that gave up waiting for its
+// session before typing anything. Stub until the fix.
+func notReadyFields(inst *session.Instance, reasonCode string) map[string]interface{} {
+	return map[string]interface{}{}
+}
 
 // The `wait_outcome` values `session send --wait` reports on the socket
 // transport. There are three, and NONE of them claims the observed turn

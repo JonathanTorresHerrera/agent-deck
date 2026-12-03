@@ -123,10 +123,12 @@ func TestExecuteSend_RefusesAtClaudeTrustPrompt(t *testing.T) {
 				if res.delivery != deliveryDialogBlocked || res.reasonCode != "trust_prompt" {
 					t.Errorf("delivery=%q reason_code=%q, want %q and %q", res.delivery, res.reasonCode, deliveryDialogBlocked, "trust_prompt")
 				}
+				// A queued send ends here at once: only a person can answer
+				// the prompt, so retrying can't get the message through.
 				fields := res.jsonFields()
 				fields["success"] = false
-				if outcome, _ := classifyChild(fields, 1); outcome != childNotSent {
-					t.Errorf("a queued send would not be retried after this refusal: %v", fields)
+				if outcome, _ := classifyChild(fields, 1); outcome != childRefused {
+					t.Errorf("a queued send would not end at this refusal: %v", fields)
 				}
 				// One look for --no-wait's preflight and one for the guard.
 				if looks := mock.paneIdx.Load(); looks > 2 {

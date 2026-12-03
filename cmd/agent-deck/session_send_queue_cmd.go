@@ -387,6 +387,7 @@ const (
 	childSubmitted                     // exit 0 with confirmed submission
 	childNotSent                       // refused before typing: safe to retry
 	childUnknown                       // anything else: may have been typed
+	childRefused                       // refused before typing, and a retry can't clear it: fail now
 )
 
 // notSentDeliveries are the `session send` outcomes that guarantee nothing
