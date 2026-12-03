@@ -64,3 +64,22 @@ func TestDeliverToConductorPane_QuotedTrustPromptStillDelivers(t *testing.T) {
 		t.Fatalf("SendKeysAndEnter calls = %d, want 1", p.sendKeysCalls)
 	}
 }
+
+// TestTrustPromptSend_RemoteSessionsNotApplicable documents, per the
+// internal/ui RemoteSession guideline, why the trust-prompt guard has no
+// RemoteSession case in the TUI. Every TUI path it changes sends to a local
+// session's tmux pane. Quick approve and the inline prompt act only on
+// ItemTypeSession and ItemTypeWindow rows, which carry a *session.Instance.
+// The conductor's heartbeat and clear, watcher events and health alerts go
+// through deliverInBackground and deliverToConductorPaneGuarded to the local
+// conductor session's pane. A row under remotes/<name> is an
+// ItemTypeRemoteSession, which carries only a *session.RemoteSessionInfo and
+// has no pane here to type into, so none of these paths can reach it. An
+// SSH-backed session is a local Instance whose pane runs ssh, and the guard
+// covers it like any local session (cmd/agent-deck/trust_prompt_ssh_test.go).
+// Mirrors TestQuickApprove_RemoteSession_NotHandled.
+func TestTrustPromptSend_RemoteSessionsNotApplicable(t *testing.T) {
+	t.Skip("RemoteSession N/A: quick approve, the inline prompt, conductor heartbeats and clears, " +
+		"watcher events and health alerts only send to local session rows and their tmux panes; " +
+		"a remote row (ItemTypeRemoteSession) has no pane here to type into")
+}
