@@ -27,9 +27,10 @@ import (
 // Unit tests cannot see this. The commands end in os.Exit, the saved row is
 // read back by another process, and "launch" must not undo what it started.
 
-// oldResumePicker is what agent-deck looks for to close Claude's resume picker
-// with Enter. Left on screen above the trust prompt, it must not get that Enter
-// after a message was refused.
+// oldResumePicker is picker text that agent-deck once matched anywhere on the
+// screen to close Claude's resume picker with Enter. It now answers the picker
+// only when the picker ends the screen. Left above the trust prompt, this text
+// must not get that Enter after a message was refused.
 const oldResumePicker = " Resume from summary\n Resume full session\n\n"
 
 // What the stand-in claude can do instead of showing the trust prompt at once.
