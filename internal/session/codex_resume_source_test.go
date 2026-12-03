@@ -137,13 +137,18 @@ func codexRSBackups(t *testing.T, path string) []string {
 }
 
 // requireNoCodexRSLitter asserts that nothing under roots looks like an
-// install's backup, temp file or lock.
+// install's backup, temp file or lock. A root that does not exist holds none;
+// any other walk error fails the test, so an unreadable subtree is never
+// passed unchecked.
 func requireNoCodexRSLitter(t *testing.T, roots ...string) {
 	t.Helper()
 	for _, root := range roots {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				if p == root && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
 			}
 			for _, marker := range []string{".pre-resume-", ".tmp-", ".bak-", ".switch-install"} {
 				if strings.Contains(d.Name(), marker) {
@@ -152,6 +157,7 @@ func requireNoCodexRSLitter(t *testing.T, roots ...string) {
 			}
 			return nil
 		})
+		require.NoError(t, err)
 	}
 }
 
