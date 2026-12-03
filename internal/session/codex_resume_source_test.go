@@ -406,6 +406,38 @@ func TestCodexResumeSource_ArchivedTargetCopyRefuses(t *testing.T) {
 	requireNoCodexRSLitter(t, f.acctA, f.acctB)
 }
 
+// acct-a holds a short live copy and an archived copy identical to acct-b's
+// longer live copy. The live copy is the superset and is installed; recovery
+// is not refused until the archived copy is unarchived.
+func TestCodexResumeSource_EqualArchivedCopyPrefersLive(t *testing.T) {
+	f := newCodexRSFixture(t)
+	target := writeCodexCopy(t, f.acctA, f.cwd, codexRSLine("L1"))
+	live := writeCodexCopy(t, f.acctB, f.cwd, codexRSLine("L1"), codexRSLine("L2"))
+	liveState := codexRSState(t, live)
+	archive := filepath.Join(f.acctA, "archived_sessions")
+	require.NoError(t, os.MkdirAll(archive, 0o700))
+	archived := filepath.Join(archive, filepath.Base(live))
+	require.NoError(t, os.WriteFile(archived, []byte(liveState.body), 0o644))
+	archivedState := codexRSState(t, archived)
+
+	plan, err := f.inst.codexResumePlan(codexRSID)
+	require.NoError(t, err)
+	require.Equal(t, codexResumeInstall, plan.Verdict)
+	require.Equal(t, live, plan.Superset.Path)
+	require.Equal(t, target, plan.InstallPath)
+
+	require.NoError(t, f.inst.reconcileCodexResumeSource())
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, liveState.body, string(got))
+	requireCodexRSUnchanged(t, live, liveState)
+	requireCodexRSUnchanged(t, archived, archivedState)
+
+	plan, err = f.inst.codexResumePlan(codexRSID)
+	require.NoError(t, err)
+	require.Equal(t, codexResumeTargetCurrent, plan.Verdict)
+}
+
 // A writer outside the session touches the target after the copies were
 // compared: those bytes are not in the superset, so nothing is replaced.
 func TestCodexReplaceRollout_RefusesTargetChangedAfterSelection(t *testing.T) {

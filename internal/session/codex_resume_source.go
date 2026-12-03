@@ -760,7 +760,8 @@ func analyzeCodexRolloutCopies(inst *Instance, id string, col *codexRolloutColle
 	}
 
 	// Only a copy of the largest size can contain every other one. Among
-	// equal sizes prefer the target's copy, then a live one, so identical
+	// equal sizes prefer a live copy, then the target's, so an archived copy
+	// is the superset only when no live copy is as large, and identical live
 	// copies resolve to TargetCurrent rather than an install.
 	order := make([]int, len(plan.Copies))
 	for k := range order {
@@ -771,10 +772,10 @@ func analyzeCodexRolloutCopies(inst *Instance, id string, col *codexRolloutColle
 		if ca.Size != cb.Size {
 			return ca.Size > cb.Size
 		}
-		if ca.InTarget != cb.InTarget {
-			return ca.InTarget
+		if ca.Archived != cb.Archived {
+			return !ca.Archived
 		}
-		return !ca.Archived && cb.Archived
+		return ca.InTarget && !cb.InTarget
 	})
 	superset := &plan.Copies[order[0]]
 	var lacks []string
