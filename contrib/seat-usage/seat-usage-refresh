@@ -18,7 +18,7 @@ Local files only, no network and no paid calls:
           each seat's entry is copied under "health", the alias records get
           their owner's. No file, no "health" key.
 
-Run hourly by seat-usage-refresh.timer and by agent-deck after a seat switch.
+Run every 15 minutes by seat-usage-refresh.timer and by agent-deck after a seat switch.
 A full run (no --seat) moves a *.json it did not write, whose checked_at is
 more than 7 days old, to seat-usage/archive/<name>.<UTC stamp>.json.
 """
