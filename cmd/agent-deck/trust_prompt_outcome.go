@@ -108,22 +108,56 @@ func startMessageNotSentJSON(id, title, tmuxName, claudeSessionID string, cause 
 	return messageNotSentJSON(data, cause)
 }
 
-// trustPromptWaiting is the one look a Claude send takes before it is queued.
-// Stub until the fix.
+// trustPromptWaiting is the one look a Claude send takes before it is queued:
+// it pins the session's Claude pane, reads it once, and reports whether the
+// folder-trust prompt is waiting there. It never waits and never types. A pane
+// that can't be confirmed or read is not a prompt: the send is queued, and the
+// worker's own send pins and looks again when it delivers.
 func trustPromptWaiting(target sendRetryTarget) bool {
-	return false
+	pinned, err := pinForSend(target)
+	if err != nil {
+		return false
+	}
+	screen, err := pinned.CapturePaneFresh()
+	return err == nil && tmux.ClaudeTrustPromptOpen(screen)
 }
 
 // trustPromptRefusal is how `session send` reports a message that Claude's
-// folder-trust prompt stopped before anything was typed. Stub until the fix.
+// folder-trust prompt stopped before anything was typed: the error text and
+// the --json fields.
 func trustPromptRefusal(id, title string, err error) (string, map[string]interface{}) {
-	return "", nil
+	extra := sendDeliveryResult{delivery: deliveryDialogBlocked, reasonCode: reasonTrustPrompt}.jsonFields()
+	extra["session_id"] = id
+	extra["session_title"] = title
+	return fmt.Sprintf("message not delivered to '%s': %v", title, err), extra
 }
 
-// childLeavesJournalToWorker reports whether a queue worker's child leaves a
-// refusal for the worker to log. Stub until the fix.
+// refuseAtTrustPrompt prints that refusal, logs it when journal is set, and
+// exits 1.
+func refuseAtTrustPrompt(out *CLIOutput, profile, id, title string, err error, journal bool) {
+	msg, extra := trustPromptRefusal(id, title, err)
+	out.ErrorWithData(msg, ErrCodeDeliveryFailed, extra)
+	if journal {
+		journalTrustPromptStop(profile, id, err)
+	}
+	os.Exit(1)
+}
+
+// childLeavesJournalToWorker reports whether a queue worker's child must not
+// log its refusal: Claude's folder-trust prompt stopped it before anything was
+// typed, and the worker logs that once, when it ends the queued send.
 func childLeavesJournalToWorker(queueWorker bool, sendErr error) bool {
-	return false
+	return queueWorker && errors.Is(sendErr, tmux.ErrClaudeTrustPrompt)
+}
+
+// queuedTrustPromptReason is the reason of a queued send that the worker ended
+// at Claude's folder-trust prompt. Nothing was typed.
+var queuedTrustPromptReason = tmux.ErrClaudeTrustPrompt.Error()
+
+// journalQueuedTrustPromptStop logs, once, a queued send that the worker ended
+// because Claude's folder-trust prompt is open.
+func journalQueuedTrustPromptStop(profile, sessionID string) {
+	journalTrustPromptStop(profile, sessionID, tmux.ErrClaudeTrustPrompt)
 }
 
 // exitMessageNotSent reports a session that is running and saved, but didn't

@@ -397,13 +397,16 @@ var notSentDeliveries = map[string]bool{
 	deliveryComposerBlocked:   true,
 	deliveryAcceptanceRefused: true,
 	deliveryDialogBlocked:     true,
+	deliveryNotReady:          true,
 }
 
 // classifyChild reads a `session send --json` result. Only a refusal that
-// guarantees nothing was typed may be retried. Every other failure — an open
-// menu, a readiness timeout, no_evidence, a crash — may have typed the text,
-// so it is never reported failed (a client that resends on failed would
-// double the message): it settles as typed and the transcript decides.
+// guarantees nothing was typed may be retried, and a refusal at Claude's
+// folder-trust prompt is not: only a person can answer it, so the send ends
+// (childRefused). Every other failure — an open menu, no_evidence, a crash, a
+// result that doesn't say what was delivered — may have typed the text, so it
+// is never reported failed (a client that resends on failed would double the
+// message): it settles as typed and the transcript decides.
 func classifyChild(result map[string]interface{}, code int) (childOutcome, string) {
 	delivery, _ := result["delivery"].(string)
 	success, _ := result["success"].(bool)
@@ -414,6 +417,9 @@ func classifyChild(result map[string]interface{}, code int) (childOutcome, strin
 		return childTyped, ""
 	}
 	if notSentDeliveries[delivery] {
+		if reasonCode, _ := result["reason_code"].(string); delivery == deliveryDialogBlocked && reasonCode == reasonTrustPrompt {
+			return childRefused, delivery
+		}
 		return childNotSent, delivery
 	}
 	reason, _ := result["error"].(string)
@@ -459,7 +465,9 @@ func deliverQueuedMode(profile, dir string, rec *sendqueue.Record, watch bool) {
 	pastDeadline := func() bool { return !deadline.IsZero() && time.Now().After(deadline) }
 	if rec.State == sendqueue.StateTyping {
 		// The previous worker died while its child was delivering.
-		reconcileTyping(dir, rec, set)
+		if reconcileTyping(dir, rec, set) == childRefused && rec.State == sendqueue.StateFailed {
+			journalQueuedTrustPromptStop(profile, rec.SessionID)
+		}
 	}
 	for rec.State == sendqueue.StateQueued {
 		_, instances, _, err := loadSessionData(profile)
@@ -542,15 +550,24 @@ func typeQueued(profile, dir string, rec *sendqueue.Record, status, path string,
 	}
 	_ = set(func(r *sendqueue.Record) { r.ChildPID = pid })
 	code := wait()
-	applyChildResult(rec, readChildResult(result), code, true, set)
+	if applyChildResult(rec, readChildResult(result), code, true, set) == childRefused && rec.State == sendqueue.StateFailed {
+		journalQueuedTrustPromptStop(profile, rec.SessionID)
+	}
 	return true
 }
 
-// applyChildResult moves a typing record on from its child's result.
-func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code int, haveResult bool, set func(func(*sendqueue.Record)) error) {
+// applyChildResult moves a typing record on from its child's result, and
+// returns what that result says happened.
+func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code int, haveResult bool, set func(func(*sendqueue.Record)) error) childOutcome {
 	outcome, reason := childUnknown, "worker restarted mid-send and the child left no result"
 	if haveResult {
 		outcome, reason = classifyChild(result, code)
+	}
+	if outcome == childRefused && !session.IsClaudeCompatible(rec.Tool) {
+		// Codex reports its own trust dialog with the same reason, and a
+		// record that doesn't name its tool may not be Claude's: both keep
+		// retrying as before.
+		outcome = childNotSent
 	}
 	_ = set(func(r *sendqueue.Record) {
 		r.ChildPID = 0
@@ -569,17 +586,22 @@ func applyChildResult(rec *sendqueue.Record, result map[string]interface{}, code
 			}
 		case childNotSent:
 			r.State, r.Reason, r.Verdict = sendqueue.StateQueued, "retrying: "+reason, "queued"
+		case childRefused:
+			// Nothing was typed, and only a person can answer the prompt.
+			r.State, r.Reason, r.Verdict = sendqueue.StateFailed, queuedTrustPromptReason, "unknown"
 		default:
 			r.State, r.Reason, r.Verdict = sendqueue.StateTyped, "outcome unknown ("+reason+"); not retyped, watching the transcript", "unknown"
 		}
 	})
+	return outcome
 }
 
 // reconcileTyping settles a record a dead worker left in typing. The
 // child may still be running (it outlives the worker): wait for it, then
 // use its result file. Without a result the outcome is unknown and the
-// record goes to the transcript watch; it is never typed again.
-func reconcileTyping(dir string, rec *sendqueue.Record, set func(func(*sendqueue.Record)) error) {
+// record goes to the transcript watch; it is never typed again. It returns
+// what the child's result says happened.
+func reconcileTyping(dir string, rec *sendqueue.Record, set func(func(*sendqueue.Record)) error) childOutcome {
 	resultPath := sendqueue.ResultPath(dir, rec.SendID)
 	end := time.Now().Add(sendChildWaitMax())
 	for {
@@ -588,12 +610,10 @@ func reconcileTyping(dir string, rec *sendqueue.Record, set func(func(*sendqueue
 			if success, _ := result["success"].(bool); success {
 				code = 0
 			}
-			applyChildResult(rec, result, code, true, set)
-			return
+			return applyChildResult(rec, result, code, true, set)
 		}
 		if !processAlive(rec.ChildPID) || time.Now().After(end) {
-			applyChildResult(rec, nil, 0, false, set)
-			return
+			return applyChildResult(rec, nil, 0, false, set)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

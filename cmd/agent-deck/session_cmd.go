@@ -3167,6 +3167,8 @@ func handleSessionSend(profile string, args []string) {
 		fmt.Println("  for idle. send-status and delivery events upgrade the verdict when evidence arrives.")
 		fmt.Println("  The send is watched until its text lands in")
 		fmt.Println("  the transcript (state landed, landed_row_id). Retry budget 30m, then failed with a reason.")
+		fmt.Println("  A Claude send is refused at once, with nothing queued, while Claude's folder-trust prompt")
+		fmt.Println("  is open; a queued one that meets the prompt later ends failed instead of retrying.")
 		fmt.Println("  Exit 0 queued, 1 failed at once (e.g. target not running).")
 		fmt.Println("--image: Claude Code and Gemini receive @path; Codex takes images only at launch (-i), so a")
 		fmt.Println("  running Codex session exits 2, as does any other harness. Exit codes: 0 sent/queued,")
@@ -3268,6 +3270,13 @@ func handleSessionSend(profile string, args []string) {
 			if err := inst.PromptDeliveryError(); err != nil {
 				out.Error(err.Error(), ErrCodeInvalidOperation)
 				os.Exit(1)
+			}
+			// Claude takes no message while its folder-trust prompt waits for
+			// a person, so a send that would be queued there is refused now,
+			// as a plain send is, instead of retrying into the prompt. A pane
+			// that can't be confirmed or read is queued as before.
+			if session.IsClaudeCompatible(inst.Tool) && inst.Exists() && trustPromptWaiting(inst.GetTmuxSession()) {
+				refuseAtTrustPrompt(out, profile, inst.ID, inst.Title, tmux.ErrClaudeTrustPrompt, true) // exits
 			}
 			queueSend(profile, storage, inst, message, copies, out) // exits on failure
 			recordSent()
@@ -3466,18 +3475,12 @@ func handleSessionSend(profile string, args []string) {
 				acceptanceGuard.Release()
 			}
 			if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
-				extra := sendDeliveryResult{delivery: deliveryDialogBlocked, reasonCode: reasonTrustPrompt}.jsonFields()
-				extra["session_id"] = inst.ID
-				extra["session_title"] = inst.Title
-				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, err), ErrCodeDeliveryFailed, extra)
-				// A queue worker retries every few seconds. Its queue record
-				// already says why the message is waiting.
-				if !*queueWorker {
-					journalTrustPromptStop(profile, inst.ID, err)
-				}
-				os.Exit(1)
+				// A queue worker logs this once, when it ends the queued send.
+				refuseAtTrustPrompt(out, profile, inst.ID, inst.Title, err, !*queueWorker) // exits
 			}
-			out.Error(fmt.Sprintf("timeout waiting for agent: %v", err), ErrCodeInvalidOperation)
+			// Nothing was typed: a queued send tries again.
+			out.ErrorWithData(fmt.Sprintf("timeout waiting for agent: %v", err), ErrCodeInvalidOperation,
+				notReadyFields(inst, reasonReadinessTimeout))
 			os.Exit(1)
 		}
 		// Issue #966: after a restart, Claude reaches "waiting" + composer
@@ -3492,7 +3495,8 @@ func handleSessionSend(profile string, args []string) {
 				if acceptanceGuard != nil {
 					acceptanceGuard.Release()
 				}
-				out.Error(fmt.Sprintf("timeout waiting for slash-command registration: %v", err), ErrCodeInvalidOperation)
+				out.ErrorWithData(fmt.Sprintf("timeout waiting for slash-command registration: %v", err), ErrCodeInvalidOperation,
+					notReadyFields(inst, reasonSlashNotRegistered))
 				os.Exit(1)
 			}
 		}
@@ -3701,7 +3705,9 @@ func handleSessionSend(profile string, args []string) {
 		default:
 			out.ErrorWithData(fmt.Sprintf("failed to send message: %v", sendErr), ErrCodeInvalidOperation, extra)
 		}
-		recordSendEvent(profile, inst.ID, sendDetail)
+		if !childLeavesJournalToWorker(*queueWorker, sendErr) {
+			recordSendEvent(profile, inst.ID, sendDetail)
+		}
 		os.Exit(1)
 	}
 	recordSent()
@@ -4299,9 +4305,12 @@ const (
 )
 
 // notReadyFields is the --json delivery of a send that gave up waiting for its
-// session before typing anything. Stub until the fix.
+// session before typing anything.
 func notReadyFields(inst *session.Instance, reasonCode string) map[string]interface{} {
-	return map[string]interface{}{}
+	extra := sendDeliveryResult{delivery: deliveryNotReady, reasonCode: reasonCode}.jsonFields()
+	extra["session_id"] = inst.ID
+	extra["session_title"] = inst.Title
+	return extra
 }
 
 // The `wait_outcome` values `session send --wait` reports on the socket
