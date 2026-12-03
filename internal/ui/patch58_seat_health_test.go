@@ -542,18 +542,25 @@ func TestPatch58_BadgeMissingFolder(t *testing.T) {
 // The folder is scanned at most once per seatHealthScanTTL; a seat file
 // changing in between is picked up on the next scan.
 func TestPatch58_BadgeScanIsCached(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 8, 30, 0, 0, time.UTC)
+	clock := t0
+	prev := seatHealthScanNow
+	seatHealthScanNow = func() time.Time { return clock }
+	t.Cleanup(func() { seatHealthScanNow = prev })
+
 	dir := p58Dir(t, map[string]string{"claude-1": p58Record("claude-1", "claude", "")})
 	if len(seatAttention()) != 0 {
 		t.Fatal("nothing yet")
 	}
 	_ = os.WriteFile(filepath.Join(dir, "claude-2.json"),
 		[]byte(p58Record("claude-2", "claude", p58Health("claude", "signed_out", "false", false, p58Fresh))), 0o600)
+	clock = t0.Add(seatHealthScanTTL - time.Nanosecond)
 	if len(seatAttention()) != 0 {
-		t.Fatal("a new file inside the TTL must wait for the next scan")
+		t.Fatal("a new file just before the TTL must wait for the next scan")
 	}
-	resetSeatHealthScan()
+	clock = t0.Add(seatHealthScanTTL)
 	if len(seatAttention()) != 1 {
-		t.Fatal("the next scan must find it")
+		t.Fatal("the scan at the TTL must find it")
 	}
 }
 

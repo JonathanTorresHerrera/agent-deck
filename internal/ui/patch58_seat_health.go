@@ -260,6 +260,10 @@ func renderSeatHealthLine(u *seatUsage, now time.Time, line func(label, value st
 // its mtime changed.
 const seatHealthScanTTL = 5 * time.Second
 
+// seatHealthScanNow is the clock the scan's TTL runs on: real time, not
+// seatUsageNow. Tests replace it.
+var seatHealthScanNow = time.Now
+
 // seatHealthMaxFile is the largest seat file the badge scan reads.
 const seatHealthMaxFile = 1 << 20
 
@@ -282,7 +286,7 @@ func resetSeatHealthScan() {
 }
 
 // seatHealthSeats is every seat file in the folder that carries health,
-// listed at most once per seatHealthScanTTL (real time, not seatUsageNow).
+// listed at most once per seatHealthScanTTL on seatHealthScanNow.
 // A record with default_of set is an alias of another seat's login and is
 // left out, so one login is named once. A seat that only happens to be named
 // "claude" or "codex" and has its own login is counted.
@@ -290,10 +294,11 @@ func seatHealthSeats() []seatHealthSeat {
 	dir := seatUsageDir()
 	seatHealthScan.Lock()
 	defer seatHealthScan.Unlock()
-	if dir == seatHealthScan.dir && !seatHealthScan.at.IsZero() && time.Since(seatHealthScan.at) < seatHealthScanTTL {
+	now := seatHealthScanNow()
+	if dir == seatHealthScan.dir && !seatHealthScan.at.IsZero() && now.Sub(seatHealthScan.at) < seatHealthScanTTL {
 		return seatHealthScan.seats
 	}
-	seatHealthScan.dir, seatHealthScan.at, seatHealthScan.seats = dir, time.Now(), nil
+	seatHealthScan.dir, seatHealthScan.at, seatHealthScan.seats = dir, now, nil
 	if dir == "" {
 		return nil
 	}
