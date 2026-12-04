@@ -476,7 +476,7 @@ func TestSpawnPath_FakeClaudeOnlyInLocalBin(t *testing.T) {
 	require.Error(t, lookErr, "precondition: claude must not resolve on the process PATH")
 
 	inst := NewInstanceWithTool("spawn-path-localbin", t.TempDir(), "claude")
-	t.Cleanup(func() { _ = inst.Kill(); clearSpawnFailureRecord(inst.ID) })
+	t.Cleanup(func() { _ = inst.Kill(); inst.waitForFastDeathWatchers(); clearSpawnFailureRecord(inst.ID) })
 	require.NoError(t, inst.Start())
 	require.NoError(t, inst.VerifySpawned(3*time.Second), "the fake claude in ~/.local/bin must be found")
 	require.Eventually(t, func() bool {
@@ -490,7 +490,7 @@ func TestSpawnPath_FakeClaudeOnlyInLocalBin(t *testing.T) {
 	require.NoError(t, inst.Kill())
 	require.NoError(t, os.Remove(filepath.Join(localBin, "claude")))
 	missing := NewInstanceWithTool("spawn-path-nobin", t.TempDir(), "claude")
-	t.Cleanup(func() { _ = missing.Kill(); clearSpawnFailureRecord(missing.ID) })
+	t.Cleanup(func() { _ = missing.Kill(); missing.waitForFastDeathWatchers(); clearSpawnFailureRecord(missing.ID) })
 	require.NoError(t, missing.Start())
 	// VerifySpawned answers "alive" the instant the pane still exists, so
 	// wait for the watcher's record (the pane dies within a few hundred ms)
@@ -528,7 +528,7 @@ func TestSpawnPath_FakeClaudeOnlyInLocalBin(t *testing.T) {
 	ClearUserConfigCache()
 	t.Cleanup(ClearUserConfigCache)
 	viaEnv := NewInstanceWithTool("spawn-path-envfile", t.TempDir(), "claude")
-	t.Cleanup(func() { _ = viaEnv.Kill(); clearSpawnFailureRecord(viaEnv.ID) })
+	t.Cleanup(func() { _ = viaEnv.Kill(); viaEnv.waitForFastDeathWatchers(); clearSpawnFailureRecord(viaEnv.ID) })
 	require.NoError(t, viaEnv.Start())
 	rec = recordFor(viaEnv)
 	assert.Equal(t, "spawn_died_fast", rec.Reason, "no pane evidence of a missing tool: generic reason (dying output %q)", rec.DyingOutput)

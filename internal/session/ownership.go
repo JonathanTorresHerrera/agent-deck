@@ -611,11 +611,22 @@ func (i *Instance) claimOwnershipAtSpawn(command string, gen uint64, wake <-chan
 
 	// The store, the prober and the logger are all resolved HERE, in the
 	// caller, and passed by value — the same discipline watchForFastDeath
-	// follows and for the same reason. This goroutine is never joined, so it
-	// can still be running after the test that started it has finished and
-	// swapped those package variables out from under it. Reading them from the
-	// goroutine is a data race the race detector will (and did) catch.
-	go i.attributeOwnedTree(receipt, store, ownershipProber, sessionLog, gen, wake)
+	// follows and for the same reason. Production never waits for this
+	// goroutine, so it can still be running after the test that started it
+	// has finished and swapped those package variables out from under it.
+	// Reading them from the goroutine is a data race the race detector will
+	// (and did) catch.
+	//
+	// Like the fast-death watcher, it is counted in spawnWatchers, so a test
+	// can wait for it (waitForFastDeathWatchers) before its HOME is removed:
+	// every tick locks the receipt, which re-creates the receipt's directory.
+	// The Add runs here, in the caller, before the goroutine exists.
+	prober, logger := ownershipProber, sessionLog
+	i.spawnWatchers.Add(1)
+	go func() {
+		defer i.spawnWatchers.Done()
+		i.attributeOwnedTree(receipt, store, prober, logger, gen, wake)
+	}()
 }
 
 // probePanePIDForClaim reads the pane's initial pid, retrying a few times so a

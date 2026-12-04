@@ -27,7 +27,7 @@ func TestShellSession_GetsAgentDeckEnvAndIdentityFile(t *testing.T) {
 	ClearUserConfigCache()
 
 	inst := NewInstanceWithTool("parity shell", t.TempDir(), "shell")
-	t.Cleanup(func() { _ = inst.Kill() })
+	t.Cleanup(func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() })
 	require.NoError(t, inst.Start())
 
 	dump := filepath.Join(home, "env.txt")

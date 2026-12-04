@@ -93,7 +93,7 @@ func TestSSHNamedAccountActualChildStartRestart(t *testing.T) {
 			t.Setenv("AGENTDECK_ACCOUNT", "person_a")
 			inst := NewInstanceWithTool("probe-"+tool, home, tool)
 			inst.Command = tool
-			t.Cleanup(func() { inst.Kill() })
+			t.Cleanup(func() { inst.Kill(); inst.waitForFastDeathWatchers() })
 			before, _ := os.ReadFile(record)
 			if err := inst.Start(); err != nil {
 				t.Fatal(err)

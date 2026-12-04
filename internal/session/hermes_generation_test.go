@@ -174,7 +174,7 @@ func TestHermesRestartStartingHookOverridesStaleError(t *testing.T) {
 	if err := inst.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = inst.Kill() }()
+	defer func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() }()
 
 	inst.mu.Lock()
 	inst.Tool = "hermes"

@@ -481,7 +481,7 @@ func TestInstance_Start_CursorSeedsWorkspaceTrust(t *testing.T) {
 	if err := inst.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = inst.Kill() }()
+	defer func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() }()
 
 	trustPath, _, err := cursorWorkspaceTrustPath(GetCursorConfigDir(), workspace)
 	if err != nil {

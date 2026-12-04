@@ -28,7 +28,7 @@ func TestShellSession_WrapperOwnsPane_NoExportTyped(t *testing.T) {
 	// only after stty has switched the pane to raw mode, so the file's
 	// existence means the wrapper has taken the pane.
 	inst.Wrapper = "sh -c 'stty raw -echo; exec cat > " + received + "'"
-	t.Cleanup(func() { _ = inst.Kill() })
+	t.Cleanup(func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() })
 	require.NoError(t, inst.Start())
 
 	require.Eventually(t, func() bool {
