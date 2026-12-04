@@ -608,6 +608,21 @@ func TestProbeProcessAccount_AnEmptyExpectationIsUnknown(t *testing.T) {
 			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
 		}
 	})
+	// The case a blank config_dir really produces: the spawn exports the blanks
+	// and Claude got exactly them. They name no dir, so they match nothing,
+	// not even the expectation they came from.
+	t.Run("a Claude that got the blanks", func(t *testing.T) {
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith("   ")},
+		}})
+		v := ProbeProcessAccount(probeInstance(home, "blank"), 0)
+		if v.ExpectedConfigDir != "" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
+			t.Fatalf("verdict = %+v; the case needs a process that got CLAUDE_CONFIG_DIR and an expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, neither a match nor a mismatch against no dir", v)
+		}
+	})
 }
 
 func TestClassifyClaudeProcess(t *testing.T) {
