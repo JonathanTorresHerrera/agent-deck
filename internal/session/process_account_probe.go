@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -208,9 +209,9 @@ var processAccountProcFS = procFSReadable
 // processAccountSessionAlive reports whether the session's tmux session exists.
 var processAccountSessionAlive = tmuxSessionExists
 
-// processAccountPaneTree lists the processes of a tmux session's panes on the
-// server at a socket, shallowest first.
-var processAccountPaneTree = tmuxPaneProcessTreePIDs
+// processAccountPaneTree lists the processes of a tmux session's Claude pane
+// on the server at a socket, shallowest first (claudePaneProcessTreePIDs).
+var processAccountPaneTree = claudePaneProcessTreePIDs
 
 // processAccountArgv, processAccountExe and processAccountEnviron read one
 // process's argv, executable and config variables.
@@ -230,10 +231,11 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.
 // CLAUDE_CONFIG_DIR and falls back to ~/.claude; a wrapper between agent-deck
 // and Claude can change or drop the variable, and nothing else notices.
 //
-// The process is found in the pane's process tree: the outermost process that
-// is Claude itself (classifyClaudeProcess), never a wrapper, because
-// /proc/<pid>/environ is the environment a process was exec'd with and a
-// wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
+// The process is found in the process tree of the session's Claude pane, the
+// first pane of its first window (claudePaneProcessTreePIDs): the outermost
+// process that is Claude itself (classifyClaudeProcess), never a wrapper,
+// because /proc/<pid>/environ is the environment a process was exec'd with and
+// a wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
 // WSLENV are read.
 //
 // The verdict is unknown, never a failure, when there is nothing to compare or
@@ -466,10 +468,10 @@ func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
 	return !customCommand && claudeCommandForSession(title, groupPath) != "claude"
 }
 
-// findClaudeProcess reads the process tree of the panes of the tmux session ts
-// on the server at socket once, and returns the outermost Claude process with
-// the config variables of its environment. A non-empty reason says what is
-// missing; final says waiting cannot help.
+// findClaudeProcess reads the process tree of the Claude pane of the tmux
+// session ts on the server at socket once, and returns the outermost Claude
+// process with the config variables of its environment. A non-empty reason says
+// what is missing; final says waiting cannot help.
 func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
 	pids, _ := processAccountPaneTree(ts, socket)
 	if len(pids) == 0 {
@@ -621,6 +623,30 @@ func procFSReadable() bool {
 
 func tmuxSessionExists(ts *tmux.Session) bool {
 	return ts != nil && ts.Exists()
+}
+
+// claudePaneProcessTreePIDs lists the process tree of the Claude pane of the
+// tmux session ts on the server at socket: the first pane of its first window,
+// the pane a send to Claude types into (tmux.Session.PinForSend). A shell or
+// another Claude that a person runs in another window or pane of the session
+// is not the session's process.
+func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
+	if !tmuxSessionExists(ts) {
+		return nil, errors.New("process account probe: tmux session is unavailable")
+	}
+	// Bounded: see tmux.OutputBounded. The = matches the session name exactly,
+	// as tmux.Session.ProbePaneDead does, so a session that has just ended is
+	// never read as another one whose name starts with it.
+	out, err := tmux.OutputBounded(socket, "list-panes", "-t", "="+ts.Name+":^", "-F", "#{pane_pid}")
+	if err != nil {
+		return nil, fmt.Errorf("process account probe: list the Claude pane: %w", err)
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	panePIDs, paneErr := parsePositivePIDs([]byte(first), "tmux pane")
+	if len(panePIDs) == 0 {
+		return nil, paneErr
+	}
+	return paneProcessTreePIDs(panePIDs, paneErr)
 }
 
 // readProcArgv reads /proc/<pid>/cmdline. A process that rewrote its title
