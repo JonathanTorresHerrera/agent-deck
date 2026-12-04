@@ -7,6 +7,12 @@ prompt refuses it, and so does a Claude pane that tmux can't confirm. The
 command then says "started, message not sent" and exits 1 (with --json,
 "message_sent" is false).
 
+If the started Claude process runs on another account than the one the
+session was started with, the command exits 1 with PROCESS_ACCOUNT_MISMATCH,
+but the session stays running, and the initial message is not sent. To
+recover, stop the session and start it again, or switch it to the account it
+runs on (session switch-account).
+
 Options:
 
 Examples:
