@@ -15,9 +15,8 @@ import (
 
 // handleSessionAuditAccounts lists every live Claude session whose record
 // cannot name its seat (blank account) or whose exact transcript is not under
-// its recorded account (WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 item 6), and every
-// running one whose Claude process got another config dir than the one
-// agent-deck launches it with.
+// its recorded account, and every running one whose Claude process got another
+// config dir than the one agent-deck launches it with.
 //
 // Strictly read-only: the registry is opened with SQLite mode=ro and
 // query_only (no migrations, no WAL checkpoint), config is only parsed,
