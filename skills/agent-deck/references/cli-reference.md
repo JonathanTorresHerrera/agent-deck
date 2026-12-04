@@ -746,10 +746,22 @@ Claude process. Its fields are listed under
 - A stopped session has reason `not_running`, unless it is remote or
   sandboxed (reason `remote` or `sandboxed`).
 - When the dir agent-deck launches the session with, or the account dir behind
-  its worker scratch, is only blanks, there is no dir to hold the process to,
-  so the verdict is unknown with reason `no_expected_dir`. A session whose
-  recorded account has a `config_dir` of only blanks is flagged
-  `account_unconfigured` as well.
+  its worker scratch, is only blanks, there is no account dir to hold the
+  process to. A session whose recorded account has a `config_dir` of only
+  blanks is flagged `account_unconfigured`. For a Claude process the audit
+  can read, the verdict is then the first of these that applies:
+  - `windows_form_config_dir` or `wslenv_untranslated`, both flagged, for a
+    process that got a dir written the Windows way or one WSL did not
+    translate.
+  - `no_home`, not flagged, for a Claude on Linux that got no dir, when the
+    audit can't find its own home.
+  - A match, for a process that runs on exactly the dir agent-deck launched
+    it with. Blanks name no dir, so a Claude that got exactly those blanks is
+    not a match. This is the case for a process on the worker scratch itself,
+    when the account dir behind it is only blanks.
+  - `scratch_source_unknown`, flagged, for a process in the session's worker
+    scratch whose account can't be told.
+  - Unknown, with reason `no_expected_dir`, which is not flagged.
 - The three reasons for a dir the audit cannot hold the process to:
   - `scratch_source_unknown`: the process runs in the session's worker
     scratch dir, but which account's profile that scratch mirrors can't be
