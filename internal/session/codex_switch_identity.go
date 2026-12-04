@@ -16,6 +16,13 @@ import (
 // matching live thread evidence. A live pane with unknown ownership stays uncertain. Subagents,
 // exec/title threads, peer-owned IDs and copied historical files cannot bind.
 func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (string, error) {
+	return resolveCurrentCodexIdentityInHome(inst, excluded, "")
+}
+
+// Reconciliation supplies the home it pinned before this observation. A pane
+// replacement between observations must not pair the new thread with that old
+// home. Other read-only callers do not request a pinned-home comparison.
+func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool, requiredHome string) (string, error) {
 	if inst == nil || !inst.CodexRolloutIsResolvableLocally() {
 		return "", fmt.Errorf("Codex identity is not locally resolvable")
 	}
@@ -25,6 +32,9 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		if liveHome := codexProcessHomeFromPaths(inst, paths); liveHome != "" {
 			home = liveHome
 		}
+	}
+	if requiredHome != "" && canonicalDir(home) != canonicalDir(requiredHome) {
+		return "", fmt.Errorf("Codex runtime home changed during identity observation; refusing to pair thread and home")
 	}
 	cwd := canonicalDir(inst.EffectiveWorkingDir())
 	valid := func(path string) bool {
@@ -214,10 +224,17 @@ func reconcileCodexSwitchBinding(inst *Instance, storage *Storage) error {
 			return fmt.Errorf("Codex switch source was deleted from registry")
 		}
 	}
+	priorHome := inst.runtimeCodexHome
+	reconciled := false
+	defer func() {
+		if !reconciled {
+			inst.runtimeCodexHome = priorHome
+		}
+	}()
 	if home := codexProcessHome(inst); home != "" {
 		inst.runtimeCodexHome = home
 	}
-	id, err := resolveCurrentCodexIdentity(inst, excluded)
+	id, err := resolveCurrentCodexIdentityInHome(inst, excluded, inst.getCodexHomeDir())
 	if err != nil {
 		return err
 	}
@@ -230,6 +247,7 @@ func reconcileCodexSwitchBinding(inst *Instance, storage *Storage) error {
 		}
 	}
 	inst.CodexSessionID = id
+	reconciled = true
 	return nil
 }
 
@@ -287,6 +305,18 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 	}
 	head, ok := readCodexRolloutHead(expected)
 	if !ok || head.Subagent || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir())) {
+		return false
+	}
+	var conversationPaths []string
+	lockDir := codexWriterLockDir(home)
+	for _, path := range paths {
+		thread := codexOpenFileThread(path, lockDir)
+		if thread != "" && codexConversationFile(path, thread, home) {
+			conversationPaths = append(conversationPaths, path)
+		}
+	}
+	thread, ambiguous := codexThreadIdentityFromPaths(conversationPaths, home)
+	if ambiguous || thread != id {
 		return false
 	}
 	for _, path := range paths {

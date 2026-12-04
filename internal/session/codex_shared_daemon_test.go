@@ -177,11 +177,18 @@ func TestCodexSharedDaemon_RotationProbeSkipsTheDaemon(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, id, "the rotation probe read the shared daemon's descriptors as the host pane's")
 
-	// A pane's own Codex process still answers the way it always did.
+	// Two own conversations are ambiguous; descriptor order cannot choose one.
 	setProcs(false)
 	id, err = f.inst.queryCodexSessionFromHostProcFD()
+	require.ErrorContains(t, err, "multiple own conversations")
+	require.Empty(t, id)
+	require.Equal(t, host, f.inst.CodexSessionID)
+
+	// A real holder of one own conversation remains a positive control.
+	holder = holdFilesOpen(t, f.rollout(t, host))
+	id, err = f.inst.queryCodexSessionFromHostProcFD()
 	require.NoError(t, err)
-	require.Equal(t, rider, id)
+	require.Equal(t, host, id)
 }
 
 func TestCodexSharedDaemon_FreshHostRequiresOwnWriterLock(t *testing.T) {
@@ -1227,6 +1234,46 @@ func TestCodexProcessProcKindRequiresKernelImage(t *testing.T) {
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 			require.Equal(t, 1, reads)
+		})
+	}
+}
+
+func TestCodexPSValueBoundariesCannotHideDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"short_config", []string{"codex", "-c", "model = \"gpt-5.2\"", "app-server"}},
+		{"long_config", []string{"codex", "--config", "model = \"gpt-5.2\"", "--managed-daemon"}},
+		{"inline_config", []string{"codex", "--config=model = \"gpt-5.2\"", "app-server"}},
+		{"model_value", []string{"codex", "--model", "custom model", "app-server"}},
+		{"spaced_executable", []string{"/Users/First Last/bin/codex", "--config", "model = custom", "app-server"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessIntactArgvKind(tc.argv)
+			if err != nil || !codex || !shared {
+				t.Fatalf("intact daemon control = (%v, %v, %v)", codex, shared, err)
+			}
+			codex, shared, err = codexProcessPSKind(tc.argv[0], strings.Join(tc.argv, " "))
+			if err == nil || codex || shared {
+				t.Fatalf("lossy option value granted ownership: (%v, %v, %v)", codex, shared, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		argv   []string
+		shared bool
+	}{
+		{"ordinary_resume", []string{"codex", "resume", "thread", "app-server"}, false},
+		{"config_without_marker", []string{"codex", "-c", "model = custom", "resume", "thread"}, false},
+		{"package_executable", []string{"/srv/packages/app-server-daemon/bin/codex", "-c", "model = custom", "app-server"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessPSKind(tc.argv[0], strings.Join(tc.argv, " "))
+			if err != nil || !codex || shared != tc.shared {
+				t.Fatalf("unambiguous control = (%v, %v, %v), want shared=%v", codex, shared, err, tc.shared)
+			}
 		})
 	}
 }

@@ -28,14 +28,22 @@ import (
 // Prompt/data arguments never identify a daemon. Process ownership separately
 // retains uncertainty when a package path appears outside a launcher position.
 func IsCodexAppServerArgv(argv []string) bool {
+	daemon, _ := CodexAppServerArgvKind(argv)
+	return daemon
+}
+
+// CodexAppServerArgvKind also preserves uncertainty about an unsupported
+// command prefix. Callers deciding whether to trust a pane's inherited
+// environment must not turn that uncertainty into ordinary pane authority.
+func CodexAppServerArgvKind(argv []string) (daemon, uncertain bool) {
 	if len(argv) == 0 {
-		return false
+		return false, false
 	}
 	if codexDaemonPackagePath(argv[0]) {
-		return true
+		return true, false
 	}
 	if k := codexNodeScriptArgvIndex(argv); k >= 0 && codexDaemonPackagePath(argv[k]) {
-		return true
+		return true, false
 	}
 	k := codexPaneExecutableArgvIndex(argv)
 	if k < 0 {
@@ -49,10 +57,9 @@ func IsCodexAppServerArgv(argv []string) bool {
 		}
 	}
 	if k < 0 {
-		return false
+		return false, false
 	}
-	daemon, _ := codexDaemonCommandKind(argv[k+1:])
-	return daemon
+	return codexDaemonCommandKind(argv[k+1:])
 }
 
 func codexDaemonPackagePath(arg string) bool {
@@ -154,6 +161,23 @@ func ArgvFromPS(comm, args string) []string {
 		rest = strings.Join(fields[1:], " ")
 	}
 	return append([]string{comm}, strings.Fields(rest)...)
+}
+
+// ErrCodexPSArgvUncertain distinguishes lossy Codex command evidence from an
+// unrelated unreadable process. Notification routing must retain this refusal.
+var ErrCodexPSArgvUncertain = errors.New("codex process probe: uncertain ps argument boundaries")
+
+// CodexArgvFromPS preserves the ownership classifier's uncertainty when ps
+// cannot reconstruct a Codex command. It does not claim intact argv: callers
+// may only use its supported unambiguous layouts or retain this refusal.
+func CodexArgvFromPS(comm, args string) ([]string, error) {
+	if strings.TrimSpace(comm) == "" || strings.TrimSpace(args) == "" {
+		return nil, ErrCodexPSArgvUncertain
+	}
+	if _, _, err := codexProcessPSKind(comm, args); err != nil {
+		return nil, ErrCodexPSArgvUncertain
+	}
+	return ArgvFromPS(comm, args), nil
 }
 
 // codexPaneProcess is one live Codex process in a pane's tree. shared marks
@@ -302,6 +326,9 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 			}
 		}
 	}
+	if IsCodexNativeArgv(argv) && !codexDaemonPackagePath(strings.TrimSpace(comm)) && codexPSValueMayHideDaemon(argv[1:]) {
+		return false, false, errors.New("codex process probe: incomplete ps option boundaries")
+	}
 	codex, shared, err = codexProcessIntactArgvKind(argv)
 	if err != nil {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
@@ -313,6 +340,42 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
 	return codex, shared, nil
+}
+
+// A value-taking prefix option may contain spaces that ps cannot preserve.
+// A later marker might be the real daemon command after that single value,
+// even when the split value looks like a positional command. Stop at a known
+// positional command only when no earlier value has made its boundary lossy.
+func codexPSValueMayHideDaemon(args []string) bool {
+	for k := 0; k < len(args); k++ {
+		arg := args[k]
+		value := false
+		switch arg {
+		case "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+			"-a", "--ask-for-approval", "-C", "--cd", "-i", "--image", "--enable", "--disable", "--listen":
+			value = true
+		case "serve", "--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--no-alt-screen", "--search", "--oss":
+			continue
+		}
+		if option, _, ok := strings.Cut(arg, "="); ok {
+			switch option {
+			case "--config", "--model", "--profile", "--sandbox", "--ask-for-approval", "--cd", "--image", "--enable", "--disable", "--listen":
+				value = true
+			}
+		}
+		if !value {
+			return false
+		}
+		for _, tail := range args[k+1:] {
+			if tail == "app-server" || tail == "--managed-daemon" || strings.HasPrefix(tail, "--managed-daemon=") {
+				return true
+			}
+		}
+		if !strings.Contains(arg, "=") {
+			k++
+		}
+	}
+	return false
 }
 
 // codexProcessPSProbe is the actual fallback decision, with only the second

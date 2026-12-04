@@ -162,6 +162,9 @@ func TestClaudeCheckedRecoveryScopesPeerIdentityToTranscriptLocation(t *testing.
 				if err := os.MkdirAll(fx.peer.ProjectPath, 0o700); err != nil {
 					t.Fatal(err)
 				}
+				// A distinct project is a positive only when the peer actually
+				// resolves a distinct file, rather than falling back to ours.
+				writeAssistantTranscript1400(t, fx.peer.ProjectPath, fx.peer.ClaudeSessionID, "separate peer response")
 			}
 			// This UUID is assigned to a peer in a different location, while
 			// the local candidate belongs to this project's rollover namespace.

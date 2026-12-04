@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -165,47 +166,49 @@ func prepared(t *testing.T) (*scenario, native.Request, native.Request, native.R
 }
 
 func TestOriginalReceiptRecoversAfterAuthorityExpiryWithoutAnotherAnswer(t *testing.T) {
-	s, a, request, response := prepared(t)
-	original, _ := native.EncodeRequest(a)
-	later := s.now().Add(2 * time.Second)
-	s.now = func() time.Time { return later }
-	if native.AuthorityCurrent(*a.Authority, later) {
-		t.Fatal("expiry setup")
-	}
-	called := 0
-	idle := 0
-	frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
-		called++
-		raw, _ := native.EncodeRequest(*prior)
-		if !bytes.Equal(raw, original) || actual != request {
-			t.Fatal("original request changed")
+	synctest.Test(t, func(t *testing.T) {
+		s, a, request, response := prepared(t)
+		original, _ := native.EncodeRequest(a)
+		later := s.now().Add(2 * time.Second)
+		s.now = func() time.Time { return later }
+		if native.AuthorityCurrent(*a.Authority, later) {
+			t.Fatal("expiry setup")
 		}
-		deadline, ok := ctx.Deadline()
-		if !ok || deadline.After(s.end) {
-			t.Fatal("deadline widened")
+		called := 0
+		idle := 0
+		frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
+			called++
+			raw, _ := native.EncodeRequest(*prior)
+			if !bytes.Equal(raw, original) || actual != request {
+				t.Fatal("original request changed")
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok || deadline.After(s.end) {
+				t.Fatal("deadline widened")
+			}
+			if ctx.Err() != nil {
+				t.Fatal("forwarded recovery context expired")
+			}
+			return response, nil
+		}, func(digest string) error {
+			idle++
+			if digest != request.RequestSHA256 {
+				t.Fatal("idle commitment")
+			}
+			return nil
+		})
+		if err != nil || !done || len(frame) == 0 || called != 1 || idle != 1 || s.counts != (counts{Observe: 2, Answer: 1, Receipt: 1}) {
+			t.Fatal("recovery contract")
 		}
-		if ctx.Err() != nil {
-			t.Fatal("forwarded recovery context expired")
+		body, err := native.Unframe(frame)
+		if err != nil {
+			t.Fatal("frame")
 		}
-		return response, nil
-	}, func(digest string) error {
-		idle++
-		if digest != request.RequestSHA256 {
-			t.Fatal("idle commitment")
+		decoded, err := native.DecodeResponse(body, request, s.ready.Source, &a)
+		if err != nil || decoded.Receipt == nil || decoded.Receipt.RequestSHA256 != request.RequestSHA256 {
+			t.Fatal("actual codec recovery")
 		}
-		return nil
 	})
-	if err != nil || !done || len(frame) == 0 || called != 1 || idle != 1 || s.counts != (counts{Observe: 2, Answer: 1, Receipt: 1}) {
-		t.Fatal("recovery contract")
-	}
-	body, err := native.Unframe(frame)
-	if err != nil {
-		t.Fatal("frame")
-	}
-	decoded, err := native.DecodeResponse(body, request, s.ready.Source, &a)
-	if err != nil || decoded.Receipt == nil || decoded.Receipt.RequestSHA256 != request.RequestSHA256 {
-		t.Fatal("actual codec recovery")
-	}
 }
 
 func TestForbiddenOrRepeatedActionsNeverReachNative(t *testing.T) {
@@ -650,7 +653,10 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	defer func() {
 		listener.Close()
 		select {
-		case <-settled:
+		case err := <-settled:
+			if err != nil {
+				t.Error("synthetic peer completed with an error")
+			}
 		case <-time.After(6 * time.Second):
 			t.Error("synthetic peer not settled")
 		}
@@ -1368,7 +1374,14 @@ func TestOriginalBindingClockSubstitutionCannotBeHiddenByResealedHashes(t *testi
 		t.Run(kind, func(t *testing.T) {
 			b, a, r, ns := originalClockRecords(t, "100000000000", "220000000000")
 			local := time.Unix(100, 0)
-			if _, e := admitClockRecords(t, b, a, r, local, 130000000000, ns); e != nil {
+			shared := int64(130000000000)
+			if kind == "end-overflow" {
+				const maxEnd int64 = 1<<63 - 1
+				const start = maxEnd - int64(119*time.Second)
+				b, a, r, ns = originalClockRecords(t, strconv.FormatInt(start, 10), strconv.FormatInt(maxEnd, 10))
+				shared = start + int64(30*time.Second)
+			}
+			if _, e := admitClockRecords(t, b, a, r, local, shared, ns); e != nil {
 				t.Fatal("positive admission did not reach boundary")
 			}
 			switch kind {
@@ -1384,12 +1397,14 @@ func TestOriginalBindingClockSubstitutionCannotBeHiddenByResealedHashes(t *testi
 				b.ScenarioStartMonotonicNS = "9223372036854775808"
 			case "end-overflow":
 				b.ScenarioEndMonotonicNS = "9223372036854775808"
+				a.ScenarioEndMonotonicNS = b.ScenarioEndMonotonicNS
+				r.ScenarioEndMonotonicNS = b.ScenarioEndMonotonicNS
 			}
 			// Reseal every binding hash so the new clock join, not an old hash, rejects.
 			br, _ := json.Marshal(b)
 			a.BindingSHA256 = digest(br)
 			r.BindingSHA256 = a.BindingSHA256
-			if _, e := admitClockRecords(t, b, a, r, local, 130000000000, ns); e == nil {
+			if _, e := admitClockRecords(t, b, a, r, local, shared, ns); e == nil {
 				t.Fatal("substituted clock admitted")
 			}
 		})
@@ -1671,50 +1686,52 @@ func TestIndeterminateNativeReceiptDoesNotRecover(t *testing.T) {
 func TestActiveSharedEndCapsRemainingScenarioBudget(t *testing.T) {
 	for _, seconds := range []int64{3, 5, 120} {
 		t.Run(strconv.FormatInt(seconds, 10), func(t *testing.T) {
-			s, _, _ := fixture(t)
-			s.sharedEnd = s.sharedLast + seconds*int64(time.Second)
-			want := s.sharedLast + int64(5*time.Second)
-			if seconds <= 5 {
-				want = s.sharedEnd
-			}
-			if got := s.activeSharedEnd(); got != want || got > s.sharedEnd {
-				t.Fatal("active shared cutoff extended")
-			}
-			// Advance only the controlled local sample after the shared clock is
-			// read. The actual exchange must retain the earlier local deadline;
-			// a new local sample here would incorrectly add these two seconds.
-			localBefore := s.now()
-			localNow := localBefore
-			shared := s.sharedLast
-			clockCalls, forwards := 0, 0
-			s.now = func() time.Time { return localNow }
-			s.sharedClock = func() (int64, error) {
-				clockCalls++
-				if clockCalls == 2 {
-					localNow = localBefore.Add(2 * time.Second)
+			synctest.Test(t, func(t *testing.T) {
+				s, _, _ := fixture(t)
+				s.sharedEnd = s.sharedLast + seconds*int64(time.Second)
+				want := s.sharedLast + int64(5*time.Second)
+				if seconds <= 5 {
+					want = s.sharedEnd
 				}
-				return shared, nil
-			}
-			_, request, response := fixture(t)
-			wantDeadline := localBefore.Add(time.Duration(want - shared))
-			frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, _ native.Request, _ *native.Request) (native.Response, error) {
-				forwards++
-				deadline, ok := ctx.Deadline()
-				if !ok || !deadline.Equal(wantDeadline) || ctx.Err() != nil {
-					t.Fatal("shared budget renewed by a later local sample")
+				if got := s.activeSharedEnd(); got != want || got > s.sharedEnd {
+					t.Fatal("active shared cutoff extended")
 				}
-				return response, nil
-			}, nil)
-			if err != nil || done || len(frame) == 0 || forwards != 1 || clockCalls != 3 {
-				t.Fatal("in-budget delayed sample did not reach successful forwarding")
-			}
-			// The original local scenario end is also a hard cap even when its
-			// remaining duration is shorter than the shared-clock allowance.
-			s.end = localNow.Add(time.Second)
-			deadline, cutoff, err := s.activeDeadline(context.Background())
-			if err != nil || !deadline.Equal(s.end) || cutoff != want {
-				t.Fatal("original local end was widened")
-			}
+				// Advance only the controlled local sample after the shared clock is
+				// read. The actual exchange must retain the earlier local deadline;
+				// a new local sample here would incorrectly add these two seconds.
+				localBefore := s.now()
+				localNow := localBefore
+				shared := s.sharedLast
+				clockCalls, forwards := 0, 0
+				s.now = func() time.Time { return localNow }
+				s.sharedClock = func() (int64, error) {
+					clockCalls++
+					if clockCalls == 2 {
+						localNow = localBefore.Add(2 * time.Second)
+					}
+					return shared, nil
+				}
+				_, request, response := fixture(t)
+				wantDeadline := localBefore.Add(time.Duration(want - shared))
+				frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, _ native.Request, _ *native.Request) (native.Response, error) {
+					forwards++
+					deadline, ok := ctx.Deadline()
+					if !ok || !deadline.Equal(wantDeadline) || ctx.Err() != nil {
+						t.Fatal("shared budget renewed by a later local sample")
+					}
+					return response, nil
+				}, nil)
+				if err != nil || done || len(frame) == 0 || forwards != 1 || clockCalls != 3 {
+					t.Fatal("in-budget delayed sample did not reach successful forwarding")
+				}
+				// The original local scenario end is also a hard cap even when its
+				// remaining duration is shorter than the shared-clock allowance.
+				s.end = localNow.Add(time.Second)
+				deadline, cutoff, err := s.activeDeadline(context.Background())
+				if err != nil || !deadline.Equal(s.end) || cutoff != want {
+					t.Fatal("original local end was widened")
+				}
+			})
 		})
 	}
 }

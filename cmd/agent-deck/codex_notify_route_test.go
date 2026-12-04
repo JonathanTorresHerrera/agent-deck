@@ -458,6 +458,25 @@ func TestCodexNotify_UnknownSourceWithoutStoreKeepsTheOldDestination(t *testing.
 }
 
 func TestCodexNotify_UnconfirmedExecutableRequiresStoredBinding(t *testing.T) {
+	testCodexNotifyRequiresStoredBinding(t, func() ([]string, error) {
+		return []string{"/opt/bin/codex-real", "app-server"}, nil
+	})
+}
+
+func TestCodexNotify_UncertainPrefixRequiresStoredBinding(t *testing.T) {
+	testCodexNotifyRequiresStoredBinding(t, func() ([]string, error) {
+		return []string{"/opt/bin/codex", "--strict-config", "app-server"}, nil
+	})
+}
+
+func TestCodexNotify_LossyPSRequiresStoredBinding(t *testing.T) {
+	testCodexNotifyRequiresStoredBinding(t, func() ([]string, error) {
+		return codexNotifyArgvFromPS("/opt/bin/codex", "/opt/bin/codex --config model = custom app-server")
+	})
+}
+
+func testCodexNotifyRequiresStoredBinding(t *testing.T, readArgv func() ([]string, error)) {
+	t.Helper()
 	for _, mode := range []string{"unbound environment", "bound environment", "bound thread owner", "no store", "missing payload thread"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCodexRouteFixture(t, codexNotifyFromUnknown)
@@ -484,7 +503,7 @@ func TestCodexNotify_UnconfirmedExecutableRequiresStoredBinding(t *testing.T) {
 				if pid != 100 {
 					t.Fatalf("unexpected process observation: %d", pid)
 				}
-				return []string{"/opt/bin/codex-real", "app-server"}, nil
+				return readArgv()
 			}
 			codexNotifyProcs.ppid = func(int) (int, error) {
 				t.Fatal("an unconfirmed Codex source must not acquire trust from its ancestor")
@@ -545,6 +564,9 @@ func TestClassifyCodexNotifySource(t *testing.T) {
 		{"exec child", map[int][]string{100: {tui, "exec", "task"}}, nil, codexNotifyFromPane},
 		{"daemon package in prompt is data", map[int][]string{100: {tui, "Explain /srv/packages/app-server-daemon/bin/server"}}, nil, codexNotifyFromPane},
 		{"resume prompt is not daemon subcommand", map[int][]string{100: {tui, "resume", "01b0", "app-server"}}, nil, codexNotifyFromPane},
+		{"unknown prefix before daemon", map[int][]string{100: {tui, "--strict-config", "app-server"}}, nil, codexNotifyFromUnconfirmed},
+		{"unknown prefix before managed daemon", map[int][]string{100: {tui, "--strict-config", "--managed-daemon=1"}}, nil, codexNotifyFromUnconfirmed},
+		{"unknown Node prefix before daemon", map[int][]string{100: {"/usr/bin/node", "/opt/bin/codex", "--strict-config", "app-server"}}, nil, codexNotifyFromUnconfirmed},
 		{"shared daemon", map[int][]string{100: {daemonBin, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"daemon from another install", map[int][]string{100: {tui, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"renamed native daemon remains unconfirmed", map[int][]string{100: {"/opt/bin/codex-real", "app-server"}}, nil, codexNotifyFromUnconfirmed},
@@ -629,8 +651,8 @@ func TestRouteCodexNotify_PaneWithoutInteractiveRolloutCarriesNoEvidence(t *test
 }
 
 // A store that could not be read may hold the thread's owner. An unowned
-// answer is then not trusted for the env fallback, while an owner that was
-// found is still routed to.
+// answer is then not trusted for the env fallback. Even one readable owner
+// is inconclusive: another unreadable profile may contain a second owner.
 func TestRouteCodexNotify_IncompleteStoreLookup(t *testing.T) {
 	thread := routeThread()
 	restore := codexThreadLookup
@@ -639,7 +661,7 @@ func TestRouteCodexNotify_IncompleteStoreLookup(t *testing.T) {
 	codexThreadLookup = func(string, string) (session.CodexThreadLookup, error) {
 		return session.CodexThreadLookup{Incomplete: true}, nil
 	}
-	for _, source := range []codexNotifySource{codexNotifyFromUnknown, codexNotifyFromDaemon} {
+	for _, source := range []codexNotifySource{codexNotifyFromUnknown, codexNotifyFromDaemon, codexNotifyFromUnconfirmed} {
 		if route := routeCodexNotify("env-0019", thread, true, "", source, ""); route.instanceID != "" ||
 			route.reason != "session_store_incomplete" {
 			t.Fatalf("%v source, incomplete and unowned: route = %+v, want a drop that says the store was incomplete", source, route)
@@ -649,10 +671,10 @@ func TestRouteCodexNotify_IncompleteStoreLookup(t *testing.T) {
 	codexThreadLookup = func(string, string) (session.CodexThreadLookup, error) {
 		return session.CodexThreadLookup{Incomplete: true, Owners: []session.CodexThreadBinding{{InstanceID: "owner-0020", Tool: "codex"}}}, nil
 	}
-	for _, source := range []codexNotifySource{codexNotifyFromUnknown, codexNotifyFromDaemon} {
+	for _, source := range []codexNotifySource{codexNotifyFromUnknown, codexNotifyFromDaemon, codexNotifyFromUnconfirmed} {
 		route := routeCodexNotify("env-0019", thread, true, "", source, "")
-		if route.instanceID != "owner-0020" || route.evidence != session.CodexThreadEvidenceBinding {
-			t.Fatalf("%v source, incomplete with an owner: route = %+v, want the owner", source, route)
+		if route.instanceID != "" || route.evidence != "" || route.reason != "session_store_incomplete" {
+			t.Fatalf("%v source, incomplete with an owner: route = %+v, want refusal", source, route)
 		}
 	}
 }
@@ -665,5 +687,79 @@ func TestProcessArgvAndParentOfSelf(t *testing.T) {
 	ppid, err := processParentPID(os.Getpid())
 	if err != nil || ppid != os.Getppid() {
 		t.Fatalf("processParentPID(self) = %d, %v; want %d", ppid, err, os.Getppid())
+	}
+}
+
+// The lookup seam represents one readable owner plus an unreadable profile.
+// Drive the hook writer and durable reload as well as the routing decision.
+func TestCodexNotify_IncompleteOwnerCannotWriteHook(t *testing.T) {
+	for _, source := range []codexNotifySource{codexNotifyFromUnknown, codexNotifyFromDaemon, codexNotifyFromUnconfirmed} {
+		t.Run(source.String(), func(t *testing.T) {
+			f := newCodexRouteFixture(t, source)
+			thread := routeThread()
+			dir := f.project("owner")
+			const ownerID = "incomplete-owner-0042"
+			const envID = "incomplete-env-0043"
+			f.session(ownerID, dir, thread)
+			f.session(envID, dir, "")
+			restore := codexThreadLookup
+			t.Cleanup(func() { codexThreadLookup = restore })
+			incomplete := true
+			codexThreadLookup = func(threadID, inheritedID string) (session.CodexThreadLookup, error) {
+				lookup, err := restore(threadID, inheritedID)
+				lookup.Incomplete = incomplete
+				return lookup, err
+			}
+			f.notify(envID, turnComplete(thread, dir))
+			if f.record(ownerID) != nil || f.record(envID) != nil || session.ReadHookSessionAnchor(ownerID) != "" || session.ReadHookSessionAnchor(envID) != "" {
+				t.Fatal("incomplete owner lookup wrote a hook or anchor")
+			}
+			if f.reload(ownerID).CodexSessionID != thread || f.reload(envID).CodexSessionID != "" {
+				t.Fatal("incomplete lookup changed a persisted binding")
+			}
+			// The same sole owner becomes routable once every profile is read.
+			incomplete = false
+			f.notify(envID, turnComplete(thread, dir))
+			rec := f.record(ownerID)
+			if rec == nil || rec.SessionID != thread || rec.CodexThreadEvidence != session.CodexThreadEvidenceBinding || f.reload(ownerID).CodexSessionID != thread {
+				t.Fatalf("complete sole-owner control failed: %+v", rec)
+			}
+			if f.record(envID) != nil || f.reload(envID).CodexSessionID != "" {
+				t.Fatal("complete owner route contaminated the inherited environment")
+			}
+		})
+	}
+}
+
+func TestCodexNotifyPSBoundaryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		comm string
+		args string
+		want codexNotifySource
+	}{
+		{"empty_comm", "", "/opt/bin/codex resume thread", codexNotifyFromUnconfirmed},
+		{"empty_args", "/opt/bin/codex", "", codexNotifyFromUnconfirmed},
+		{"lossy_config", "/opt/bin/codex", "/opt/bin/codex --config model = custom app-server", codexNotifyFromUnconfirmed},
+		{"lossy_native_command", "/opt/bin/codex", "/opt/bin/codex app-server --listen unix://", codexNotifyFromUnconfirmed},
+		{"resume_positional_data", "/opt/bin/codex", "/opt/bin/codex resume thread app-server", codexNotifyFromPane},
+		{"package_executable", "/srv/packages/app-server-daemon/bin/server", "/srv/packages/app-server-daemon/bin/server --listen unix://", codexNotifyFromDaemon},
+		{"ordinary_unrelated", "/usr/bin/python3", "/usr/bin/python3 worker.py", codexNotifyFromUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := codexNotifyProcs
+			t.Cleanup(func() { codexNotifyProcs = previous })
+			codexNotifyProcs.parent = func() int { return 100 }
+			codexNotifyProcs.argv = func(int) ([]string, error) {
+				return codexNotifyArgvFromPS(tc.comm, tc.args)
+			}
+			codexNotifyProcs.ppid = func(int) (int, error) {
+				t.Fatal("source classification must not inherit an ancestor's authority")
+				return 0, errors.New("unexpected parent lookup")
+			}
+			if got := classifyCodexNotifySource(); got != tc.want {
+				t.Fatalf("source = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

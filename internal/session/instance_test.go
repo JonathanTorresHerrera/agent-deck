@@ -3729,9 +3729,9 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 		},
 		{name: "all successful probes with no match", script: "echo /dev/null\n"},
 		{
-			name:   "positive output is definitive despite command failure",
-			script: "echo /tmp/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl\nexit 2\n",
-			wantID: wantID,
+			name:    "command failure refuses positive output",
+			script:  "echo /tmp/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl\nexit 2\n",
+			wantErr: true,
 		},
 	}
 
@@ -5150,15 +5150,15 @@ func TestQueryCodexSessionFromHostNativeSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("a positive partial scan is still definitive", func(t *testing.T) {
+	t.Run("partial scan failure refuses a positive path", func(t *testing.T) {
 		procfdOpenVnodePaths = func(int) ([]string, error) {
 			return []string{
 				"/Users/u/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl",
 			}, os.ErrPermission
 		}
 		gotID, err := inst.queryCodexSessionFromHostNative([]int{123})
-		if err != nil || gotID != wantID {
-			t.Fatalf("got (%q, %v), want (%q, nil)", gotID, err, wantID)
+		if !errors.Is(err, os.ErrPermission) || gotID != "" {
+			t.Fatalf("got (%q, %v), want empty ID and permission error", gotID, err)
 		}
 	})
 

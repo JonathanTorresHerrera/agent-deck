@@ -74,11 +74,17 @@ func classifyCodexNotifySource() codexNotifySource {
 	pid := codexNotifyProcs.parent()
 	for hop := 0; hop < 4 && pid > 1; hop++ {
 		argv, err := codexNotifyProcs.argv(pid)
+		if errors.Is(err, session.ErrCodexPSArgvUncertain) {
+			return codexNotifyFromUnconfirmed
+		}
 		if err != nil || len(argv) == 0 {
 			return codexNotifyFromUnknown
 		}
+		daemon, uncertain := session.CodexAppServerArgvKind(argv)
 		switch {
-		case isCodexAppServerArgv(argv):
+		case uncertain:
+			return codexNotifyFromUnconfirmed
+		case daemon:
 			return codexNotifyFromDaemon
 		case isCodexArgv(argv):
 			return codexNotifyFromPane
@@ -144,7 +150,12 @@ func processArgv(pid int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return argvFromPS(string(comm), string(args)), nil
+	return codexNotifyArgvFromPS(string(comm), string(args))
+}
+
+// Preserve ps provenance before the general parent classifier sees the argv.
+func codexNotifyArgvFromPS(comm, args string) ([]string, error) {
+	return session.CodexArgvFromPS(comm, args)
 }
 
 // argvFromPS rebuilds argv from ps output (session.ArgvFromPS).
@@ -245,6 +256,10 @@ func routeCodexNotifyByBinding(envID, threadID, cwd string, envFallback bool) co
 	}
 	switch len(lookup.Owners) {
 	case 1:
+		// An unreadable profile may contain a second owner of this thread.
+		if lookup.Incomplete {
+			return codexNotifyRoute{reason: "session_store_incomplete"}
+		}
 		owner := lookup.Owners[0]
 		// A thread's cwd is the directory its session started it in. One
 		// outside every path the bound session owns means the binding itself

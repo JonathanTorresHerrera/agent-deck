@@ -3892,8 +3892,36 @@ func extractCodexSessionIDFromLsofOutput(output []byte) string {
 	return ""
 }
 
-func (i *Instance) extractAcceptedCodexSessionIDFromOutput(output []byte) string {
+// A complete probe can identify one conversation, never choose between two.
+// Repeated descriptors for the same conversation remain valid evidence.
+type codexProbeSelection struct {
+	id        string
+	ambiguous bool
+}
+
+func (p *codexProbeSelection) observe(id string) {
+	if id == "" {
+		return
+	}
+	if p.id != "" && p.id != id {
+		p.ambiguous = true
+	}
+	p.id = id
+}
+
+func (p *codexProbeSelection) result(probeErr error) (string, error) {
+	if p.ambiguous {
+		probeErr = errors.Join(probeErr, errors.New("codex process probe: multiple own conversations"))
+	}
+	if probeErr != nil {
+		return "", probeErr
+	}
+	return p.id, nil
+}
+
+func (i *Instance) acceptedCodexSessionIDFromOutput(output []byte) (string, error) {
 	seen := make(map[string]bool)
+	var selection codexProbeSelection
 	scanner := bufio.NewScanner(bytes.NewReader(output))
 	for scanner.Scan() {
 		candidateID := extractCodexSessionIDFromPath(scanner.Text())
@@ -3901,11 +3929,9 @@ func (i *Instance) extractAcceptedCodexSessionIDFromOutput(output []byte) string
 			continue
 		}
 		seen[candidateID] = true
-		if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-			return sessionID
-		}
+		selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
 	}
-	return ""
+	return selection.result(scanner.Err())
 }
 
 // codexRotationFDTargets is the per-process observation seam. The
@@ -3943,14 +3969,13 @@ func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var selection codexProbeSelection
 	for _, target := range targets {
 		if candidateID := extractCodexSessionIDFromPath(target); candidateID != "" {
-			if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-				return sessionID, nil
-			}
+			selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
 		}
 	}
-	return "", nil
+	return selection.result(nil)
 }
 
 // queryCodexSessionFromHostProcFD is the rotation probe. Only a complete scan
@@ -3961,21 +3986,16 @@ func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
 	if probeErr != nil {
 		return "", probeErr
 	}
-	var candidate string
+	var selection codexProbeSelection
 	for _, p := range procs {
 		if p.shared {
 			continue
 		}
 		sessionID, err := i.extractCodexSessionIDFromProcFD(p.pid)
 		probeErr = errors.Join(probeErr, err)
-		if candidate == "" {
-			candidate = sessionID
-		}
+		selection.observe(sessionID)
 	}
-	if probeErr != nil {
-		return "", probeErr
-	}
-	return candidate, nil
+	return selection.result(probeErr)
 }
 
 func codexProcFDProbeScript(procRoot string) string {
@@ -3983,7 +4003,7 @@ func codexProcFDProbeScript(procRoot string) string {
 	// decoding, embedded prompt newlines cannot become separate daemon flags.
 	const classify = `
 if [ "$#" -eq 0 ] || [ -z "$1" ]; then
-	printf 'incomplete\n'
+	printf 'empty\n'
 	exit 0
 fi
 # Only executable/script positions establish an owner. A package launcher
@@ -4057,6 +4077,24 @@ command -v xargs >/dev/null 2>&1 || {
 	exit 0
 }
 proc_root=%s
+# An empty cmdline is not absence unless the kernel status proves a zombie.
+# Zombie descriptors cannot belong to a live writer. Missing or malformed
+# status remains incomplete, and this check never reads that process's FDs.
+confirmed_zombie() {
+	[ -r "$1/status" ] || return 1
+	seen_state=0
+	lines=0
+	while read -r key state description; do
+		lines=$((lines + 1))
+		[ "$lines" -le 128 ] || return 1
+		if [ "$key" = State: ]; then
+			[ "$seen_state" -eq 0 ] || return 1
+			[ "$state" = Z ] && [ "$description" = '(zombie)' ] || return 1
+			seen_state=1
+		fi
+	done < "$1/status"
+	[ "$seen_state" -eq 1 ]
+}
 saw_process=0
 incomplete=0
 for p in "$proc_root"/[0-9]*; do
@@ -4075,6 +4113,10 @@ for p in "$proc_root"/[0-9]*; do
 		continue
 	fi
 	case "$classification" in
+		empty)
+			if ! confirmed_zombie "$p"; then incomplete=1; fi
+			continue
+			;;
 		shared-native|shared-node|shared-package|unrelated-node)
 			# An argv exclusion still needs a confirmed kernel image. Never
 			# inspect these descriptors, even when executable evidence fails.
@@ -4198,10 +4240,8 @@ func (i *Instance) queryCodexSessionFromDockerProcFD() (string, string, error) {
 	if bytes.Contains(out, []byte(codexProbeMissingSentinel)) {
 		return "", "readlink", errors.New("codex process probe: readlink is unavailable")
 	}
-	if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
-		return sessionID, "", nil
-	}
-	return "", "", nil
+	sessionID, probeErr := i.acceptedCodexSessionIDFromOutput(out)
+	return sessionID, "", probeErr
 }
 
 // procfdOpenVnodePaths is a test seam over procfd.OpenVnodePaths so the
@@ -4211,45 +4251,49 @@ var procfdOpenVnodePaths = procfd.OpenVnodePaths
 
 // queryCodexSessionFromHostNative probes candidate PIDs with the in-process
 // libproc FD scan (issue #1552: spawning lsof per PID on macOS walks every FD
-// and resolves every vnode path, and polling it stalled whole machines). A
-// non-nil error means the negative result is incomplete and requires fallback.
+// and resolves every vnode path, and polling it stalled whole machines). Any
+// failed scan makes the entire result incomplete and requires fallback, even
+// if a different process exposed an apparently valid rollout.
 func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
 	var probeErr error
+	var selection codexProbeSelection
 	for _, pid := range pids {
 		paths, err := procfdOpenVnodePaths(pid)
-		for _, path := range paths {
-			candidateID := extractCodexSessionIDFromPath(path)
-			if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-				return sessionID, nil
-			}
-		}
 		if err != nil {
 			if !errors.Is(err, procfd.ErrUnsupported) {
 				sessionLog.Debug("codex_procfd_probe_failed", slog.Int("pid", pid), slog.Any("error", err))
 			}
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex native probe pid %d: %w", pid, err))
+			continue
+		}
+		for _, path := range paths {
+			candidateID := extractCodexSessionIDFromPath(path)
+			selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
 		}
 	}
-	return "", probeErr
+	return selection.result(probeErr)
+}
+
+// Synthetic tests replace only the per-PID operation; the production operation
+// retains its original fixed command, arguments and timeout.
+var codexLsofLookPath = exec.LookPath
+var codexLsofOutput = func(pid int) ([]byte, error) {
+	// -n -P disables reverse-DNS host and port-name resolution (issue #1581).
+	ctx, cancel := context.WithTimeout(context.Background(), codexLsofProbeTimeout)
+	defer cancel()
+	// #nosec G204 -- "lsof" is fixed; the dynamic argument is strconv.Itoa(int).
+	return exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid)).Output()
 }
 
 func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, error) {
-	if _, err := exec.LookPath("lsof"); err != nil {
+	if _, err := codexLsofLookPath("lsof"); err != nil {
 		return "", "lsof", fmt.Errorf("codex process probe: find lsof: %w", err)
 	}
 
 	var probeErr error
+	var selection codexProbeSelection
 	for _, pid := range pids {
-		// -n -P disables reverse-DNS host and port-name resolution so a resolver
-		// that drops PTR queries cannot stall the probe (issue #1581); the
-		// context timeout bounds the call even if lsof hangs for any other reason.
-		ctx, cancel := context.WithTimeout(context.Background(), codexLsofProbeTimeout)
-		// #nosec G204 -- "lsof" is a fixed binary; only dynamic arg is strconv.Itoa(int).
-		out, err := exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid)).Output()
-		cancel()
-		if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
-			return sessionID, "", nil
-		}
+		out, err := codexLsofOutput(pid)
 		if err != nil {
 			var execErr *exec.Error
 			if errors.As(err, &execErr) && execErr.Err == exec.ErrNotFound {
@@ -4259,9 +4303,12 @@ func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, er
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: lsof pid %d: %w", pid, err))
 			continue
 		}
+		sessionID, scanErr := i.acceptedCodexSessionIDFromOutput(out)
+		probeErr = errors.Join(probeErr, scanErr)
+		selection.observe(sessionID)
 	}
-
-	return "", "", probeErr
+	sessionID, err := selection.result(probeErr)
+	return sessionID, "", err
 }
 
 // queryCodexSessionFromProcessFiles inspects live Codex processes and returns
@@ -4296,17 +4343,17 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 			candidates = append(candidates, p.pid)
 		}
 	}
-	if sessionID, nativeErr := i.queryCodexSessionFromHostNative(candidates); sessionID != "" {
+	sessionID, nativeErr := i.queryCodexSessionFromHostNative(candidates)
+	if nativeErr == nil {
 		return sessionID, "", nil
-	} else if nativeErr == nil && candidateErr == nil {
-		return "", "", nil
 	}
 
 	sessionID, missingDep, lsofErr := i.queryCodexSessionFromHostLsof(candidates)
-	if sessionID != "" {
-		return sessionID, "", nil
+	if lsofErr != nil {
+		return "", missingDep, errors.Join(nativeErr, lsofErr)
 	}
-	return "", missingDep, errors.Join(candidateErr, lsofErr)
+	// A complete compatibility scan may supersede an unsupported native scan.
+	return sessionID, "", nil
 }
 
 // ConsumeCodexRestartWarning returns and clears any pending Codex restart warning.
@@ -8591,16 +8638,11 @@ func (i *Instance) claudeResponseCandidateBelongsToPeer(candidate string, peers 
 	if len(peers) == 0 || candidate == "" || candidate == i.ClaudeSessionID {
 		return false
 	}
-	mine := i.claudeTranscriptDir()
-	for _, peer := range peers {
-		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) || !IsClaudeCompatible(peer.Tool) {
-			continue
-		}
-		if peer.ClaudeSessionID == candidate && peer.claudeTranscriptDir() == mine {
-			return true
-		}
-	}
-	return false
+	// A peer whose project moved may resolve this very file through the UUID
+	// fallback. Distinct expected project directories do not prove distinct
+	// transcripts; compare the candidate with the peer's actual resolved file.
+	path := filepath.Join(i.claudeTranscriptDir(), candidate+".jsonl")
+	return i.claudeResponsePathBelongsToPeer(candidate, path, peers)
 }
 
 // Own-pane recovery uses resolveClaudeTranscriptPath, whose UUID fallback can
