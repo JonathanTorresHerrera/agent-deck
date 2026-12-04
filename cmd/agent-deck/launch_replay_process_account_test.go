@@ -18,8 +18,9 @@ import (
 )
 
 // The keyed replay helper process of runKeyedReplay reads the verdict its probe
-// gives (mismatch, env or unknown) and the launch arguments (joined by \x1f)
-// from these variables.
+// gives (mismatch, env or unknown, or lockcheck: unknown, after a check of the
+// profile's registration lock) and the launch arguments (joined by \x1f) from
+// these variables.
 const (
 	keyedReplayVerdictEnv = "AGENT_DECK_KEYED_REPLAY_PA_VERDICT"
 	keyedReplayArgsEnv    = "AGENT_DECK_KEYED_REPLAY_PA_ARGS"
@@ -79,23 +80,57 @@ func keyedReplayVerdict(home, kind string) session.ProcessAccountVerdict {
 
 // TestKeyedReplayProcessAccountHelperProcess is the launch of runKeyedReplay.
 // Its probe prints each session it looks at and gives the keyedReplayVerdict
-// the test asked for.
+// the test asked for. A lockcheck probe first prints whether the profile's
+// registration lock is free during the look (printRegistrationLockDuringLook),
+// then gives the unknown verdict.
 func TestKeyedReplayProcessAccountHelperProcess(t *testing.T) {
 	kind := os.Getenv(keyedReplayVerdictEnv)
 	if kind == "" {
 		return
 	}
-	if kind != "mismatch" && kind != "env" && kind != "unknown" {
+	if kind != "mismatch" && kind != "env" && kind != "unknown" && kind != "lockcheck" {
 		t.Fatalf("unknown verdict %q", kind)
 	}
 	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	lockcheck := kind == "lockcheck"
+	if lockcheck {
+		kind = "unknown"
+	}
 	v := keyedReplayVerdict(os.Getenv("HOME"), kind)
 	restore := session.SetProcessAccountProbeForTest(func(inst *session.Instance, wait time.Duration) session.ProcessAccountVerdict {
 		fmt.Fprintf(os.Stderr, "probed %s wait=%s\n", inst.ID, wait)
+		if lockcheck {
+			printRegistrationLockDuringLook("ch_support_test")
+		}
 		return v
 	})
 	defer restore()
 	handleLaunch("ch_support_test", strings.Split(os.Getenv(keyedReplayArgsEnv), "\x1f"))
+}
+
+// printRegistrationLockDuringLook prints whether profile's registration lock,
+// which every add, launch and rename in the profile waits for, can be taken
+// from another goroutine within 2s. That goroutine drops the lock as soon as
+// it has it, even after the 2s.
+func printRegistrationLockDuringLook(profile string) {
+	taken := make(chan error, 1)
+	go func() {
+		lock, err := session.AcquireRegistrationLock(profile)
+		if err == nil {
+			lock.Release()
+		}
+		taken <- err
+	}()
+	select {
+	case err := <-taken:
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "registration lock error: %v\n", err)
+			return
+		}
+		fmt.Fprintln(os.Stderr, "registration lock free during the look")
+	case <-time.After(2 * time.Second):
+		fmt.Fprintln(os.Stderr, "registration lock held during the look")
+	}
 }
 
 // keyedReplayWantText is the error that a keyed replay reports when the look
@@ -246,5 +281,24 @@ func TestLaunchIdempotencyKeyReplayOfAHeldMessageWithoutAKnownMismatchFailsDeliv
 				t.Errorf("rows = %d, want 1 (no twin)", n)
 			}
 		})
+	}
+}
+
+// A retry looks at its session's process only after it has found the
+// session's row, and nothing it does after the look writes to the profile's
+// sessions. So it must not hold the profile's registration lock across the
+// look: every add, launch and rename in the profile waits for that lock with
+// no time limit, and a look that hangs would hold all of them.
+func TestLaunchIdempotencyKeyReplayLooksWithoutTheRegistrationLock(t *testing.T) {
+	home, inst, _ := savedKeyedLaunch(t)
+	out, stderr, exit := runKeyedReplay(t, home, "lockcheck", keyedRetryWithoutMessage(inst))
+	if exit != 0 || out["success"] != true || out["replayed"] != true {
+		t.Fatalf("exit %d, output %v; want a successful replay\nstderr: %s", exit, out, stderr)
+	}
+	if strings.Contains(stderr, "registration lock held during the look") {
+		t.Fatalf("the replay looked at the session's process while holding the profile's registration lock:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "registration lock free during the look") {
+		t.Fatalf("the look did not find the profile's registration lock free:\n%s", stderr)
 	}
 }
