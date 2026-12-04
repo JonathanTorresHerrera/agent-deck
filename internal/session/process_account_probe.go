@@ -153,20 +153,20 @@ func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
 
 // ProcessAccountUnverified reports a running session whose Claude process's
 // config dir could not be verified. Either the probe could not read the pane,
-// the Claude process or that process's environment, or the process got a dir
-// the probe cannot hold it to from here: a worker scratch whose account cannot
-// be told, a dir handed to a Windows Claude untranslated, one written the
-// Windows way, or a relative one. Every other unknown is by design (nothing to
-// compare, or no way to compare from here), and a compared verdict is never
-// unverified. Observers pass the verdict they may state
-// (ObservedProcessAccount), so the account audit and the TUI flag the same
-// sessions.
+// the Claude process or that process's environment, no look at the pane
+// returned in time, or the process got a dir the probe cannot hold it to from
+// here: a worker scratch whose account cannot be told, a dir handed to a
+// Windows Claude untranslated, one written the Windows way, or a relative one.
+// Every other unknown is by design (nothing to compare, or no way to compare
+// from here), and a compared verdict is never unverified. Observers pass the
+// verdict they may state (ObservedProcessAccount), so the account audit and
+// the TUI flag the same sessions.
 func ProcessAccountUnverified(v ProcessAccountVerdict) bool {
 	if v.Known {
 		return false
 	}
 	switch v.Reason {
-	case ProcessAccountNoPane, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
+	case ProcessAccountNoPane, ProcessAccountLookTimedOut, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
 		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir,
 		ProcessAccountRelativeConfigDir:
 		return true
@@ -358,7 +358,8 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[
 // once. Each look runs on a goroutine of its own and is given up as unknown at
 // the end of the wait, or processAccountLookFloor after it started if that is
 // later (lookForClaude), so the probe returns within about wait plus that
-// floor even when ps, pgrep, a read of /proc or a passwd lookup hangs. It
+// floor even when ps, pgrep, a read of /proc or a passwd lookup hangs: for
+// what an earlier look of the probe found, or ProcessAccountLookTimedOut. It
 // reads tmux, /proc and the passwd database and changes nothing; the only
 // process it may stop is a ps or pgrep of its own that outlives its look.
 //
@@ -481,12 +482,15 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 		look, result := lookForClaude(sys, p.tmuxSession, p.tmuxSocket, by)
 		switch result {
 		case lookAbandoned:
-			// Unknown, for what the last look that returned found.
-			v.Reason = cmp.Or(lastReason, ProcessAccountNoPane)
+			// Unknown, for what the last look that returned found, or, with
+			// none returned yet, for the look that timed out: the pane may
+			// exist, so it is not reported as one that could not be read.
+			v.Reason = cmp.Or(lastReason, ProcessAccountLookTimedOut)
 			return v
 		case lookBusy:
-			// As if this look had found what the last one did, or nothing yet.
-			look = claudeLook{pid: v.PID, reason: cmp.Or(lastReason, ProcessAccountNoPane)}
+			// As if this look had found what the last one did, or had timed
+			// out.
+			look = claudeLook{pid: v.PID, reason: cmp.Or(lastReason, ProcessAccountLookTimedOut)}
 		}
 		v.PID = look.pid
 		if look.reason == "" {
