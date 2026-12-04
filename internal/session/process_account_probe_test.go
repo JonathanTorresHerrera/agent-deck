@@ -594,6 +594,20 @@ func TestProbeProcessAccount_AnEmptyExpectationIsUnknown(t *testing.T) {
 			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no account dir", v)
 		}
 	})
+	// A Windows Claude that WSLENV gave no config dir runs on its Windows
+	// default, which is a mismatch against a real dir but not against none.
+	t.Run("a Windows Claude that got no config dir", func(t *testing.T) {
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"/init", "/mnt/c/Users/u/.local/bin/claude.exe"}, exe: "/init", env: &processClaudeEnv{WSLENV: "AGENTDECK_INSTANCE_ID"}},
+		}})
+		v := ProbeProcessAccount(probeInstance(home, "blank"), 0)
+		if v.ExpectedConfigDir != "" || v.EffectiveSource != ProcessAccountEffectiveWindowsDefault {
+			t.Fatalf("verdict = %+v; the case needs a Windows process on its own default and an expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
+		}
+	})
 }
 
 func TestClassifyClaudeProcess(t *testing.T) {
