@@ -107,9 +107,9 @@ func crossHarnessPlanNamesAccount(plan *FreshTargetLaunchPlan) bool {
 
 // ProcessAccount returns the verdict of the account check after the last spawn
 // this Instance made through Start, StartWithMessage or a restart, or nil when
-// there is none: no check yet, or a later start or restart that replaced the
-// process without one. A start or restart refused or failed before it spawned
-// replaced nothing, so the verdict stays. It is kept in memory only.
+// there is none: no check yet, a later spawn without one, or a restart that
+// stopped the old process, even if its own spawn then failed. A call refused
+// or failed before it stopped or spawned anything leaves it. In memory only.
 func (i *Instance) ProcessAccount() *ProcessAccountVerdict {
 	return i.processAccount.Load()
 }
