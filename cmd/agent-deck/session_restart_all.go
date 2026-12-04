@@ -41,6 +41,16 @@ func restartAllSessionsJSONPayload(total int, sweepResult session.BootSweepResul
 	}
 }
 
+// withProcessAccountMismatches counts n restarts whose new Claude process runs
+// on another account as failed, not restarted, as core's restart --all does.
+// The sweep booted and judged them like any restart, and they are left
+// running; only their rows fail.
+func withProcessAccountMismatches(sweepResult session.BootSweepResult, n int) session.BootSweepResult {
+	sweepResult.Booted -= n
+	sweepResult.Failed += n
+	return sweepResult
+}
+
 func restartAllSessionsExitCode(sweepResult session.BootSweepResult) int {
 	if sweepResult.Failed > 0 || sweepResult.Tripped {
 		return 1

@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asheshgoplani/agent-deck/internal/clipboard"
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/jujutsu"
@@ -1000,6 +1001,7 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 	// inside the sweep where a slow health volume would delay every remaining
 	// session's restart (same reasoning as handleSessionStop).
 	restarted := make([]string, 0, len(active))
+	mismatched := 0
 
 	sweep := newRestartAllSweep()
 	sweepResult := sweep.Run(active, func(inst *session.Instance) error {
@@ -1048,6 +1050,23 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 			inst.PostStartSync(3 * time.Second)
 		}
 
+		// The restart itself succeeded, but its new Claude process may run on
+		// another account. That row fails with the single restart's text and
+		// code, and the session is left running. It is still a boot of the
+		// sweep, judged for auth like any other, so nil is returned to the
+		// sweep.
+		if mismatch := inst.ProcessAccountMismatch(); mismatch != nil {
+			errMsg := core.ProcessAccountMismatchText("restart", inst.ID, inst.Title, mismatch)
+			if !out.jsonMode {
+				fmt.Fprintf(os.Stderr, "  Error: %s\n", errMsg)
+			}
+			result["success"] = false
+			result["error"] = errMsg
+			result["code"] = ErrCodeProcessAccountMismatch
+			mismatched++
+			return nil
+		}
+
 		result["success"] = true
 		if warning != "" {
 			result["warning"] = warning
@@ -1058,6 +1077,7 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 		}
 		return nil
 	})
+	sweepResult = withProcessAccountMismatches(sweepResult, mismatched)
 
 	ordered := restartAllSessionRecords(results, sweepResult.Attempts)
 	for _, attempt := range sweepResult.Attempts {
