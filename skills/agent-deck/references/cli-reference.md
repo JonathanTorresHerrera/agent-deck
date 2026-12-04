@@ -288,10 +288,10 @@ agent-deck compares the config dir that process really got with the one it
 launched it with (for a session on an account, that account's dir). It reads
 the environment the process started with (`/proc/<pid>/environ`, on Linux and
 WSL): `CLAUDE_CONFIG_DIR`, or Claude's default `~/.claude` when that is unset.
-A wrapper between agent-deck and Claude, such as a `claude` script or alias
-that sets or drops `CLAUDE_CONFIG_DIR`, can make the two differ. The process
-is looked for in the session's Claude pane, the first pane of its first
-window, for up to 3 seconds.
+A wrapper between agent-deck and Claude, such as a `claude` wrapper script on
+`PATH` that sets or drops `CLAUDE_CONFIG_DIR`, can make the two differ. The
+process is looked for in the session's Claude pane, the first pane of its
+first window, for up to 3 seconds.
 
 On a definite mismatch the command fails, and nothing is undone:
 
@@ -333,8 +333,9 @@ session s-0001 ("api") started and is running on /srv/claude/personal (account p
 
 `launch` keeps its usual fields as well. With `--json=envelope` (`session start`,
 `session restart`), the code is the same and `error.data` holds `id`, `title`,
-`tmux`, `claude_session_id`, `account`, `verb`, `started`, `running`,
-`process_account` and, with `-m`, `message_sent`, `delivery` and `reason_code`.
+`verb`, `started`, `running` and `process_account`; `tmux`, `claude_session_id`
+and `account` when they are set; and, with `-m`, `message_sent`, `delivery` and
+`reason_code`.
 
 A verdict that could not compare never fails a command. That covers no Claude
 process within the 3 seconds, no `/proc` (macOS), a remote or sandboxed
@@ -717,8 +718,8 @@ A read-only audit of every live (non-archived) Claude session in the profile.
 It opens the registry read-only, lists transcript dirs without reading any
 transcript, and only looks at running processes (tmux, `/proc`). It lists the
 flagged sessions, or every session with `--all`. It exits 0 whether or not it
-flags anything, and 1 when the registry can't be opened, `config.toml` can't
-be parsed or the `--log` file can't be written.
+flags anything, and 1 when the registry can't be read, `config.toml` can't be
+parsed or the `--log` file can't be written.
 
 | Issue | Meaning |
 |-------|---------|
@@ -742,18 +743,19 @@ Claude process. Its fields are listed under
 - The audit runs in a process of its own. Where the dir it expects comes from
   its own `CLAUDE_CONFIG_DIR`, that says nothing about what the session was
   started with, so the verdict is unknown with reason `expected_from_env`.
-- A stopped session has reason `not_running`.
+- A stopped session has reason `not_running`, unless it is remote or
+  sandboxed (reason `remote` or `sandboxed`).
 - Only the three reasons in the table above are flagged. Every other unknown
   reason (such as `expected_from_env`, `not_running`, `ambient`,
   `alias_command`, `remote` or `sandboxed`) is reported in
   `process_account.reason` and adds no issue.
 
-The text output adds a `process:` line for each running session. `--json`
-prints `profile`, `checked` (the sessions audited), `flagged` and `sessions`
-(the rows listed: `id`, `title`, `group`, `path`, `account`, `issues`,
-`process_account`, and, when set, `account_config_dir`, `claude_session_id`,
-`ambient_config_dir`, `ambient_source`, `transcript`, `found_under` and
-`detail`).
+In the text output, each listed session gets a `process:` line with the verdict
+in one line, unless its reason is `not_running`. `--json` prints `profile`,
+`checked` (the sessions audited), `flagged` and `sessions` (the rows listed:
+`id`, `title`, `group`, `path`, `account`, `issues`, `process_account`, and,
+when set, `account_config_dir`, `claude_session_id`, `ambient_config_dir`,
+`ambient_source`, `transcript`, `found_under` and `detail`).
 
 `--log <path>` appends one JSON line per audited session, flagged or not, to
 `<path>`, which is created with mode 0600 if missing. Each line is a single
