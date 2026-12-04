@@ -59,6 +59,11 @@ const (
 	// backslashes). Claude on Linux reads it as a relative path, and which dir
 	// a Windows process makes of it cannot be told from here.
 	ProcessAccountWindowsFormConfigDir = "windows_form_config_dir"
+	// ProcessAccountRelativeConfigDir: the process got a relative
+	// CLAUDE_CONFIG_DIR other than the dir it was launched with, or the dir it
+	// is held to is relative. Claude reads a relative dir from its own working
+	// directory, which the probe does not read, so the two cannot be compared.
+	ProcessAccountRelativeConfigDir = "relative_config_dir"
 	// ProcessAccountNoExpectedDir: the dir agent-deck launches the session
 	// with, or the account dir behind its worker scratch, cleans to nothing
 	// (a config dir of only blanks), so there is no dir to hold the process
@@ -133,18 +138,20 @@ func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
 // config dir could not be verified. Either the probe could not read the pane,
 // the Claude process or that process's environment, or the process got a dir
 // the probe cannot hold it to from here: a worker scratch whose account cannot
-// be told, a dir handed to a Windows Claude untranslated, or one written the
-// Windows way. Every other unknown is by design (nothing to compare, or no way
-// to compare from here), and a compared verdict is never unverified. Observers
-// pass the verdict they may state (ObservedProcessAccount), so the account
-// audit and the TUI flag the same sessions.
+// be told, a dir handed to a Windows Claude untranslated, one written the
+// Windows way, or a relative one. Every other unknown is by design (nothing to
+// compare, or no way to compare from here), and a compared verdict is never
+// unverified. Observers pass the verdict they may state
+// (ObservedProcessAccount), so the account audit and the TUI flag the same
+// sessions.
 func ProcessAccountUnverified(v ProcessAccountVerdict) bool {
 	if v.Known {
 		return false
 	}
 	switch v.Reason {
 	case ProcessAccountNoPane, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
-		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir:
+		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir,
+		ProcessAccountRelativeConfigDir:
 		return true
 	}
 	return false
@@ -398,7 +405,9 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 // scratch it was launched with: a scratch path names no account, and the
 // record can resolve elsewhere after the scratch was built. Any other dir is
 // its own account dir. An empty expected account dir names no dir, so it never
-// proves a match or a mismatch: the verdict is then unknown.
+// proves a match or a mismatch: the verdict is then unknown. Neither does a
+// relative dir, which Claude reads from its own working directory: only the
+// very dir the process was launched with matches it (sameDirAsWritten).
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
 	// trims nothing, so neither does this. It is only cleaned below.
@@ -447,16 +456,28 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 	effectiveAccountDir, sourceKnown, inScratch := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
-	case !inScratch && v.ExpectedConfigDir != "" && sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
+	case !inScratch && v.ExpectedConfigDir != "" && sameDirAsWritten(v.EffectiveConfigDir, v.ExpectedConfigDir):
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
 	case expectedAccountDir == "":
 		v.Reason = ProcessAccountNoExpectedDir
+	case !filepath.IsAbs(effectiveAccountDir) || !filepath.IsAbs(expectedAccountDir):
+		v.Reason = ProcessAccountRelativeConfigDir
 	default:
 		v.Known = true
 		v.Match = sameConfigDir(effectiveAccountDir, expectedAccountDir)
 	}
+}
+
+// sameDirAsWritten is sameConfigDir for dirs that may be relative. A relative
+// dir names a dir under the working directory of the process that reads it,
+// not the probe's, so it is the same dir only as the same cleaned string.
+func sameDirAsWritten(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return filepath.IsAbs(a) && filepath.IsAbs(b) && sameConfigDir(a, b)
 }
 
 // scratchAccountDir maps a config dir inside the worker scratch of the session
@@ -465,9 +486,11 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 // dir. A scratch of another session is not mapped: a process running there
 // runs in the wrong place whatever it mirrors. sourceKnown is false for a
 // scratch whose source cannot be told. inScratch reports that dir is in this
-// session's scratch, where only the source can prove an account.
+// session's scratch, where only the source can prove an account. A relative
+// dir is never taken for the scratch: it is not read from the probe's working
+// directory.
 func scratchAccountDir(id, dir string) (accountDir string, sourceKnown, inScratch bool) {
-	if !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
+	if !filepath.IsAbs(dir) || !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
 		return dir, true, false
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, scratchSourceMarker)); err == nil {
