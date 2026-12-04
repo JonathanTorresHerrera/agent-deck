@@ -8,9 +8,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // After a spawn on the public start and restart paths, agent-deck asks the new
@@ -328,12 +331,64 @@ func TestProcessAccountSpawn_AFailedStartProbesNothing(t *testing.T) {
 	}
 }
 
+// A start or restart refused before it spawns replaces no process, so the
+// verdict kept for the process that runs stays. The refusals are those of
+// spawn_refusal_review_test.go, with its fixtures: the resume-source
+// reconcile finds diverged copies, or a restart with an install pending will
+// not kill a pane that may still run. The bodies are called directly, with a
+// spawn lock that is always free.
+func TestProcessAccountSpawn_ARefusedSpawnKeepsTheVerdict(t *testing.T) {
+	refusedStart := func(t *testing.T, f *crsFixture) {
+		refusalPaneMayStillRun(t, false)
+		f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+		refusalDivergedCopies(t, f)
+	}
+	restart := func(i *Instance, before uint64) error { return i.restartSpawnLocked(nil, before) }
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *crsFixture)
+		call  func(*Instance, uint64) error
+	}{
+		{"a start its reconcile refuses", refusedStart, (*Instance).startSpawnLocked},
+		{"a start with a message its reconcile refuses", refusedStart,
+			func(i *Instance, before uint64) error { return i.startWithMessageSpawnLocked("x", before, true) }},
+		{"a restart its reconcile refuses", refusalDivergedCopies, restart},
+		{"a restart refused while the pane may still run", func(t *testing.T, f *crsFixture) {
+			refusalNoOwnershipProbes(t)
+			refusalPaneMayStillRun(t, true)
+			f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+			crsWrite(t, f.path("acct-a"), crsConv("u1", "u2"))
+			crsWrite(t, f.path("acct-c"), crsConv("u1", "u2", "u3", "u4"))
+		}, restart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCRSFixture(t)
+			refusalSpawnLock(t)
+			tc.setup(t, f)
+			kept := spawnMismatchVerdict("/srv/claude/work", "/srv/claude/personal")
+			f.inst.processAccount.Store(&kept)
+			before := spawnGenerationSnapshot(f.inst.ID)
+
+			if err := tc.call(f.inst, before); err == nil {
+				t.Fatal("the call was not refused")
+			}
+			if spawnGenerationSnapshot(f.inst.ID) != before {
+				t.Fatal("the refused call recorded a spawn")
+			}
+			if got := f.inst.ProcessAccount(); got == nil || !reflect.DeepEqual(*got, kept) {
+				t.Fatalf("ProcessAccount() = %+v; want the kept verdict %+v: a refused call replaced no process", got, kept)
+			}
+		})
+	}
+}
+
 // A cross-harness switch starts its Claude target from an immutable plan
 // (InstanceCrossHarnessLifecycle.StartTarget). A target bound to an account
 // gets that account's dir from the plan, the dir the check expects, so it is
 // checked like any start and a mismatch is only recorded: StartTarget still
 // returns nil. A target with no account gets no dir the check could hold its
-// process to, so it is not checked.
+// process to, so it is not checked, and the verdict kept for the process its
+// start replaced is dropped all the same.
 func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -347,6 +402,8 @@ func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.
 			inst, work, personal := processAccountSpawnFixture(t, standInThatStaysUp)
 			inst.Account = tc.account
 			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
+			stale := spawnMatchVerdict(work) // kept for a process before this start
+			inst.processAccount.Store(&stale)
 
 			if err := (InstanceCrossHarnessLifecycle{}).StartTarget(context.Background(), inst, crossHarnessTargetPlan(t, inst, work)); err != nil {
 				t.Fatalf("StartTarget = %v; a mismatch must not fail a target start", err)
@@ -357,7 +414,7 @@ func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.
 			}
 			if tc.probes == 0 {
 				if v := inst.ProcessAccount(); v != nil {
-					t.Fatalf("ProcessAccount() = %+v; a target with no account is not checked", v)
+					t.Fatalf("ProcessAccount() = %+v; want none: the start replaced the process that verdict was for, and a target with no account is not checked", v)
 				}
 				return
 			}
