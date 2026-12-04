@@ -84,6 +84,12 @@ func TestProcessAccountLine(t *testing.T) {
 		{"no pane", unknown(session.ProcessAccountNoPane), "not verified (pane not readable)", processAccountToneDim, true},
 		{"no Claude process", unknown(session.ProcessAccountNoClaudeProcess), "not verified (no Claude process found)", processAccountToneDim, true},
 		{"environment unreadable", unknown(session.ProcessAccountEnvironUnreadable), "not verified (process environment unreadable)", processAccountToneDim, true},
+		{"worker scratch's account unknown", unknown(session.ProcessAccountScratchSourceUnknown),
+			"not verified (worker scratch's account unknown)", processAccountToneDim, true},
+		{"config dir passed to Windows untranslated", unknown(session.ProcessAccountWSLENVUntranslated),
+			"not verified (config dir passed to Windows untranslated)", processAccountToneDim, true},
+		{"config dir written the Windows way", unknown(session.ProcessAccountWindowsFormConfigDir),
+			"not verified (config dir written the Windows way)", processAccountToneDim, true},
 		{"not running", unknown(session.ProcessAccountNotRunning), "", processAccountToneNormal, false},
 		{"ambient", unknown(session.ProcessAccountAmbient), "", processAccountToneNormal, false},
 		{"a reason added later", unknown("some_new_reason"), "", processAccountToneNormal, false},
@@ -108,6 +114,14 @@ func TestProcessAccountLine(t *testing.T) {
 				t.Fatalf("processAccountLine = (%q, %d, %v), want (%q, %d, %v)", text, tone, show, tc.text, tc.tone, tc.show)
 			}
 		})
+	}
+}
+
+// A reason session.ProcessAccountUnverified gains later, before the line has
+// wording for it, still shows: as itself.
+func TestProcessAccountUnverifiedText_NamesAReasonWithoutWording(t *testing.T) {
+	if got, want := processAccountUnverifiedText("some_new_reason"), "not verified (some_new_reason)"; got != want {
+		t.Fatalf("processAccountUnverifiedText = %q, want %q", got, want)
 	}
 }
 

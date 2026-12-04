@@ -93,6 +93,12 @@ func processAccountLine(v session.ProcessAccountVerdict) (text string, tone proc
 		processAccountToneWarn, true
 }
 
+// processAccountUnverifiedText is the Process line for a process the probe
+// could not verify. A stub for now.
+func processAccountUnverifiedText(reason string) string {
+	return ""
+}
+
 // processAccountName names one side of a verdict: its configured accounts, or
 // else the base name of its config dir.
 func processAccountName(accounts []string, dir string) string {
