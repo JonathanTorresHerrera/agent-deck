@@ -149,6 +149,8 @@ jobs:
             internal/session/codex_probe_completeness_test.go \
             internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
             internal/session/codex_switch_identity_test.go \
+            internal/session/account_switch_test.go internal/session/harness_switch_failure_test.go \
+            internal/session/codex_status_pass_regression_test.go \
             internal/session/harness_switch.go internal/session/codex_switch_reconcile_home_test.go \
             internal/session/codex_live_rollout_test.go \
             internal/session/instance.go internal/session/codex_docker_daemon_probe_test.go \

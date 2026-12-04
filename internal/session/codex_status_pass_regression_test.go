@@ -16,6 +16,9 @@ import (
 func statusPassFixture(t *testing.T, n int) (string, string) {
 	t.Helper()
 	resetCodexOwnershipCache(t)
+	// These tests exercise cold bootstrap's peer scan, not real process
+	// discovery. A fake pane PID of 1 does not fake Linux /proc/1/exe.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	dir := t.TempDir()
 	t.Setenv("CODEX_HOME", dir)
 	t.Setenv("STATUS_FIXTURE", dir)
@@ -197,6 +200,47 @@ func TestStatusPassSweepPinsOwnershipBeyondTTL(t *testing.T) {
 	t.Logf("12 production UpdateStatus calls across TTL: scans=%d environment reads=%d elapsed=%s", scans, peers, time.Since(start))
 	if scans != 1 || peers != 12 {
 		t.Fatalf("ownership sweep scans=%d environment reads=%d, want 1 and 12", scans, peers)
+	}
+}
+
+func TestStatusPassIncompleteProcessEvidenceDoesNotScanPeers(t *testing.T) {
+	_, log := statusPassFixture(t, 2)
+	inst := passInstance(0, "")
+	previous := codexPaneProcessPIDs
+	t.Cleanup(func() { codexPaneProcessPIDs = previous })
+	probeCalls := 0
+	codexPaneProcessPIDs = func(got *Instance) ([]int, error) {
+		if got != inst {
+			t.Fatal("process evidence was requested for a different instance")
+		}
+		probeCalls++
+		return nil, fmt.Errorf("synthetic incomplete executable identity")
+	}
+	var pass StatusUpdatePass
+	if err := pass.UpdateStatus(inst); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls == 0 {
+		t.Fatal("status update did not consult process evidence")
+	}
+	if inst.GetStatusThreadSafe() != StatusRunning || inst.CodexSessionID != "" {
+		t.Fatalf("uncertainty changed status or bound an ID: status=%s id=%q", inst.GetStatusThreadSafe(), inst.CodexSessionID)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scans, environmentReads := 0, 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.Contains(line, "list-sessions") {
+			scans++
+		}
+		if strings.Contains(line, "show-environment") {
+			environmentReads++
+		}
+	}
+	if scans != 0 || environmentReads != 1 {
+		t.Fatalf("incomplete evidence must retain own environment lookup and refuse peer scan: scans=%d environment reads=%d", scans, environmentReads)
 	}
 }
 
