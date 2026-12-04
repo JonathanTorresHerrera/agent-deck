@@ -117,36 +117,47 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 	}
 }
 
-// The audit flags an unknown verdict only where the session runs but the probe
-// could not see into it: its pane, its Claude process, or that process's
-// environment. Every other reason is by design, with nothing to compare or no
-// way to compare from here, and is not flagged; the row's process_account still
-// gives the reason.
-func TestAuditClaudeSessionAccounts_FlagsAnUnknownVerdictOnlyWhereItCouldNotLook(t *testing.T) {
+// everyProcessAccountReason lists every reason a verdict can be unknown for.
+var everyProcessAccountReason = []string{
+	ProcessAccountNotClaude, ProcessAccountAmbient, ProcessAccountAliasCommand, ProcessAccountRemote,
+	ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
+	ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
+	ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
+	ProcessAccountWindowsFormConfigDir, ProcessAccountExpectedFromEnv,
+}
+
+// unverifiedProcessAccountReasons are the reasons an observer flags: the
+// session runs, but which config dir its Claude process got could not be
+// verified.
+var unverifiedProcessAccountReasons = map[string]bool{
+	ProcessAccountNoPane: true, ProcessAccountNoClaudeProcess: true, ProcessAccountEnvironUnreadable: true,
+	ProcessAccountScratchSourceUnknown: true, ProcessAccountWSLENVUntranslated: true, ProcessAccountWindowsFormConfigDir: true,
+}
+
+// The audit flags an unknown verdict only where the session runs and which
+// config dir its Claude process got could not be verified: the probe could not
+// read its pane, its Claude process or that process's environment, or what the
+// process got cannot be held to a dir from here (a worker scratch whose account
+// cannot be told, a dir handed to a Windows Claude untranslated, or one written
+// the Windows way). Every other reason is by design, with nothing to compare or
+// no way to compare from here, and adds no issue. Either way the row's
+// process_account keeps the verdict.
+func TestAuditClaudeSessionAccounts_FlagsOnlyAnUnverifiedProcessAccount(t *testing.T) {
 	home, work, _ := probeAccountsFixture(t, "")
-	flagged := map[string]bool{
-		ProcessAccountNoPane: true, ProcessAccountNoClaudeProcess: true, ProcessAccountEnvironUnreadable: true,
-	}
-	for _, reason := range []string{
-		ProcessAccountNotClaude, ProcessAccountAmbient, ProcessAccountAliasCommand, ProcessAccountRemote,
-		ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
-		ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
-		ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
-		ProcessAccountWindowsFormConfigDir, ProcessAccountExpectedFromEnv,
-	} {
+	for _, reason := range everyProcessAccountReason {
 		t.Run(reason, func(t *testing.T) {
-			stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict {
-				return ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: work, ExpectedSource: "account"}
-			})
+			verdict := ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: work, ExpectedSource: "account"}
+			stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return verdict })
 			rows, err := AuditClaudeSessionAccounts([]*Instance{probeInstance(home, "work")})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rows) != 1 || rows[0].ProcessAccount == nil || rows[0].ProcessAccount.Reason != reason {
-				t.Fatalf("rows = %+v; want one row whose process_account gives %s", rows, reason)
+			if len(rows) != 1 || rows[0].ProcessAccount == nil || !reflect.DeepEqual(*rows[0].ProcessAccount, verdict) {
+				t.Fatalf("rows = %+v; want one row whose process_account is the probe's verdict %+v", rows, verdict)
 			}
-			if got := hasIssue(rows[0].Issues, AuditProcessAccountUnknown); got != flagged[reason] {
-				t.Errorf("issues %v: %s flagged = %v; want %v", rows[0].Issues, AuditProcessAccountUnknown, got, flagged[reason])
+			want := unverifiedProcessAccountReasons[reason]
+			if got := hasIssue(rows[0].Issues, AuditProcessAccountUnknown); got != want {
+				t.Errorf("issues %v: %s flagged = %v; want %v", rows[0].Issues, AuditProcessAccountUnknown, got, want)
 			}
 			if hasIssue(rows[0].Issues, AuditProcessAccountMismatch) {
 				t.Errorf("issues %v: an unknown verdict is never a mismatch", rows[0].Issues)

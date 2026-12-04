@@ -48,6 +48,8 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 		{ID: "moved-1", Title: "moved account", Tool: "claude", ProjectPath: home, GroupPath: "team", Account: "work", Status: session.StatusWaiting, CreatedAt: now},
 		{ID: "lost-1", Title: "no claude", Tool: "claude", ProjectPath: home, GroupPath: "team", Account: "work", Status: session.StatusWaiting, CreatedAt: now},
 		{ID: "ok-1", Title: "right account", Tool: "claude", ProjectPath: home, GroupPath: "team", Account: "work", Status: session.StatusWaiting, CreatedAt: now},
+		{ID: "wslenv-1", Title: "untranslated dir", Tool: "claude", ProjectPath: home, GroupPath: "team", Account: "work", Status: session.StatusWaiting, CreatedAt: now},
+		{ID: "remote-1", Title: "remote", Tool: "claude", ProjectPath: home, GroupPath: "team", Account: "work", Status: session.StatusWaiting, CreatedAt: now},
 	}
 	if err := storage.SaveWithGroups(seed, nil); err != nil {
 		t.Fatal(err)
@@ -64,6 +66,12 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 				EffectiveConfigDir: personal, EffectiveSource: session.ProcessAccountEffectiveFromEnv}
 		case "lost-1":
 			return session.ProcessAccountVerdict{Reason: session.ProcessAccountNoClaudeProcess, ExpectedConfigDir: work, ExpectedSource: "account"}
+		case "wslenv-1":
+			// Unverified: the process got a dir it cannot be held to from here.
+			return session.ProcessAccountVerdict{Reason: session.ProcessAccountWSLENVUntranslated, PID: 44, ExpectedConfigDir: work, ExpectedSource: "account"}
+		case "remote-1":
+			// By design: there is no way to look from here, so no issue.
+			return session.ProcessAccountVerdict{Reason: session.ProcessAccountRemote, ExpectedConfigDir: work, ExpectedSource: "account"}
 		default:
 			return session.ProcessAccountVerdict{Known: true, Match: true, PID: 43, ExpectedConfigDir: work, ExpectedSource: "account",
 				EffectiveConfigDir: work, EffectiveSource: session.ProcessAccountEffectiveFromEnv}
@@ -88,8 +96,8 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
 		t.Fatalf("audit JSON: %v\n%s", err, stdout)
 	}
-	if got.Checked != 3 || got.Flagged != 2 || len(got.Sessions) != 2 {
-		t.Fatalf("audit = checked %d flagged %d listed %d; want 3/2/2\n%s", got.Checked, got.Flagged, len(got.Sessions), stdout)
+	if got.Checked != 5 || got.Flagged != 3 || len(got.Sessions) != 3 {
+		t.Fatalf("audit = checked %d flagged %d listed %d; want 5/3/3\n%s", got.Checked, got.Flagged, len(got.Sessions), stdout)
 	}
 	for _, row := range got.Sessions {
 		switch row.ID {
@@ -100,6 +108,10 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 		case "lost-1":
 			if len(row.Issues) != 1 || row.Issues[0] != session.AuditProcessAccountUnknown || row.ProcessAccount == nil || row.ProcessAccount.Reason != session.ProcessAccountNoClaudeProcess {
 				t.Errorf("lost row = %+v", row)
+			}
+		case "wslenv-1":
+			if len(row.Issues) != 1 || row.Issues[0] != session.AuditProcessAccountUnknown || row.ProcessAccount == nil || row.ProcessAccount.Reason != session.ProcessAccountWSLENVUntranslated {
+				t.Errorf("wslenv row = %+v", row)
 			}
 		default:
 			t.Errorf("unexpected flagged row %+v", row)
@@ -125,7 +137,7 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}
-	if len(lines) != 4 || lines[0] != `{"earlier":true}` {
+	if len(lines) != 6 || lines[0] != `{"earlier":true}` {
 		t.Fatalf("log lines = %q; want the earlier line and one line per checked session", lines)
 	}
 	bySession := map[string]logLine{}
@@ -147,6 +159,10 @@ func TestSessionAuditAccountsChecksTheRunningProcessAndLogsIt(t *testing.T) {
 	}
 	if l := bySession["ok-1"]; l.Verdict != "match" || l.EffectiveConfigDir != work {
 		t.Errorf("ok-1 log line = %+v", l)
+	}
+	// A session the audit does not flag still has its verdict logged.
+	if l := bySession["remote-1"]; l.Verdict != "unknown" || l.Reason != session.ProcessAccountRemote || l.ExpectedConfigDir != work {
+		t.Errorf("remote-1 log line = %+v", l)
 	}
 	if strings.Contains(strings.Join(lines, "\n"), "WSLENV") {
 		t.Error("the log carries an environment value other than the config dirs")
