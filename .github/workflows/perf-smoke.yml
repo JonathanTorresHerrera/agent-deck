@@ -54,6 +54,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run TestPerf_ suite
+        timeout-minutes: 20
         shell: bash
         env:
           PERF_BUDGET_MULTIPLIER: '2.0'
@@ -89,6 +90,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run benchmarks
+        timeout-minutes: 10
         run: |
           go test -run '^$' -bench '^Benchmark' -benchmem -benchtime=1x -count=3 -timeout 5m \
             ./cmd/agent-deck/... ./internal/tmux/... \
@@ -110,6 +112,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install isolated tmux dependency
+        timeout-minutes: 5
         run: apt-get update && apt-get install -y tmux
       - name: Run headless runtime health budgets
+        timeout-minutes: 10
         run: go test -tags runtimehealthperf ./internal/ui -run '^TestPerf_RuntimeHealth' -count=1 -v -timeout 120s

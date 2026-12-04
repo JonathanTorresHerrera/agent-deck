@@ -24,7 +24,7 @@ func TestCodexPSSharedAuthorityRequiresComm(t *testing.T) {
 		{"confirmed Codex daemon", "/opt/bin/codex app-server", "/opt/bin/codex", nil, true, true, false},
 		{"confirmed managed daemon", "/opt/bin/codex --managed-daemon=1", "/opt/bin/codex", nil, true, true, false},
 		{"confirmed package executable", "/srv/packages/app-server-daemon/bin/server --listen", "/srv/packages/app-server-daemon/bin/server", nil, true, true, false},
-		{"confirmed package Node script", "node /srv/packages/app-server-daemon/server.js", "node", nil, true, true, false},
+		{"confirmed package Node script", "node /srv/packages/app-server-daemon/server.js", "node", nil, false, false, true},
 		{"package executable comm missing", "/srv/packages/app-server-daemon/bin/server", "", nil, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -37,6 +37,10 @@ func TestCodexPSSharedAuthorityRequiresComm(t *testing.T) {
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 			require.Equal(t, tc.wantErr, err != nil)
+			if tc.name == "confirmed package Node script" {
+				// comm confirms Node only; ps has lost its script boundaries.
+				require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			}
 		})
 	}
 }
@@ -212,9 +216,10 @@ func TestCodexDockerProcProbeSkipsConfirmedUnrelatedExecutable(t *testing.T) {
 			require.Empty(t, out, "a confirmed unrelated executable proves no owned rollout here")
 			require.Equal(t, exe+"\n", calls, "only executable identity is inspected, never unrelated FDs")
 			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
 			out, calls = f.probe(t)
 			require.Equal(t, containerProbeOwn, out)
-			require.Equal(t, exe+"\n"+exe+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n", calls)
+			require.Equal(t, exe+"\n"+exe+"\n"+filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n", calls)
 		})
 	}
 }

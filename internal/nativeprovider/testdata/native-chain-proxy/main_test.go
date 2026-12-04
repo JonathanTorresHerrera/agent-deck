@@ -78,19 +78,22 @@ func TestChainRequiresAppliedAnswerRecovery(t *testing.T) {
 		request  native.Request
 		response native.Response
 		passed   bool
+		finished bool
 	}{
-		{"applied recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, true},
-		{"receipt conflict", native.Request{Operation: "receipt"}, native.Response{Status: "refused", Code: "receipt_conflict"}, false},
-		{"refused answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "refused"}}, false},
-		{"indeterminate answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "indeterminate"}}, false},
-		{"missing receipt", native.Request{Operation: "receipt"}, native.Response{Status: "receipt"}, false},
-		{"direct answer is not recovery", native.Request{Operation: "answer"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, false},
-		{"stop receipt is not answer recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}, false},
+		{"applied recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, true, false},
+		{"receipt conflict", native.Request{Operation: "receipt"}, native.Response{Status: "refused", Code: "receipt_conflict"}, false, false},
+		{"refused answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "refused"}}, false, false},
+		{"indeterminate answer", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "indeterminate"}}, false, false},
+		{"missing receipt", native.Request{Operation: "receipt"}, native.Response{Status: "receipt"}, false, false},
+		{"direct answer is not recovery", native.Request{Operation: "answer"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "answer", Outcome: "applied"}}, false, false},
+		{"stop receipt is not answer recovery", native.Request{Operation: "receipt"}, native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evidence := chainEvidence{lostAnswerAck: true, observed: 2}
 			counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
-			evidence.receipt(tc.request, tc.response)
+			if done := evidence.receipt(tc.request, tc.response); done != tc.finished {
+				t.Fatalf("receipt finished = %v, want %v", done, tc.finished)
+			}
 			// Reproduce the original false-pass sequence: an applied Stop
 			// follows the Answer lookup, with every original count satisfied.
 			stop := native.Response{Status: "receipt", Receipt: &native.Receipt{Operation: "stop", Outcome: "applied"}}

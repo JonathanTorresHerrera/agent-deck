@@ -468,6 +468,8 @@ func TestClassifyCodexNotifySource(t *testing.T) {
 	}{
 		{"in-process TUI", map[int][]string{100: {tui, "--yolo", "resume", "01b0"}}, nil, codexNotifyFromPane},
 		{"exec child", map[int][]string{100: {tui, "exec", "task"}}, nil, codexNotifyFromPane},
+		{"daemon package in prompt is data", map[int][]string{100: {tui, "Explain /srv/packages/app-server-daemon/bin/server"}}, nil, codexNotifyFromPane},
+		{"resume prompt is not daemon subcommand", map[int][]string{100: {tui, "resume", "01b0", "app-server"}}, nil, codexNotifyFromPane},
 		{"shared daemon", map[int][]string{100: {daemonBin, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"daemon from another install", map[int][]string{100: {tui, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"daemon package binary", map[int][]string{100: {daemonBin, "--listen"}}, nil, codexNotifyFromDaemon},

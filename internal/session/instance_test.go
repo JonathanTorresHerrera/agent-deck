@@ -3906,6 +3906,7 @@ func TestCodexProcFDProbeScriptCompleteness(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, "100", "cmdline"), []byte("codex\x00"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			writeContainerProbeExecutable(t, filepath.Join(root, "100"), "codex")
 		}
 		out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
 		if err != nil {
@@ -4036,9 +4037,9 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 			wantID:   wantID,
 		},
 		{
-			name:   "positive path wins over incomplete sentinel",
-			output: "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeIncompleteSentinel,
-			wantID: wantID,
+			name:    "incomplete sentinel refuses rollout path",
+			output:  "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeIncompleteSentinel,
+			wantErr: true,
 		},
 	}
 

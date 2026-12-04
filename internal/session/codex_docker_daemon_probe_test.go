@@ -32,6 +32,7 @@ func TestCodexDockerProcProbeExcludesSharedDaemonFiles(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(argv, "\x00")+"\x00"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				writeContainerProbeExecutable(t, dir, argv[0])
 				if err := os.Symlink(rollout, filepath.Join(dir, "fd", "3")); err != nil {
 					t.Fatal(err)
 				}
@@ -106,6 +107,7 @@ func TestCodexDockerProcProbeRefusesUnresolvedDaemonMarkers(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(argv, "\x00")+"\x00"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+				writeContainerProbeExecutable(t, dir, argv[0])
 				if err := os.Symlink(rollout, filepath.Join(dir, "fd", "3")); err != nil {
 					t.Fatal(err)
 				}
@@ -130,7 +132,7 @@ func TestCodexDockerProcProbeRefusesUnresolvedDaemonMarkers(t *testing.T) {
 				t.Fatalf("mixed probe must retain only own rollout plus incomplete status, got %q", got)
 			}
 			gotCalls, err := os.ReadFile(calls)
-			if err != nil || string(gotCalls) != filepath.Join(root, "200", "fd", "3")+"\n" {
+			if err != nil || string(gotCalls) != filepath.Join(root, "200", "exe")+"\n"+filepath.Join(root, "200", "fd", "3")+"\n" {
 				t.Fatalf("mixed probe must read only the ordinary process FD: err=%v calls=%q", err, gotCalls)
 			}
 		})
@@ -209,6 +211,7 @@ func TestCodexDockerProcProbePreservesNULArgumentBoundaries(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(tc.argv, "\x00")+"\x00"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			writeContainerProbeExecutable(t, dir, "codex")
 			if err := os.Symlink(own, filepath.Join(dir, "fd", "3")); err != nil {
 				t.Fatal(err)
 			}
@@ -218,7 +221,7 @@ func TestCodexDockerProcProbePreservesNULArgumentBoundaries(t *testing.T) {
 			}
 			if tc.want == own {
 				got, err := os.ReadFile(calls)
-				if err != nil || string(got) != filepath.Join(dir, "fd", "3")+"\n" {
+				if err != nil || string(got) != filepath.Join(dir, "exe")+"\n"+filepath.Join(dir, "fd", "3")+"\n" {
 					t.Fatalf("ordinary argv must inspect its own FD: err=%v calls=%q", err, got)
 				}
 			} else if _, err := os.Stat(calls); !os.IsNotExist(err) {
@@ -233,7 +236,7 @@ func TestCodexDockerProcProbeRefusesIncompleteNULDecoder(t *testing.T) {
 		name, script string
 	}{
 		{"unsupported decoder", "#!/bin/sh\nexit 1\n"},
-		{"multiple batches", "#!/bin/sh\nprintf 'ordinary\\nordinary\\n'\n"},
+		{"multiple batches", "#!/bin/sh\nprintf 'ordinary-native\\nordinary-native\\n'\n"},
 		{"empty classification", "#!/bin/sh\nexit 0\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

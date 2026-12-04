@@ -954,6 +954,9 @@ func TestPrivateSocketModeIsSetAtCreationWithoutPathChmod(t *testing.T) {
 				}
 				return listener, nil
 			})
+			if mask := unix.Umask(0077); mask != 0077 {
+				t.Fatalf("binder left umask %#o, want incoming 0077", mask)
+			}
 			if err != nil || binds != 1 {
 				t.Fatal("private bind not reached")
 			}

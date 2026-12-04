@@ -3968,9 +3968,11 @@ fi
 # excludes shared files; package text in data never establishes its identity.
 case "$1" in */app-server-daemon/*) printf 'shared\n'; exit 0 ;; esac
 daemon_flags=1
+runtime_kind=native
 case "${1##*/}" in
 	[cC][oO][dD][eE][xX]|[cC][oO][dD][eE][xX].[eE][xX][eE]) shift ;;
 	[nN][oO][dD][eE]|[nN][oO][dD][eE][jJ][sS])
+		runtime_kind=node
 		shift
 		while [ "$#" -gt 0 ] && [ "$1" = --enable-source-maps ]; do
 			daemon_flags=0
@@ -3991,14 +3993,35 @@ esac
 daemon_marker=0
 for arg in "$@"; do
 	case "$arg" in */app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
-	case "$arg" in app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1 ;; esac
+done
+# Only command-position markers count; resume/exec positional tails are data.
+# Keep this small supported-prefix parser aligned with codexDaemonCommandKind.
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1; break ;;
+		--) break ;;
+		serve) shift; continue ;;
+		-c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--enable|--disable|--listen)
+			shift
+			if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
+			shift; continue ;;
+		--config=*|--model=*|--profile=*|--sandbox=*|--ask-for-approval=*|--cd=*|--image=*|--enable=*|--disable=*|--listen=*) shift; continue ;;
+		--yolo|--dangerously-bypass-approvals-and-sandbox|--full-auto|--no-alt-screen|--search|--oss) shift; continue ;;
+		-*)
+			shift
+			for arg in "$@"; do
+				case "$arg" in app-server|--managed-daemon|--managed-daemon=*) printf 'incomplete\n'; exit 0 ;; esac
+			done
+			break ;;
+		*) break ;;
+	esac
 done
 if [ "$daemon_marker" -eq 1 ]; then
 	# Preserve the existing incomplete result for flag-based daemons whose
 	# Node script follows options. Package launcher positions were handled above.
 	if [ "$daemon_flags" -eq 1 ]; then printf 'shared\n'; else printf 'incomplete\n'; fi
 else
-	printf 'ordinary\n'
+	printf 'ordinary-%s\n' "$runtime_kind"
 fi`
 	root := shellescape.Quote(strings.TrimRight(procRoot, "/"))
 	return fmt.Sprintf(
@@ -4048,7 +4071,25 @@ for p in "$proc_root"/[0-9]*; do
 			esac
 			continue
 			;;
-		ordinary) ;;
+		ordinary-native|ordinary-node)
+			# argv[0] can be supplied by a different executable. Verify the
+			# native image, or Node runtime plus the intact recognized script,
+			# before reading any descriptor. A mismatch is uncertain, not absence.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*/app-server-daemon/*|*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "$classification:${executable##*/}" in
+				ordinary-native:[cC][oO][dD][eE][xX]|ordinary-native:[cC][oO][dD][eE][xX].[eE][xX][eE]) ;;
+				ordinary-node:[nN][oO][dD][eE]|ordinary-node:[nN][oO][dD][eE][jJ][sS]) ;;
+				*) incomplete=1; continue ;;
+			esac
+			;;
 		*)
 			# Empty/unreadable input, an unsupported decoder, or multiple
 			# xargs batches cannot establish one complete argv classification.
@@ -4101,6 +4142,9 @@ func (i *Instance) queryCodexSessionFromDockerProcFD() (string, string, error) {
 	// hardcoded shell probe script (the sentinels are compile-time constants);
 	// no external input flows here.
 	out, err := exec.Command("docker", "exec", i.SandboxContainer, "sh", "-lc", script).Output()
+	if bytes.Contains(out, []byte(codexProbeIncompleteSentinel)) {
+		return "", "", errors.New("codex process probe: container fd scan is incomplete")
+	}
 	if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
 		return sessionID, "", nil
 	}
@@ -4109,9 +4153,6 @@ func (i *Instance) queryCodexSessionFromDockerProcFD() (string, string, error) {
 	}
 	if bytes.Contains(out, []byte(codexProbeMissingSentinel)) {
 		return "", "readlink", errors.New("codex process probe: readlink is unavailable")
-	}
-	if bytes.Contains(out, []byte(codexProbeIncompleteSentinel)) {
-		return "", "", errors.New("codex process probe: container fd scan is incomplete")
 	}
 	return "", "", nil
 }

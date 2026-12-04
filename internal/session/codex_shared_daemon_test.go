@@ -392,45 +392,28 @@ func TestIsCodexAppServerArgv(t *testing.T) {
 }
 
 func TestCodexProcessKindMarksTheSharedDaemon(t *testing.T) {
-	if !procFSAvailable() {
-		t.Skip("needs /proc")
-	}
-	sh, err := exec.LookPath("sh")
-	require.NoError(t, err)
-	start := func(args ...string) int {
-		cmd := &exec.Cmd{Path: sh, Args: args}
-		input, err := cmd.StdinPipe()
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = input.Close() })
-		require.NoError(t, cmd.Start())
-		t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
-		return cmd.Process.Pid
-	}
-	// read is a shell builtin: the held pipe preserves argv without spawning
-	// a sleep child that would outlive cleanup of the shell.
-	daemon := start("codex", "-c", "read -r _", "app-server")
-	tui := start("codex", "-c", "read -r _", "resume")
-	other := start("sh", "-c", "read -r _")
-	packageDaemon := start("/srv/agents/packages/app-server-daemon/releases/0.172.0/bin/app-server", "-c", "read -r _")
-	time.Sleep(50 * time.Millisecond)
-
+	// Classifier assertions do not require CONFIG_PROC_CHILDREN or spawn a
+	// process. Real native executable custody is covered by the CLI fixtures.
 	for _, tc := range []struct {
 		name          string
-		pid           int
+		argv          []string
+		executable    string
 		codex, shared bool
 	}{
-		{"daemon", daemon, true, true},
-		{"tui", tui, true, false},
-		{"other", other, false, false},
-		{"package daemon without codex in argv", packageDaemon, true, true},
+		{"daemon", []string{"codex", "app-server"}, "/opt/bin/codex", true, true},
+		{"tui", []string{"codex", "resume"}, "/opt/bin/codex", true, false},
+		{"other", []string{"sh", "-c", "read -r _"}, "/bin/sh", false, false},
+		{"package daemon without codex in argv", []string{"/srv/agents/packages/app-server-daemon/bin/server"}, "/srv/agents/packages/app-server-daemon/bin/server", true, true},
 	} {
-		codex, shared, err := codexProcessKind(tc.pid)
+		reads := 0
+		codex, shared, err := codexProcessProcKind([]byte(strings.Join(tc.argv, "\x00")+"\x00"), func() (string, error) {
+			reads++
+			return tc.executable, nil
+		})
 		require.NoError(t, err, tc.name)
 		require.Equal(t, tc.codex, codex, tc.name)
 		require.Equal(t, tc.shared, shared, tc.name)
-		children, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", tc.pid, tc.pid))
-		require.NoError(t, err, tc.name)
-		require.Empty(t, strings.TrimSpace(string(children)), "classification helper must not leave child processes: %s", tc.name)
+		require.Equal(t, 1, reads, "the kernel executable must be consulted: %s", tc.name)
 	}
 }
 
@@ -443,7 +426,7 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"package daemon with spaces", "/srv/Agent Home/packages/app-server-daemon/bin/app-server", "/srv/Agent Home/packages/app-server-daemon/bin/app-server --listen unix://", true, true},
 		{"ordinary TUI", "/usr/bin/codex", "/usr/bin/codex resume", true, false},
 		{"ordinary TUI under app-server path", "/opt/app-server/bin/codex", "/opt/app-server/bin/codex resume 01b0", true, false},
-		{"ordinary launcher TUI under app-server path", "/usr/bin/node", "/usr/bin/node /opt/app-server/tools/codex.js resume 01b0", true, false},
+		{"ordinary launcher TUI under app-server path", "/usr/bin/node", "/usr/bin/node /opt/app-server/tools/codex.js resume 01b0", false, false},
 		{"ordinary TUI under managed-daemon path", "/opt/--managed-daemon/bin/codex", "/opt/--managed-daemon/bin/codex resume 01b0", true, false},
 		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
 		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
@@ -451,7 +434,11 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			codex, shared, err := codexProcessPSKind(tc.comm, tc.args)
-			require.NoError(t, err)
+			if tc.name == "ordinary launcher TUI under app-server path" {
+				require.ErrorContains(t, err, "incomplete ps launcher arguments", "comm cannot recover Node script boundaries")
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 		})
@@ -507,6 +494,7 @@ func TestCodexSharedDaemon_AmbiguousPSLauncherCannotAdoptRider(t *testing.T) {
 	f.inst.CodexSessionID = host
 	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
 	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	stubCodexPaneProcessPIDs(t, nil, errors.New("synthetic incomplete process discovery"))
 	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
 		codex, shared, err := codexProcessPSKind("/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server")
 		if err != nil {
@@ -528,8 +516,8 @@ func TestCodexSharedDaemon_AmbiguousPSLauncherCannotAdoptRider(t *testing.T) {
 	require.ErrorContains(t, err, "incomplete ps launcher arguments")
 	require.Empty(t, paths)
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err, "the existing exact host binding remains usable")
-	require.Equal(t, host, id, "a lossy launcher probe must never adopt the rider rollout")
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id, "an incomplete live probe cannot certify the cached binding")
 	require.Empty(t, f.inst.LiveCodexThreadID())
 	require.Empty(t, codexProcessHome(f.inst))
 	id, err = f.inst.queryCodexSessionFromHostProcFD()
@@ -639,6 +627,7 @@ func TestCodexSharedDaemon_UnresolvedIntactLauncherCannotAdoptRider(t *testing.T
 	f.inst.CodexSessionID = host
 	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
 	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	stubCodexPaneProcessPIDs(t, nil, errors.New("synthetic incomplete process discovery"))
 	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
 		codex, shared, err := codexProcessIntactArgvKind([]string{
 			"node", "--enable-source-maps", "/opt/tools/codex.js", "app-server",
@@ -662,8 +651,8 @@ func TestCodexSharedDaemon_UnresolvedIntactLauncherCannotAdoptRider(t *testing.T
 	require.EqualError(t, err, "codex process probe: incomplete argv launcher identity")
 	require.Empty(t, paths)
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err, "the existing exact host binding remains usable")
-	require.Equal(t, host, id, "unresolved daemon arguments must not admit the rider rollout")
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id, "an incomplete live probe cannot certify the cached binding")
 	require.Empty(t, f.inst.LiveCodexThreadID())
 	require.Empty(t, codexProcessHome(f.inst))
 	id, err = f.inst.queryCodexSessionFromHostProcFD()
@@ -910,7 +899,8 @@ func TestCodexSharedDaemon_PackageDataCannotBootstrapUnboundPane(t *testing.T) {
 					files := []string{f.rollout(t, rider), f.lock(rider)}
 					seedCodexClaims(t, f.inst, nil)
 					require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files), "the unbound sole-thread fixture must reach the vulnerable admission shape")
-					require.True(t, IsCodexAppServerArgv(argv), "the conservative ownership exclusion remains intact")
+					require.False(t, IsCodexAppServerArgv(argv), "notify routing must not treat data as a daemon executable")
+					require.True(t, codexArgvHasPackageMarker(argv), "the separate conservative ownership exclusion remains intact")
 					classify := func() (bool, bool, error) {
 						if probe == "intact" {
 							return codexProcessIntactArgvKind(argv)
@@ -1015,4 +1005,141 @@ func TestCodexDiskMoveRefusalRetriesFailedLifecycleWrite(t *testing.T) {
 	noteCodexDiskMoveRefusedWith(inst, "next", write)
 	require.Equal(t, 3, calls, "a different refusal must still be recorded")
 	require.Equal(t, "old", inst.CodexSessionID)
+}
+
+func TestCodexDaemonMarkersRespectCommandPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		argv   []string
+		shared bool
+	}{
+		{"native app-server", []string{"codex", "app-server"}, true},
+		{"native managed serve", []string{"codex", "serve", "--managed-daemon=1"}, true},
+		{"native managed flag", []string{"codex", "--managed-daemon"}, true},
+		{"config before command", []string{"codex", "-c", "model=x", "app-server"}, true},
+		{"config value is data", []string{"codex", "--config", "app-server", "resume", "thread"}, false},
+		{"resume prompt app-server", []string{"codex", "resume", "thread", "app-server"}, false},
+		{"resume prompt managed flag", []string{"codex", "resume", "thread", "--managed-daemon"}, false},
+		{"resume prompt managed value", []string{"codex", "resume", "thread", "--managed-daemon=1"}, false},
+		{"exec prompt app-server", []string{"codex", "exec", "app-server"}, false},
+		{"explicit prompt separator", []string{"codex", "--", "app-server"}, false},
+		{"Node app-server", []string{"node", "/opt/codex.js", "app-server"}, true},
+		{"Node resume prompt", []string{"node", "/opt/codex.js", "resume", "thread", "app-server"}, false},
+		{"Node managed prompt", []string{"node", "/opt/codex.js", "resume", "thread", "--managed-daemon=1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.shared, IsCodexAppServerArgv(tc.argv))
+			codex, shared, err := codexProcessIntactArgvKind(tc.argv)
+			require.NoError(t, err)
+			require.True(t, codex)
+			require.Equal(t, tc.shared, shared)
+		})
+	}
+	for _, argv := range [][]string{
+		{"codex", "resume", "thread", "/srv/packages/app-server-daemon/bin/server"},
+		{"node", "/opt/helper.js", "/srv/packages/app-server-daemon/bin/server"},
+	} {
+		require.False(t, IsCodexAppServerArgv(argv), "package data is not a notify routing identity")
+	}
+}
+
+func TestCodexPSNodeScriptBoundariesRefuseOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, args string
+	}{
+		{"ordinary Node launch", "node /opt/tools/codex.js resume"},
+		{"spaced script prefix", "node /opt/tools/codex.js helpers/read-rollout.js"},
+		{"Node daemon launch", "node /opt/tools/codex.js app-server"},
+		{"package script", "node /srv/packages/app-server-daemon/bin/server.js"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+				reads++
+				return []byte("/usr/bin/node"), nil
+			})
+			require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			require.Equal(t, 1, reads)
+			require.False(t, codex)
+			require.False(t, shared)
+		})
+	}
+}
+
+func TestCodexSharedDaemon_PSLostScriptBoundaryCannotReadFiles(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	rider := uniqueSID(t)
+	files := []string{f.rollout(t, rider), f.lock(rider)}
+	seedCodexClaims(t, f.inst, nil)
+	require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files))
+	stubCodexPaneProcesses(t, nil, nil)
+	classify := func() (bool, bool, error) {
+		return codexProcessPSKind("node", "node /opt/tools/codex.js helpers/read-rollout.js")
+	}
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared, err := classify()
+		if err != nil || !codex {
+			return nil, err
+		}
+		return []codexPaneProcess{{pid: 101, shared: shared}}, nil
+	}
+	codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+		_, _, err := classify()
+		return nil, err
+	}
+	reads := 0
+	codexProcessOpenFiles = func(int) ([]string, error) {
+		reads++
+		return files, nil
+	}
+	paths, err := f.inst.openCodexProcessPaths()
+	require.ErrorContains(t, err, "incomplete ps launcher arguments")
+	require.Empty(t, paths)
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	id, live := f.inst.liveCodexBootstrapEvidence()
+	require.Empty(t, id)
+	require.True(t, live, "uncertainty must not become proof of absence")
+	require.Zero(t, reads)
+	require.Empty(t, f.inst.CodexSessionID)
+}
+
+func TestCodexProcessProcKindRequiresKernelImage(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		argv          []string
+		executable    string
+		readErr       error
+		codex, shared bool
+		wantErr       bool
+	}{
+		{"native image", []string{"codex", "resume"}, "/opt/bin/codex", nil, true, false, false},
+		{"spaced native image", []string{"/Users/First Last/bin/codex", "resume"}, "/Users/First Last/bin/codex", nil, true, false, false},
+		{"Node runtime and intact script", []string{"node", "/opt/codex.js", "resume"}, "/usr/bin/node", nil, true, false, false},
+		{"Node spaced intact script", []string{"node", "/opt/First Last/codex.js", "resume"}, "/usr/bin/node", nil, true, false, false},
+		{"package Node runtime", []string{"node", "/srv/packages/app-server-daemon/bin/server.js"}, "/usr/bin/node", nil, true, true, false},
+		{"spoofed native argv", []string{"codex", "resume"}, "/bin/sleep", nil, false, false, true},
+		{"spoofed Node runtime", []string{"node", "/opt/codex.js", "resume"}, "/bin/sh", nil, false, false, true},
+		{"spoofed package executable", []string{"/srv/packages/app-server-daemon/bin/server"}, "/bin/sh", nil, false, false, true},
+		{"concealed native image", []string{"sh", "-c", "read"}, "/opt/bin/codex", nil, false, false, true},
+		{"unreadable image", []string{"codex"}, "", os.ErrPermission, false, false, true},
+		{"deleted image", []string{"codex"}, "/opt/bin/codex (deleted)", nil, false, false, true},
+		{"relative image", []string{"codex"}, "codex", nil, false, false, true},
+		{"unrelated image", []string{"sh", "-c", "read"}, "/bin/sh", nil, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			codex, shared, err := codexProcessProcKind([]byte(strings.Join(tc.argv, "\x00")+"\x00"), func() (string, error) {
+				reads++
+				return tc.executable, tc.readErr
+			})
+			if tc.wantErr {
+				require.EqualError(t, err, "codex process probe: incomplete executable identity")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+			require.Equal(t, 1, reads)
+		})
+	}
 }

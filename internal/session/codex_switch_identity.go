@@ -31,7 +31,8 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 	// Parent Codex processes also keep their child review rollouts open.
 	// Filter by session_meta before counting ownership; raw FD/thread counts
 	// incorrectly make a single resumed user conversation look ambiguous.
-	if paths, err := codexPaneOpenPaths(inst); err == nil {
+	paths, probeErr := codexPaneOpenPaths(inst)
+	if probeErr == nil {
 		userIDs := map[string]bool{}
 		for _, path := range paths {
 			fileID := extractCodexSessionIDFromPath(path)
@@ -91,6 +92,15 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		return "", fmt.Errorf("uncertain Codex session ID: live pane has a newer rollout without process-owned evidence; refusing to guess")
 	}
 	if inst.CodexSessionID != "" {
+		if probeErr != nil {
+			// A lost descriptor can hide the current thread even when both
+			// it and the cached rollout predate this launch. Only a separate
+			// complete absence probe can make cached recovery safe here.
+			pids, err := codexPaneProcessPIDs(inst)
+			if err != nil || len(pids) > 0 {
+				return "", fmt.Errorf("uncertain Codex session ID: incomplete process-owned evidence; refusing cached switch identity: %w", probeErr)
+			}
+		}
 		path := codexRolloutPathInHome(inst.CodexSessionID, home)
 		if path != "" {
 			head, ok := readCodexRolloutHead(path)

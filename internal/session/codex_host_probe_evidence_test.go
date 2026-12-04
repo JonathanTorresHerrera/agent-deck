@@ -24,7 +24,7 @@ func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
 		{"ordinary comm denied", "/opt/bin/codex resume", "", os.ErrPermission, 1, false, false, true},
 		{"confirmed ordinary executable", "/opt/bin/codex resume", "/opt/bin/codex", nil, 1, true, false, false},
 		{"confirmed ordinary basename", "/opt/bin/codex resume", "codex", nil, 1, true, false, false},
-		{"confirmed node script", "node /opt/bin/codex.js resume", "node", nil, 1, true, false, false},
+		{"confirmed node script", "node /opt/bin/codex.js resume", "node", nil, 1, false, false, true},
 		{"recognized daemon stays excluded", "/opt/bin/codex app-server", "/opt/bin/codex", nil, 1, true, true, false},
 		{"unrelated executable", "/usr/bin/tail -f /tmp/rollout", "", nil, 0, false, false, false},
 	} {
@@ -38,6 +38,10 @@ func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
 			require.Equal(t, tc.codex, codex)
 			require.Equal(t, tc.shared, shared)
 			require.Equal(t, tc.wantErr, err != nil)
+			if tc.name == "confirmed node script" {
+				// comm confirms Node only; ps has lost its script boundaries.
+				require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			}
 		})
 	}
 }

@@ -143,10 +143,12 @@ jobs:
             internal/nativeprovider/testdata/native-chain-proxy/main.go \
             internal/nativeprovider/testdata/native-chain-proxy/main_test.go \
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
+            internal/session/codex_live_thread_test.go \
             internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
             internal/session/codex_host_probe_evidence_test.go \
             internal/session/codex_probe_completeness_test.go \
             internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
+            internal/session/codex_switch_identity_test.go \
             internal/session/harness_switch.go internal/session/codex_switch_reconcile_home_test.go \
             internal/session/codex_live_rollout_test.go \
             internal/session/instance.go internal/session/codex_docker_daemon_probe_test.go \
@@ -154,6 +156,7 @@ jobs:
             internal/session/patch53_codex_probe_test.go \
             internal/tmux/discover_all_sessions_test.go \
             cmd/agent-deck/codex_fresh_composer_send_test.go \
+            cmd/agent-deck/codex_notify_route_test.go \
             cmd/agent-deck/testmain_test.go cmd/agent-deck/testdata/codex-owner/main.go \
             cmd/agent-deck/tmux_preflight_cli_test.go \
             cmd/agent-deck/issue2394_codex_foreign_identity_test.go \

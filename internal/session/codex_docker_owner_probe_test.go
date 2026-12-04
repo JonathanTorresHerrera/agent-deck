@@ -53,6 +53,16 @@ func (f containerOwnerProbeFixture) writeProcess(t *testing.T, pid string, argv 
 	}
 }
 
+func writeContainerProbeExecutable(t *testing.T, dir, executable string) {
+	t.Helper()
+	if !filepath.IsAbs(executable) {
+		executable = filepath.Join("/synthetic/bin", executable)
+	}
+	if err := os.Symlink(executable, filepath.Join(dir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f containerOwnerProbeFixture) probe(t *testing.T) (string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -97,11 +107,12 @@ func TestCodexDockerProcProbeRequiresExecutableOwner(t *testing.T) {
 			}
 			// A lower-PID reader must never supply the first accepted rollout.
 			f.writeProcess(t, "200", []string{"/opt/bin/codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
 			out, calls = f.probe(t)
 			if out != containerProbeOwn+"\n"+codexProbeIncompleteSentinel {
 				t.Fatalf("mixed scan must retain only the verified owner's rollout and uncertainty: %q", out)
 			}
-			if calls != filepath.Join(f.root, "200", "fd", "3")+"\n" {
+			if calls != filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
 				t.Fatalf("mixed scan inspected a non-owner descriptor: %q", calls)
 			}
 			if got := extractCodexSessionIDFromLsofOutput([]byte(out)); got != "22222222-2222-4222-8222-222222222222" {
@@ -144,12 +155,13 @@ func TestCodexDockerProcProbePackageMarkersRequireLauncherPosition(t *testing.T)
 				t.Fatalf("launcher-only package exclusion: output=%q want=%q calls=%q", out, want, calls)
 			}
 			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
 			out, calls = f.probe(t)
 			wantMixed := containerProbeOwn
 			if !tc.shared {
 				wantMixed += "\n" + codexProbeIncompleteSentinel
 			}
-			if out != wantMixed || calls != filepath.Join(f.root, "200", "fd", "3")+"\n" {
+			if out != wantMixed || calls != filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
 				t.Fatalf("mixed scan must exclude marked descriptors: output=%q want=%q calls=%q", out, wantMixed, calls)
 			}
 		})
@@ -170,13 +182,59 @@ func TestCodexDockerProcProbeRetainsSupportedOwners(t *testing.T) {
 		{"Node maps Codex script", []string{"node", "--enable-source-maps", "/opt/codex.js", "resume"}},
 		{"Node repeated maps", []string{"node", "--enable-source-maps", "--enable-source-maps", "/opt/codex.js", "resume"}},
 		{"Node prompt with newlines", []string{"node", "/opt/codex.js", "explain\napp-server\n--managed-daemon"}},
+		{"resume app-server prompt", []string{"codex", "resume", "thread", "app-server"}},
+		{"resume managed prompt", []string{"codex", "resume", "thread", "--managed-daemon"}},
+		{"resume valued managed prompt", []string{"codex", "resume", "thread", "--managed-daemon=1"}},
+		{"Node resume daemon prompt", []string{"node", "/opt/codex.js", "resume", "thread", "app-server"}},
+		{"config value is data", []string{"codex", "--config", "app-server", "resume", "thread"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerOwnerProbeFixture(t)
 			f.writeProcess(t, "100", tc.argv, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "100"), tc.argv[0])
 			out, calls := f.probe(t)
-			if out != containerProbeOwn || calls != filepath.Join(f.root, "100", "fd", "3")+"\n" {
+			if out != containerProbeOwn || calls != filepath.Join(f.root, "100", "exe")+"\n"+filepath.Join(f.root, "100", "fd", "3")+"\n" {
 				t.Fatalf("verified owner must retain its exact descriptor: output=%q calls=%q", out, calls)
+			}
+		})
+	}
+}
+
+func TestCodexDockerProcProbeRefusesExecutableMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		argv       []string
+		executable string
+	}{
+		{"native argv on shell", []string{"codex", "resume"}, "/bin/sh"},
+		{"native argv on Node", []string{"codex", "resume"}, "/usr/bin/node"},
+		{"Node argv on shell", []string{"node", "/opt/codex.js", "resume"}, "/bin/sh"},
+		{"Node argv on native", []string{"node", "/opt/codex.js", "resume"}, "/opt/bin/codex"},
+		{"missing executable", []string{"codex", "resume"}, ""},
+		{"relative executable", []string{"codex", "resume"}, "codex"},
+		{"deleted executable", []string{"codex", "resume"}, "/opt/bin/codex (deleted)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerOwnerProbeFixture(t)
+			f.writeProcess(t, "100", tc.argv, containerProbeRider)
+			if tc.executable != "" {
+				if err := os.Symlink(tc.executable, filepath.Join(f.root, "100", "exe")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expectedImageRead := ""
+			if tc.executable != "" {
+				expectedImageRead = filepath.Join(f.root, "100", "exe") + "\n"
+			}
+			out, calls := f.probe(t)
+			if out != codexProbeIncompleteSentinel || calls != expectedImageRead {
+				t.Fatalf("mismatched executable must refuse before descriptor reads: output=%q calls=%q", out, calls)
+			}
+			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
+			out, calls = f.probe(t)
+			if out != containerProbeOwn+"\n"+codexProbeIncompleteSentinel || calls != expectedImageRead+expectedImageRead+filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
+				t.Fatalf("mixed evidence must retain only verified owner and uncertainty: output=%q calls=%q", out, calls)
 			}
 		})
 	}

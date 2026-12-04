@@ -24,28 +24,93 @@ import (
 // IsCodexAppServerArgv reports whether argv is Codex's app-server, the
 // process that serves every TUI of one CODEX_HOME: any binary from the
 // managed app-server-daemon package, whatever its name, or a Codex binary run
-// as `codex app-server ...` or with --managed-daemon. Any one marker is
-// enough; a daemon that carried none would read as a pane, so they are
-// deliberately redundant. A package marker can follow launcher options:
-// this conservative predicate withholds pane ownership. It does not confirm
-// daemon identity for shared-file bootstrap; that requires an executable or
-// recognized launcher-script position in codexProcessArgvKind.
+// as `codex app-server ...` or with --managed-daemon in command position.
+// Prompt/data arguments never identify a daemon. Process ownership separately
+// retains uncertainty when a package path appears outside a launcher position.
 func IsCodexAppServerArgv(argv []string) bool {
-	for _, arg := range argv {
-		if strings.Contains(filepath.ToSlash(arg), "/app-server-daemon/") {
-			return true
+	if len(argv) == 0 {
+		return false
+	}
+	if codexDaemonPackagePath(argv[0]) {
+		return true
+	}
+	if k := codexNodeScriptArgvIndex(argv); k >= 0 && codexDaemonPackagePath(argv[k]) {
+		return true
+	}
+	k := codexPaneExecutableArgvIndex(argv)
+	if k < 0 {
+		// Notifications also support the Node codex launcher without a .js
+		// suffix. This routing exclusion does not grant descriptor ownership.
+		if script := codexNodeScriptArgvIndex(argv); script >= 0 {
+			switch strings.ToLower(filepath.Base(argv[script])) {
+			case "codex", "codex.exe":
+				k = script
+			}
 		}
 	}
-	k := codexExecutableArgvIndex(argv)
 	if k < 0 {
 		return false
 	}
-	for _, arg := range argv[k+1:] {
-		if arg == "app-server" || arg == "--managed-daemon" || strings.HasPrefix(arg, "--managed-daemon=") {
+	daemon, _ := codexDaemonCommandKind(argv[k+1:])
+	return daemon
+}
+
+func codexDaemonPackagePath(arg string) bool {
+	return strings.Contains(filepath.ToSlash(arg), "/app-server-daemon/")
+}
+
+func codexArgvHasPackageMarker(argv []string) bool {
+	for _, arg := range argv {
+		if codexDaemonPackagePath(arg) {
 			return true
 		}
 	}
 	return false
+}
+
+// Only command-position markers count. Once a positional command/prompt (such
+// as resume's session ID and prompt) begins, its remaining text is data. Unknown
+// leading options with daemon markers remain uncertain rather than pane-owned.
+func codexDaemonCommandKind(args []string) (daemon, uncertain bool) {
+	for k := 0; k < len(args); k++ {
+		arg := args[k]
+		switch arg {
+		case "app-server", "--managed-daemon":
+			return true, false
+		case "--":
+			return false, false
+		case "serve":
+			// Preserve the supported `codex serve --managed-daemon` form.
+			continue
+		case "-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox",
+			"-a", "--ask-for-approval", "-C", "--cd", "-i", "--image", "--enable", "--disable", "--listen":
+			k++ // A value named app-server is still an option value.
+			if k >= len(args) {
+				return false, true
+			}
+			continue
+		case "--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--no-alt-screen", "--search", "--oss":
+			continue
+		}
+		if strings.HasPrefix(arg, "--managed-daemon=") {
+			return true, false
+		}
+		if option, _, ok := strings.Cut(arg, "="); ok {
+			switch option {
+			case "--config", "--model", "--profile", "--sandbox", "--ask-for-approval", "--cd", "--image", "--enable", "--disable", "--listen":
+				continue
+			}
+		}
+		if strings.HasPrefix(arg, "-") {
+			for _, tail := range args[k+1:] {
+				if tail == "app-server" || tail == "--managed-daemon" || strings.HasPrefix(tail, "--managed-daemon=") {
+					return false, true
+				}
+			}
+		}
+		return false, false
+	}
+	return false, false
 }
 
 // Keep the existing executable-position rule for non-package processes:
@@ -159,23 +224,18 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 	if len(argv) == 0 {
 		return false, false
 	}
-	packagePath := func(arg string) bool {
-		return strings.Contains(filepath.ToSlash(arg), "/app-server-daemon/")
-	}
-	if packagePath(argv[0]) {
+	if codexDaemonPackagePath(argv[0]) {
 		return true, true
 	}
-	if script := codexNodeScriptArgvIndex(argv); script >= 0 && packagePath(argv[script]) {
+	if script := codexNodeScriptArgvIndex(argv); script >= 0 && codexDaemonPackagePath(argv[script]) {
 		return true, true
 	}
 	k := codexPaneExecutableArgvIndex(argv)
 	// Retain the existing daemon-flag admission positions. A layout with
 	// options before a non-package script remains unresolved for daemon use.
 	if k >= 0 && k < 2 {
-		for _, arg := range argv[k+1:] {
-			if arg == "app-server" || arg == "--managed-daemon" || strings.HasPrefix(arg, "--managed-daemon=") {
-				return true, true
-			}
+		if daemon, _ := codexDaemonCommandKind(argv[k+1:]); daemon {
+			return true, true
 		}
 	}
 	return k >= 0, false
@@ -189,8 +249,13 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 	if shared {
 		return codex, shared, nil
 	}
-	if IsCodexAppServerArgv(argv) || codexUnresolvedNodeLauncher(argv) {
+	if IsCodexAppServerArgv(argv) || codexArgvHasPackageMarker(argv) || codexUnresolvedNodeLauncher(argv) {
 		return false, false, errors.New("codex process probe: incomplete argv launcher identity")
+	}
+	if k := codexPaneExecutableArgvIndex(argv); k >= 0 {
+		if daemon, uncertain := codexDaemonCommandKind(argv[k+1:]); daemon || uncertain {
+			return false, false, errors.New("codex process probe: incomplete argv launcher identity")
+		}
 	}
 	if script := codexNodeScriptArgvIndex(argv); script >= 0 && codexPaneExecutableArgvIndex(argv) < 0 {
 		return false, false, nil // A known unrelated script's data is not executable identity.
@@ -211,24 +276,22 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 // executable/script position stays excluded and cannot bootstrap a binding.
 func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	argv := ArgvFromPS(comm, args)
-	codex, shared = codexProcessArgvKind(argv)
-	if shared {
-		return codex, shared, nil
-	}
-	uncertain := IsCodexAppServerArgv(argv)
-	if len(argv) > 0 && codexPaneExecutableArgvIndex(argv) < 0 {
+	if len(argv) > 0 {
 		switch strings.ToLower(filepath.Base(argv[0])) {
 		case "node", "nodejs":
-			// Do not treat a split script prefix as an intact unrelated script.
-			uncertain = uncertain || strings.Contains(strings.ToLower(strings.Join(argv[1:], " ")), "codex")
+			// Even ordinary `node .../codex.js resume` is indistinguishable
+			// from a single spaced script path in ps output. Only intact argv
+			// can establish Node script ownership; comm proves the runtime only.
+			if strings.Contains(strings.ToLower(args), "codex") || codexArgvHasPackageMarker(argv) {
+				return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
+			}
 		}
 	}
-	if uncertain || (codexExecutableArgvIndex(argv) < 0 &&
-		strings.Contains(strings.ToLower(args), "codex") &&
-		(strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon"))) {
+	codex, shared, err = codexProcessIntactArgvKind(argv)
+	if err != nil {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
-	return codex, false, nil
+	return codex, shared, nil
 }
 
 // codexProcessPSProbe is the actual fallback decision, with only the second
@@ -247,6 +310,47 @@ func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, s
 	return codexProcessPSKind(string(comm), args)
 }
 
+// Intact argv identifies the supported launch layout, but argv[0] is writable.
+// Confirm the kernel image before granting ownership. Node needs both a known
+// runtime image and the intact script position; ps cannot supply that position.
+// The injected read is a synthetic test seam, never an alternate authority.
+func codexProcessProcKind(raw []byte, readExecutable func() (string, error)) (codex, shared bool, err error) {
+	argv := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+	if len(argv) == 0 || argv[0] == "" {
+		return false, false, errors.New("codex process probe: incomplete executable identity")
+	}
+	codex, shared, err = codexProcessIntactArgvKind(argv)
+	if err != nil {
+		return false, false, err
+	}
+	executable, readErr := readExecutable()
+	if readErr != nil || !filepath.IsAbs(executable) || strings.HasSuffix(executable, " (deleted)") {
+		return false, false, errors.New("codex process probe: incomplete executable identity")
+	}
+	image := strings.ToLower(filepath.Base(executable))
+	launcher := strings.ToLower(filepath.Base(argv[0]))
+	if launcher == "node" || launcher == "nodejs" {
+		if image != "node" && image != "nodejs" {
+			return false, false, errors.New("codex process probe: incomplete executable identity")
+		}
+		return codex, shared, nil
+	}
+	if codex {
+		if codexDaemonPackagePath(argv[0]) {
+			if codexDaemonPackagePath(executable) {
+				return true, true, nil
+			}
+		} else if image == "codex" || image == "codex.exe" {
+			return true, shared || codexDaemonPackagePath(executable), nil
+		}
+		return false, false, errors.New("codex process probe: incomplete executable identity")
+	}
+	if codexDaemonPackagePath(executable) || strings.Contains(image, "codex") || image == "node" || image == "nodejs" {
+		return false, false, errors.New("codex process probe: incomplete executable identity")
+	}
+	return false, false, nil
+}
+
 // codexProcessKind reads a process's command line once and reports whether
 // it is a Codex process and whether it is the shared app-server daemon.
 //
@@ -257,7 +361,9 @@ func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, s
 // prints. ps stays the fallback where /proc is unavailable.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		return codexProcessIntactArgvKind(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
+		return codexProcessProcKind(raw, func() (string, error) {
+			return os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+		})
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}

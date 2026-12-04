@@ -243,54 +243,63 @@ func assertCodexFixtureProcess(t *testing.T, pidFile, wantArgv0, lock string) {
 	if actualErr != nil || wantedErr != nil || !os.SameFile(actual, wanted) {
 		t.Fatal("synthetic process must execute the expected native file, not only spoof argv[0]")
 	}
-	held, err := os.Readlink(filepath.Join(proc, "fd", "9"))
-	if err != nil || held != lock {
-		t.Fatalf("synthetic process must hold its own writer lock: %v", err)
+	held, heldErr := os.Stat(filepath.Join(proc, "fd", "9"))
+	wantedLock, lockErr := os.Stat(lock)
+	if heldErr != nil || lockErr != nil || !os.SameFile(held, wantedLock) {
+		t.Fatalf("synthetic process must hold its own writer lock: fdError=%v lockError=%v", heldErr, lockErr)
 	}
 }
 
 // Retain the old script model as a negative: a shell holding a Codex writer lock
 // does not become a Codex owner because its filename or arguments mention Codex.
 func TestCodexShellNamedFixtureDoesNotOwnWriterLock(t *testing.T) {
-	root := t.TempDir()
-	home := filepath.Join(root, "codex")
-	t.Setenv("CODEX_HOME", home)
-	project := filepath.Join(root, "project")
-	for _, dir := range []string{project, filepath.Join(home, "thread-writer-locks"), filepath.Join(root, "bin")} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const thread = "01a0cc56-3416-7531-9a25-c53c0d193753"
-	lock := filepath.Join(home, "thread-writer-locks", thread+".lock")
-	pidFile := filepath.Join(root, "fixture.pid")
-	fakeCodex := filepath.Join(root, "bin", "codex")
-	script := "#!/bin/sh\nexec 9>>\"$1\"\nprintf '%s\\n' \"$$\" > \"$2\"\nwhile :; do sleep 1; done\n"
-	if err := os.WriteFile(fakeCodex, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	inst := session.NewInstanceWithTool("shell-is-not-codex", project, "codex")
-	inst.Status = session.StatusWaiting
-	tmuxSess := inst.GetTmuxSession()
-	if tmuxSess == nil {
-		t.Fatal("missing tmux session")
-	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock + " " + pidFile); err != nil {
-		t.Fatalf("start non-Codex shell pane: %v", err)
-	}
-	t.Cleanup(func() { _ = tmuxSess.Kill() })
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if raw, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(raw), "\n") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("shell fixture did not open its writer lock")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	assertCodexFixtureProcess(t, pidFile, "/bin/sh", lock)
-	if got := inst.LiveCodexThreadID(); got != "" {
-		t.Fatalf("shell filename or arguments must not establish live Codex ownership: %q", got)
+	for _, name := range []string{"ordinary", "space and ' quote"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), name)
+			home := filepath.Join(root, "codex")
+			t.Setenv("CODEX_HOME", home)
+			project := filepath.Join(root, "project")
+			for _, dir := range []string{project, filepath.Join(home, "thread-writer-locks"), filepath.Join(root, "bin")} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const thread = "01a0cc56-3416-7531-9a25-c53c0d193753"
+			lock := filepath.Join(home, "thread-writer-locks", thread+".lock")
+			pidFile := filepath.Join(root, "fixture.pid")
+			fakeCodex := filepath.Join(root, "bin", "codex")
+			script := "#!/bin/sh\nexec 9>>\"$1\"\nprintf '%s\\n' \"$$\" > \"$2\"\nwhile :; do sleep 1; done\n"
+			if err := os.WriteFile(fakeCodex, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			inst := session.NewInstanceWithTool("shell-is-not-codex", project, "codex")
+			inst.Status = session.StatusWaiting
+			tmuxSess := inst.GetTmuxSession()
+			if tmuxSess == nil {
+				t.Fatal("missing tmux session")
+			}
+			args := []string{fakeCodex, lock, pidFile}
+			for i, arg := range args {
+				args[i] = "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+			}
+			if err := tmuxSess.Start(strings.Join(args, " ")); err != nil {
+				t.Fatalf("start non-Codex shell pane: %v", err)
+			}
+			t.Cleanup(func() { _ = tmuxSess.Kill() })
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if raw, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(raw), "\n") {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("shell fixture did not open its writer lock")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			assertCodexFixtureProcess(t, pidFile, "/bin/sh", lock)
+			if got := inst.LiveCodexThreadID(); got != "" {
+				t.Fatalf("shell filename or arguments must not establish live Codex ownership: %q", got)
+			}
+		})
 	}
 }
