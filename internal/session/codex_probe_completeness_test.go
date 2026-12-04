@@ -21,8 +21,8 @@ func TestCodexPSSharedAuthorityRequiresComm(t *testing.T) {
 		{"reader with daemon data and empty comm", "/opt/bin/codex tools/read-rollout app-server", "", nil, false, false, true},
 		{"reader with confirmed nonowner comm", "/opt/bin/codex tools/read-rollout app-server", "/opt/bin/codex tools/read-rollout", nil, false, false, true},
 		{"daemon comm denied", "/opt/bin/codex app-server", "", os.ErrPermission, false, false, true},
-		{"confirmed Codex daemon", "/opt/bin/codex app-server", "/opt/bin/codex", nil, true, true, false},
-		{"confirmed managed daemon", "/opt/bin/codex --managed-daemon=1", "/opt/bin/codex", nil, true, true, false},
+		{"confirmed Codex daemon", "/opt/bin/codex app-server", "/opt/bin/codex", nil, false, false, true},
+		{"confirmed managed daemon", "/opt/bin/codex --managed-daemon=1", "/opt/bin/codex", nil, false, false, true},
 		{"confirmed package executable", "/srv/packages/app-server-daemon/bin/server --listen", "/srv/packages/app-server-daemon/bin/server", nil, true, true, false},
 		{"confirmed package Node script", "node /srv/packages/app-server-daemon/server.js", "node", nil, false, false, true},
 		{"package executable comm missing", "/srv/packages/app-server-daemon/bin/server", "", nil, false, false, true},
@@ -52,7 +52,8 @@ func TestCodexPSUnconfirmedDaemonCannotBootstrap(t *testing.T) {
 	}{
 		{"missing comm", "/opt/bin/codex tools/read-rollout app-server", "", false},
 		{"confirmed reader", "/opt/bin/codex tools/read-rollout app-server", "/opt/bin/codex tools/read-rollout", false},
-		{"confirmed daemon", "/opt/bin/codex app-server", "/opt/bin/codex", true},
+		{"confirmed daemon", "/opt/bin/codex app-server", "/opt/bin/codex", false},
+		{"confirmed package daemon", "/srv/packages/app-server-daemon/bin/server --listen", "/srv/packages/app-server-daemon/bin/server", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
@@ -210,6 +211,9 @@ func TestCodexDockerProcProbeSkipsConfirmedUnrelatedExecutable(t *testing.T) {
 	}{
 		{"probe shell with Codex script data", []string{"sh", "-lc", "classify codex /srv/app-server-daemon/example"}, "/usr/bin/dash"},
 		{"rollout reader", []string{"tail", "-f", containerProbeRider}, "/usr/bin/tail"},
+		{"unrelated Node script", []string{"node", "/opt/helper.js", containerProbeRider}, "/usr/bin/node"},
+		{"unrelated Node script with maps", []string{"node", "--enable-source-maps", "/opt/First Last/helper.mjs", "/opt/codex.js"}, "/usr/bin/node"},
+		{"unrelated NodeJS script", []string{"nodejs", "/opt/helper.cjs", "app-server"}, "/usr/bin/nodejs"},
 		{"unrelated executable with spaces", []string{"/opt/Agent Tools/reader", containerProbeRider}, "/opt/Agent Tools/reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

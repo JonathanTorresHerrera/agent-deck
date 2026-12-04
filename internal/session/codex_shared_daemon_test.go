@@ -79,12 +79,24 @@ func holdFilesOpen(t *testing.T, paths ...string) int {
 	if !procFSAvailable() {
 		t.Skip("needs /proc")
 	}
-	redirs := make([]string, 0, len(paths))
-	for k, p := range paths {
-		redirs = append(redirs, fmt.Sprintf("%d<'%s'", 3+k, strings.ReplaceAll(p, "'", `'\''`)))
+	files := make([]*os.File, 0, len(paths))
+	closeFiles := func() {
+		for _, file := range files {
+			_ = file.Close()
+		}
+		files = nil
 	}
-	cmd := exec.Command("sh", "-c", "exec "+strings.Join(redirs, " ")+"; exec sleep 300")
-	require.NoError(t, cmd.Start())
+	defer closeFiles()
+	for _, path := range paths {
+		file, err := os.Open(path)
+		require.NoError(t, err)
+		files = append(files, file)
+	}
+	cmd := exec.Command("sleep", "300")
+	cmd.ExtraFiles = files
+	err := cmd.Start()
+	closeFiles()
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		open, _ := procFDLinkTargets(cmd.Process.Pid)
@@ -124,8 +136,9 @@ func TestCodexSharedDaemon_HostKeepsItsThreadBesideARider(t *testing.T) {
 	f.pane(t, nil, []string{f.rollout(t, rider), f.lock(rider), f.rollout(t, host), f.lock(host)})
 
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err, "the rider's thread in the daemon made the host's identity ambiguous")
-	require.Equal(t, host, id)
+	require.ErrorContains(t, err, "uncertain Codex session ID", "shared files cannot certify the current switch identity")
+	require.Empty(t, id)
+	require.Equal(t, host, f.inst.CodexSessionID, "status retains the stored host binding")
 	require.Empty(t, f.inst.LiveCodexThreadID(), "a daemon serving two conversations does not say which one is this pane's")
 }
 
@@ -138,8 +151,9 @@ func TestCodexSharedDaemon_NeverMovesABinding(t *testing.T) {
 	f.pane(t, nil, []string{f.rollout(t, rider), f.lock(rider)})
 
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err)
-	require.Equal(t, host, id, "the host moved onto the rider's thread from the daemon's files")
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id, "neither cached host nor shared rider is current switch evidence")
+	require.Equal(t, host, f.inst.CodexSessionID, "the host binding must not move onto the rider")
 	require.Empty(t, f.inst.LiveCodexThreadID(), "the rider's thread read as the host pane's live thread")
 }
 
@@ -196,8 +210,9 @@ func TestCodexSharedDaemon_SubagentsDoNotCountAsConversations(t *testing.T) {
 
 	require.Equal(t, host, f.inst.LiveCodexThreadID())
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err)
-	require.Equal(t, host, id)
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id, "shared status confirmation is not current switch identity")
+	require.Equal(t, host, f.inst.CodexSessionID)
 }
 
 func TestCodexSharedDaemon_ThreadAPeerClaimsIsNotEvidence(t *testing.T) {
@@ -309,7 +324,7 @@ func TestCodexSharedDaemon_SameHomeOwnLockKeepsPriority(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, shared, paths)
 	require.Equal(t, rider, f.inst.LiveCodexThreadID(), "a sole shared conversation may confirm the same existing binding")
-	require.Equal(t, f.home, codexProcessHome(f.inst))
+	require.Empty(t, codexProcessHome(f.inst), "shared confirmation cannot select a runtime home for a switch")
 	require.Equal(t, rider, f.inst.CodexSessionID)
 }
 
@@ -447,13 +462,13 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"ordinary launcher TUI under app-server path", "/usr/bin/node", "/usr/bin/node /opt/app-server/tools/codex.js resume 01b0", false, false},
 		{"ordinary TUI under managed-daemon path", "/opt/--managed-daemon/bin/codex", "/opt/--managed-daemon/bin/codex resume 01b0", true, false},
 		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
-		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
+		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", false, false},
 		{"other process", "/usr/bin/sh", "/usr/bin/sh -c read", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			codex, shared, err := codexProcessPSKind(tc.comm, tc.args)
-			if tc.name == "ordinary launcher TUI under app-server path" {
-				require.ErrorContains(t, err, "incomplete ps launcher arguments", "comm cannot recover Node script boundaries")
+			if tc.name == "ordinary launcher TUI under app-server path" || tc.name == "daemon executable recovered by comm" {
+				require.ErrorContains(t, err, "incomplete ps launcher arguments", "comm cannot recover script or daemon-command boundaries")
 			} else {
 				require.NoError(t, err)
 			}
@@ -552,6 +567,7 @@ func TestCodexSharedDaemon_LatePackageMarkerCannotAdoptRider(t *testing.T) {
 	f.inst.CodexSessionID = host
 	riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
 	stubCodexPaneProcesses(t, nil, map[int][]string{101: riderFiles})
+	stubCodexPaneProcessPIDs(t, []int{101}, nil)
 	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
 		codex, shared := codexProcessArgvKind([]string{
 			"node", "--enable-source-maps", "/home/u/.codex/packages/app-server-daemon/bin/server.js", "app-server",
@@ -566,8 +582,8 @@ func TestCodexSharedDaemon_LatePackageMarkerCannotAdoptRider(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, paths, "a late package marker must not turn shared rider files into pane-owned evidence")
 	id, err := resolveCurrentCodexIdentity(f.inst, nil)
-	require.NoError(t, err)
-	require.Equal(t, host, id)
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id)
 	require.Empty(t, f.inst.LiveCodexThreadID())
 	require.Equal(t, host, f.inst.CodexSessionID)
 }
@@ -735,6 +751,7 @@ func TestCodexSharedDaemon_ToolOpenedRolloutCannotOverrideHost(t *testing.T) {
 					riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
 					argv := append(append([]string(nil), tc.argv...), riderFiles[0])
 					stubCodexPaneProcesses(t, nil, map[int][]string{100: riderFiles, 101: hostFiles})
+					stubCodexPaneProcessPIDs(t, []int{100, 101}, nil)
 					codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
 						var codex, shared bool
 						var err error
@@ -770,8 +787,13 @@ func TestCodexSharedDaemon_ToolOpenedRolloutCannotOverrideHost(t *testing.T) {
 					require.Equal(t, wantFiles, paths)
 					require.Equal(t, want, f.inst.LiveCodexThreadID())
 					id, err := resolveCurrentCodexIdentity(f.inst, nil)
-					require.NoError(t, err)
-					require.Equal(t, want, id)
+					if tc.own {
+						require.NoError(t, err)
+						require.Equal(t, want, id)
+					} else {
+						require.ErrorContains(t, err, "uncertain Codex session ID")
+						require.Empty(t, id, "shared confirmation cannot authorize an active switch")
+					}
 					require.Equal(t, host, f.inst.CodexSessionID, "observation must not mutate the stored binding")
 					if tc.own {
 						require.Positive(t, toolReads, "the positive control must actually consult owned descriptors")
@@ -983,7 +1005,7 @@ func TestCodexProcessPSProbeRecoversOrdinarySpacedExecutable(t *testing.T) {
 		{"ordinary spaced executable", "/Users/First Middle Last/tools/codex resume", "/Users/First Middle Last/tools/codex", nil, true, true, false, false},
 		{"spaced package executable", "/srv/Agent Home/packages/app-server-daemon/bin/server --listen unix://", "/srv/Agent Home/packages/app-server-daemon/bin/server", nil, true, true, true, false},
 		{"confirmed ordinary comm", "/opt/bin/codex resume", "/opt/bin/codex", nil, true, true, false, false},
-		{"confirmed daemon comm", "/opt/bin/codex app-server", "/opt/bin/codex", nil, true, true, true, false},
+		{"confirmed daemon comm", "/opt/bin/codex app-server", "/opt/bin/codex", nil, true, false, false, true},
 		{"unrelated fast path", "/bin/sh -c read", "", nil, false, false, false, false},
 		{"comm denied", "/Users/First Last/tools/codex resume", "", os.ErrPermission, true, false, false, true},
 		{"comm empty", "/Users/First Last/tools/codex resume", "", nil, true, false, false, true},
@@ -1091,6 +1113,40 @@ func TestCodexPSNodeScriptBoundariesRefuseOwnership(t *testing.T) {
 			})
 			require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
 			require.Equal(t, 1, reads)
+			require.False(t, codex)
+			require.False(t, shared)
+		})
+	}
+}
+
+func TestCodexPSNativeDaemonMarkersRemainUncertain(t *testing.T) {
+	const executable = "/Users/First Last/bin/codex"
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		intactShared bool
+	}{
+		{"app-server prompt", []string{"app-server --listen unix://"}, false},
+		{"managed flag prompt", []string{"--managed-daemon --listen unix://"}, false},
+		{"native daemon command", []string{"app-server", "--listen", "unix://"}, true},
+		{"native managed serve", []string{"serve", "--managed-daemon=1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := append([]string{executable}, tc.args...)
+			codex, shared, err := codexProcessProcKind([]byte(strings.Join(argv, "\x00")+"\x00"), func() (string, error) {
+				return executable, nil
+			})
+			require.NoError(t, err, "intact argv retains the command/prompt distinction")
+			require.True(t, codex)
+			require.Equal(t, tc.intactShared, shared)
+
+			reads := 0
+			codex, shared, err = codexProcessPSProbe(strings.Join(argv, " "), func() ([]byte, error) {
+				reads++
+				return []byte(executable), nil
+			})
+			require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			require.Equal(t, 1, reads, "the native image is confirmed, but the argument boundary is not")
 			require.False(t, codex)
 			require.False(t, shared)
 		})

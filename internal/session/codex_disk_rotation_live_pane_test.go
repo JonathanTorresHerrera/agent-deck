@@ -144,8 +144,9 @@ func TestCodexDiskScan_KnownPeerDoesNotMakeCurrentBindingUncertain(t *testing.T)
 	stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 200}}, nil)
 
 	id, err := resolveCurrentCodexIdentity(inst, map[string]bool{sibling: true})
-	require.NoError(t, err)
-	require.Equal(t, own, id)
+	require.ErrorContains(t, err, "uncertain Codex session ID", "excluding a peer does not establish the pane's current switch identity")
+	require.Empty(t, id)
+	require.Equal(t, own, inst.CodexSessionID, "status keeps the cached binding without authorizing a switch")
 }
 
 func TestCodexDiskScan_UncertainRiderSwitchDoesNotExportCachedThread(t *testing.T) {

@@ -183,7 +183,9 @@ func TestCodexSharedAdmissionRejectsIncompleteOwnRefresh(t *testing.T) {
 			paths, err := f.inst.openCodexProcessPaths()
 			require.ErrorIs(t, err, failure)
 			require.Equal(t, []string{f.lock(ownID)}, paths, "retain partial own evidence, never append daemon files")
+			daemonRead = false
 			require.Empty(t, f.inst.LiveCodexThreadID())
+			require.True(t, daemonRead, "the live observation must reach the daemon scan before its refresh fails")
 			require.Empty(t, f.inst.CodexSessionID)
 		})
 	}

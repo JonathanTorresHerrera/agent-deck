@@ -3908,52 +3908,74 @@ func (i *Instance) extractAcceptedCodexSessionIDFromOutput(output []byte) string
 	return ""
 }
 
-func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
-	fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+// codexRotationFDTargets is the per-process observation seam. The
+// rotation path requires complete evidence from every own process before using
+// even an otherwise accepted rollout; a later unreadable FD may name a peer.
+var codexRotationFDTargets = func(pid int) ([]string, error) {
+	return codexRotationFDTargetsIn(filepath.Join("/proc", strconv.Itoa(pid), "fd"), os.Readlink)
+}
+
+func codexRotationFDTargetsIn(fdDir string, readlink func(string) (string, error)) ([]string, error) {
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return "", fmt.Errorf("codex process probe: read %s: %w", fdDir, err)
+		return nil, fmt.Errorf("codex process probe: read %s: %w", fdDir, err)
 	}
-
+	var targets []string
 	var probeErr error
 	for _, entry := range entries {
 		targetPath := filepath.Join(fdDir, entry.Name())
-		target, err := os.Readlink(targetPath)
+		target, err := readlink(targetPath)
 		if err != nil {
-			probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: readlink %s: %w", targetPath, err))
+			// ENOENT means the descriptor closed during the scan. Permission
+			// and all other failures leave potentially live ownership unread.
+			if !os.IsNotExist(err) {
+				probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: readlink %s: %w", targetPath, err))
+			}
 			continue
 		}
+		targets = append(targets, target)
+	}
+	return targets, probeErr
+}
+
+func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
+	targets, err := codexRotationFDTargets(pid)
+	if err != nil {
+		return "", err
+	}
+	for _, target := range targets {
 		if candidateID := extractCodexSessionIDFromPath(target); candidateID != "" {
 			if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
 				return sessionID, nil
 			}
 		}
 	}
-	return "", probeErr
+	return "", nil
 }
 
-// queryCodexSessionFromHostProcFD is the rotation probe: the first rollout
-// the pane's own Codex processes hold open names the thread. Codex's shared
-// app-server daemon is skipped. It sits in the pane of the session that
-// started it and holds every thread it serves, so its first rollout may be a
-// rider's. The probe can only move a binding, and the daemon's files never may
-// (codexSharedDaemonEvidence); the identity steps before it still read them.
+// queryCodexSessionFromHostProcFD is the rotation probe. Only a complete scan
+// of the pane's own Codex processes can name its rollout. The shared app-server
+// daemon holds rider files and is never allowed to move a binding.
 func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
 	procs, probeErr := codexPaneProcesses(i)
 	if probeErr != nil {
 		return "", probeErr
 	}
+	var candidate string
 	for _, p := range procs {
 		if p.shared {
 			continue
 		}
 		sessionID, err := i.extractCodexSessionIDFromProcFD(p.pid)
-		if sessionID != "" {
-			return sessionID, nil
-		}
 		probeErr = errors.Join(probeErr, err)
+		if candidate == "" {
+			candidate = sessionID
+		}
 	}
-	return "", probeErr
+	if probeErr != nil {
+		return "", probeErr
+	}
+	return candidate, nil
 }
 
 func codexProcFDProbeScript(procRoot string) string {
@@ -3966,7 +3988,7 @@ if [ "$#" -eq 0 ] || [ -z "$1" ]; then
 fi
 # Only executable/script positions establish an owner. A package launcher
 # excludes shared files; package text in data never establishes its identity.
-case "$1" in */app-server-daemon/*) printf 'shared\n'; exit 0 ;; esac
+case "$1" in */app-server-daemon/*) printf 'shared-package\n'; exit 0 ;; esac
 daemon_flags=1
 runtime_kind=native
 case "${1##*/}" in
@@ -3981,10 +4003,11 @@ case "${1##*/}" in
 		if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
 		case "$1" in
 			''|-*) printf 'incomplete\n'; exit 0 ;;
-			*/app-server-daemon/*) printf 'shared\n'; exit 0 ;;
+			*/app-server-daemon/*) printf 'shared-node\n'; exit 0 ;;
 		esac
 		case "${1##*/}" in
 			[cC][oO][dD][eE][xX].[jJ][sS]) shift ;;
+			*.js|*.mjs|*.cjs) printf 'unrelated-node\n'; exit 0 ;;
 			*) printf 'incomplete\n'; exit 0 ;;
 		esac
 		;;
@@ -4019,7 +4042,7 @@ done
 if [ "$daemon_marker" -eq 1 ]; then
 	# Preserve the existing incomplete result for flag-based daemons whose
 	# Node script follows options. Package launcher positions were handled above.
-	if [ "$daemon_flags" -eq 1 ]; then printf 'shared\n'; else printf 'incomplete\n'; fi
+	if [ "$daemon_flags" -eq 1 ]; then printf 'shared-%s\n' "$runtime_kind"; else printf 'incomplete\n'; fi
 else
 	printf 'ordinary-%s\n' "$runtime_kind"
 fi`
@@ -4052,7 +4075,29 @@ for p in "$proc_root"/[0-9]*; do
 		continue
 	fi
 	case "$classification" in
-		shared) continue ;;
+		shared-native|shared-node|shared-package|unrelated-node)
+			# An argv exclusion still needs a confirmed kernel image. Never
+			# inspect these descriptors, even when executable evidence fails.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "$classification:$executable" in
+				shared-package:*/app-server-daemon/*) continue ;;
+				*:*/app-server-daemon/*) incomplete=1; continue ;;
+			esac
+			case "$classification:${executable##*/}" in
+				shared-native:[cC][oO][dD][eE][xX]|shared-native:[cC][oO][dD][eE][xX].[eE][xX][eE]) ;;
+				shared-node:[nN][oO][dD][eE]|shared-node:[nN][oO][dD][eE][jJ][sS]|unrelated-node:[nN][oO][dD][eE]|unrelated-node:[nN][oO][dD][eE][jJ][sS]) ;;
+				*) incomplete=1 ;;
+			esac
+			continue
+			;;
 		unconfirmed)
 			# An intact non-owner argv is not enough to prove absence. Use
 			# the kernel executable link only to exclude an unrelated process;
@@ -4334,7 +4379,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	if i.shouldRunCodexProcessProbe(forceProbe) {
 		sessionID, missingDep, probeErr := i.queryCodexSessionFromProcessFiles()
 		sessionID = i.filterCodexProcessProbeCandidate(sessionID)
-		if sessionID != "" {
+		if probeErr == nil && sessionID != "" {
 			changed := sessionID != i.CodexSessionID
 			if changed {
 				sessionLog.Debug(

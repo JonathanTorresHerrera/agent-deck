@@ -68,6 +68,20 @@ func codexArgvHasPackageMarker(argv []string) bool {
 	return false
 }
 
+// IsCodexNativeArgv recognizes the supported native executable names. A name
+// merely containing "codex" is not executable identity. Keep notification
+// pane admission and daemon-command classification on this same boundary.
+func IsCodexNativeArgv(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
+	case "codex", "codex.exe":
+		return true
+	}
+	return false
+}
+
 // Only command-position markers count. Once a positional command/prompt (such
 // as resume's session ID and prompt) begins, its remaining text is data. Unknown
 // leading options with daemon markers remain uncertain rather than pane-owned.
@@ -171,9 +185,10 @@ func codexPaneExecutableArgvIndex(argv []string) int {
 	if len(argv) == 0 {
 		return -1
 	}
-	switch strings.ToLower(filepath.Base(argv[0])) {
-	case "codex", "codex.exe":
+	if IsCodexNativeArgv(argv) {
 		return 0
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
 	case "node", "nodejs":
 		k := 1
 		for k < len(argv) && argv[k] == "--enable-source-maps" {
@@ -218,8 +233,8 @@ func codexUnresolvedNodeLauncher(argv []string) bool {
 }
 
 // Package daemons need not contain "codex" in either their home or binary name.
-// Only executable/script positions can authorize shared-file bootstrap. The
-// broader exported marker remains an exclusion, never shared evidence itself.
+// Only executable/script positions identify a shared process. A broader
+// package-marker match remains an exclusion, never shared evidence itself.
 func codexProcessArgvKind(argv []string) (codex, shared bool) {
 	if len(argv) == 0 {
 		return false, false
@@ -272,8 +287,8 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 }
 
 // ps loses argument boundaries. comm can recover a spaced executable, but
-// not a launcher's spaced script. A package mention outside a confirmed
-// executable/script position stays excluded and cannot bootstrap a binding.
+// not a launcher's script or a native daemon command embedded in one prompt.
+// Only a confirmed package executable independently identifies a shared daemon.
 func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	argv := ArgvFromPS(comm, args)
 	if len(argv) > 0 {
@@ -289,6 +304,12 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	}
 	codex, shared, err = codexProcessIntactArgvKind(argv)
 	if err != nil {
+		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
+	}
+	if shared && !codexDaemonPackagePath(strings.TrimSpace(comm)) {
+		// `codex "app-server --listen unix://"` and a real app-server
+		// invocation have the same ps text. comm proves the native image,
+		// not these argument boundaries; neither can grant shared authority.
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
 	return codex, shared, nil
@@ -380,8 +401,9 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 }
 
 // codexSharedDaemonEvidence picks, from the files a shared app-server daemon
-// in the pane's tree holds open, the ones that count as this pane's own
-// evidence. The rules, in order:
+// in the pane's tree holds open, the ones that may confirm this pane's stored
+// status binding. They never supply current identity for a switch, runtime
+// home selection or native-resume verification. The rules, in order:
 //
 //   - The pane's own Codex processes are the authority on its thread: when
 //     they hold a conversation's rollout or writer lock, nothing the daemon

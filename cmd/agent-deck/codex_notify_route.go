@@ -24,6 +24,8 @@ import (
 //   - daemon: Codex's shared app-server. Its environment names whichever TUI
 //     started it and says nothing about the thread. Only the session store
 //     can: the event goes to the one session bound to the thread, or nowhere.
+//   - unconfirmed: a Codex-like executable has an unsupported name. It may
+//     be a daemon, so it also requires a stored binding, without env fallback.
 //   - unknown: the parent could not be read or is not Codex. The store
 //     decides when it can; otherwise the event keeps its old destination
 //     without evidence, so it can bootstrap an unbound session but never move
@@ -38,6 +40,7 @@ const (
 	codexNotifyFromUnknown codexNotifySource = iota
 	codexNotifyFromPane
 	codexNotifyFromDaemon
+	codexNotifyFromUnconfirmed
 )
 
 func (s codexNotifySource) String() string {
@@ -46,6 +49,8 @@ func (s codexNotifySource) String() string {
 		return "pane"
 	case codexNotifyFromDaemon:
 		return "daemon"
+	case codexNotifyFromUnconfirmed:
+		return "unconfirmed"
 	default:
 		return "unknown"
 	}
@@ -77,6 +82,10 @@ func classifyCodexNotifySource() codexNotifySource {
 			return codexNotifyFromDaemon
 		case isCodexArgv(argv):
 			return codexNotifyFromPane
+		case strings.Contains(strings.ToLower(filepath.Base(argv[0])), "codex"):
+			// A renamed native executable may run the shared daemon. This
+			// substring only withholds trust; it never proves pane ownership.
+			return codexNotifyFromUnconfirmed
 		case !isNotifyWrapperArgv(argv):
 			return codexNotifyFromUnknown
 		}
@@ -90,11 +99,11 @@ func classifyCodexNotifySource() codexNotifySource {
 }
 
 // isCodexArgv reports whether the process is the Codex executable itself.
-// Only argv[0] counts: the process that spawns notify is the native Codex
-// binary, and an interpreter running a script whose name mentions codex
+// Only the supported native names at argv[0] count, matching the daemon
+// classifier. An interpreter running a script whose name mentions codex
 // (`python3 codex_bridge.py`) is a wrapper of unknown provenance, not a pane.
 func isCodexArgv(argv []string) bool {
-	return len(argv) > 0 && strings.Contains(strings.ToLower(filepath.Base(argv[0])), "codex")
+	return session.IsCodexNativeArgv(argv)
 }
 
 // isCodexAppServerArgv reports whether argv is Codex's app-server
@@ -203,6 +212,11 @@ func routeCodexNotify(envID, threadID string, threadFromPayload bool, cwd string
 		if !threadFromPayload || threadID == "" {
 			// The inherited CODEX_SESSION_ID names the daemon's first TUI.
 			return codexNotifyRoute{reason: "daemon_event_without_thread"}
+		}
+		return routeCodexNotifyByBinding(envID, threadID, cwd, false)
+	case codexNotifyFromUnconfirmed:
+		if !threadFromPayload || threadID == "" {
+			return codexNotifyRoute{reason: "unconfirmed_event_without_thread"}
 		}
 		return routeCodexNotifyByBinding(envID, threadID, cwd, false)
 	default:

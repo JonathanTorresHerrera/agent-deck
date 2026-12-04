@@ -144,3 +144,29 @@ func TestChainRequiresTwoDeliveredObservations(t *testing.T) {
 		}
 	}
 }
+
+func TestChainAccountsOnlyDeliveredObservations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		statuses [2]string
+		passed   bool
+	}{
+		{"both-delivered", [2]string{"observed", "observed"}, true},
+		{"first-refused", [2]string{"refused", "observed"}, false},
+		{"second-refused", [2]string{"observed", "refused"}, false},
+		{"both-refused", [2]string{"refused", "refused"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := chainEvidence{lostAnswerAck: true, answerApplied: true}
+			counts := map[string]int{"answer": 1, "stop": 1, "receipt": 2, "observe": 2}
+			for _, status := range tc.statuses {
+				if evidence.delivered(native.Request{Operation: "observe"}, native.Response{Status: status}) {
+					t.Fatal("observation exchange finished the chain")
+				}
+			}
+			if got := evidence.passed(counts); got != tc.passed {
+				t.Fatalf("chain passed = %v for delivered statuses %v, want %v", got, tc.statuses, tc.passed)
+			}
+		})
+	}
+}

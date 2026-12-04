@@ -103,9 +103,12 @@ func TestCodexHookEventEndsTurn(t *testing.T) {
 
 func stubCodexPaneOpenPaths(t *testing.T, paths []string, err error) {
 	t.Helper()
-	restore := codexPaneOpenPaths
-	t.Cleanup(func() { codexPaneOpenPaths = restore })
+	// These fixtures supply the pane's own paths. Keep status confirmation and
+	// the identity-only channel explicit rather than inheriting shared trust.
+	restore, restoreOwn := codexPaneOpenPaths, codexPaneOwnPaths
+	t.Cleanup(func() { codexPaneOpenPaths, codexPaneOwnPaths = restore, restoreOwn })
 	codexPaneOpenPaths = func(*Instance) ([]string, error) { return paths, err }
+	codexPaneOwnPaths = func(*Instance) ([]string, error) { return paths, err }
 }
 
 func TestLiveCodexThreadID(t *testing.T) {
@@ -126,7 +129,7 @@ func TestLiveCodexThreadID(t *testing.T) {
 	}{
 		{"fresh composer holds only its lock", []string{"/dev/null", lock(a)}, nil, a},
 		{"idle thread holds lock and rollout", []string{lock(a), rollout(a)}, nil, a},
-		{"after /new two threads are open", []string{lock(a), lock(b), rollout(a)}, nil, ""},
+		{"after new two threads are open", []string{lock(a), lock(b), rollout(a)}, nil, ""},
 		{"lock outside this Codex home", []string{"/elsewhere/thread-writer-locks/" + a + ".lock"}, nil, ""},
 		{"incomplete probe", []string{lock(a)}, errors.New("partial"), ""},
 		{"no Codex files", []string{"/dev/null"}, nil, ""},

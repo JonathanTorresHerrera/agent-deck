@@ -115,8 +115,8 @@ func TestIssue2394_EmptyProbeErrorDoesNotPermitDiskBootstrap(t *testing.T) {
 						calls++
 						return nil, probe.err
 					}
-					restorePaths := codexPaneOpenPaths
-					t.Cleanup(func() { codexPaneOpenPaths = restorePaths })
+					restorePaths, restoreOwn := codexPaneOpenPaths, codexPaneOwnPaths
+					t.Cleanup(func() { codexPaneOpenPaths, codexPaneOwnPaths = restorePaths, restoreOwn })
 					pathCalls := 0
 					codexPaneOpenPaths = func(*Instance) ([]string, error) {
 						if calls != 0 {
@@ -125,6 +125,7 @@ func TestIssue2394_EmptyProbeErrorDoesNotPermitDiskBootstrap(t *testing.T) {
 						pathCalls++
 						return nil, nil
 					}
+					codexPaneOwnPaths = codexPaneOpenPaths
 
 					want := ""
 					if probe.err == nil {

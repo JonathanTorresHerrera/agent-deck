@@ -172,6 +172,15 @@ func (e *chainEvidence) receipt(request native.Request, response native.Response
 	return response.Receipt.Operation == "stop"
 }
 
+// Call only after the complete response was written to the downstream peer.
+// A delivered refusal is a valid exchange, but is not an observation.
+func (e *chainEvidence) delivered(request native.Request, response native.Response) bool {
+	if request.Operation == "observe" && response.Status == "observed" {
+		e.observed++
+	}
+	return e.receipt(request, response)
+}
+
 func (e chainEvidence) passed(counts map[string]int) bool {
 	return e.lostAnswerAck && e.answerApplied && counts["answer"] == 1 && counts["stop"] == 1 && counts["receipt"] == 2 && counts["observe"] == 2 && e.observed == 2
 }
@@ -291,12 +300,7 @@ func run() error {
 			if n, err := io.Copy(conn, bytes.NewReader(out)); err != nil || n != int64(len(out)) {
 				return false, closed
 			}
-			// Refused observe requests are valid protocol exchanges, but do
-			// not prove the expected observation reached the downstream peer.
-			if request.Operation == "observe" && response.Status == "observed" {
-				evidence.observed++
-			}
-			return evidence.receipt(request, response), nil
+			return evidence.delivered(request, response), nil
 		}()
 		if err != nil {
 			return closed

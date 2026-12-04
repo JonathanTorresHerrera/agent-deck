@@ -1465,6 +1465,13 @@ func TestFailedPublicationRevokesOnlyItsCreatedRecord(t *testing.T) {
 			ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: func(fd int) error {
 				syncs++
 				if syncs == 2 {
+					if _, err := os.Lstat(filepath.Join(root, "."+name+".pending")); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("second sync must follow removal of the pending name")
+					}
+					created, err := os.ReadFile(filepath.Join(root, name))
+					if err != nil || !bytes.Equal(created, []byte(`{"status":"passed"}`)) {
+						t.Fatal("second sync must follow creation of the final record")
+					}
 					if kind == "foreign-final" {
 						if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-created")) != nil || os.WriteFile(filepath.Join(root, name), foreign, 0600) != nil || statAt(fd, name, &replacement, atSymlinkNoFollow) != nil {
 							t.Fatal("controlled foreign replacement")

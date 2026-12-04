@@ -24,14 +24,34 @@ var codexThreadWriterLockPathRE = regexp.MustCompile(`/thread-writer-locks/([0-9
 // open. A non-nil error means the list may be incomplete. Test seam.
 var codexPaneOpenPaths = (*Instance).openCodexProcessPaths
 
+// codexPaneOwnPaths is identity evidence for a switch or native resume. Shared
+// daemon files may confirm status, but never prove the pane's current thread.
+// Keep this separate from codexPaneOpenPaths so that confirmation cannot lose
+// its provenance when an identity-critical caller consumes a list of paths.
+var codexPaneOwnPaths = (*Instance).openCodexOwnProcessPaths
+
 // codexPaneProcessPIDs lists the pane's live Codex processes. A non-nil error
 // means the list may be incomplete. Test seam.
 var codexPaneProcessPIDs = (*Instance).collectCodexProcessCandidates
 
-// openCodexProcessPaths lists what the pane's own Codex processes hold open,
-// plus the files of Codex's shared app-server daemon that may count as this
-// pane's (codexSharedDaemonEvidence). The daemon runs in the pane of the
-// session that started it and holds every thread it serves, riders' included.
+func (i *Instance) openCodexOwnProcessPaths() ([]string, error) {
+	procs, probeErr := codexPaneProcesses(i)
+	var own []string
+	for _, p := range procs {
+		if p.shared {
+			continue
+		}
+		paths, err := codexProcessOpenFiles(p.pid)
+		own = append(own, paths...)
+		probeErr = errors.Join(probeErr, err)
+	}
+	return own, probeErr
+}
+
+// openCodexProcessPaths lists own paths plus shared files that may confirm
+// this pane's stored status binding (codexSharedDaemonEvidence). The daemon
+// holds every thread it serves, riders' included. Switch identity, home and
+// resume verification use openCodexOwnProcessPaths instead.
 func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	procs, probeErr := codexPaneProcesses(i)
 	var own, shared []string
@@ -105,11 +125,10 @@ func procFDLinkTargetsIn(fdDir string, readlink func(string) (string, error)) ([
 	return targets, probeErr
 }
 
-// LiveCodexThreadID returns the single Codex thread the pane's live Codex
-// process owns, from the rollout and writer lock it holds open under this
-// instance's Codex home. It returns "" when the evidence is incomplete or
-// names more than one thread (for example after /new, while the old rollout is
-// still open), so callers fail closed rather than guess.
+// LiveCodexThreadID returns the single thread supported by the pane's status
+// evidence under this instance's Codex home. A shared daemon can only confirm
+// an existing binding here; that confirmation is not current identity for an
+// account switch. Incomplete or ambiguous evidence returns "".
 func (i *Instance) LiveCodexThreadID() string {
 	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
 		return ""
@@ -118,7 +137,16 @@ func (i *Instance) LiveCodexThreadID() string {
 	if err != nil {
 		return ""
 	}
-	lockDir := filepath.Join(ExpandPath(i.getCodexHomeDir()), "thread-writer-locks")
+	id, _ := codexThreadIdentityFromPaths(paths, i.getCodexHomeDir())
+	return id
+}
+
+// codexThreadIdentityFromPaths preserves writer-lock evidence even before its
+// rollout exists. The caller chooses the provenance of paths; this helper does
+// not turn shared confirmation into own-process authority. The second result
+// reports ambiguity between observed thread IDs.
+func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
+	lockDir := filepath.Join(ExpandPath(home), "thread-writer-locks")
 	if resolved, err := filepath.EvalSymlinks(lockDir); err == nil {
 		lockDir = resolved
 	}
@@ -136,15 +164,15 @@ func (i *Instance) LiveCodexThreadID() string {
 				id = m[1]
 			}
 		}
-		if id == "" || CodexSubagentThread(id, i.getCodexHomeDir()) {
+		if id == "" || CodexSubagentThread(id, home) {
 			continue
 		}
 		if owned != "" && owned != id {
-			return ""
+			return "", true
 		}
 		owned = id
 	}
-	return owned
+	return owned, false
 }
 
 // liveCodexBootstrapEvidence reports what the pane's live Codex process says

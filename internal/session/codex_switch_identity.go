@@ -20,8 +20,11 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		return "", fmt.Errorf("Codex identity is not locally resolvable")
 	}
 	home := inst.getCodexHomeDir()
-	if liveHome := codexProcessHome(inst); liveHome != "" {
-		home = liveHome
+	paths, probeErr := codexPaneOwnPaths(inst)
+	if probeErr == nil {
+		if liveHome := codexProcessHomeFromPaths(inst, paths); liveHome != "" {
+			home = liveHome
+		}
 	}
 	cwd := canonicalDir(inst.EffectiveWorkingDir())
 	valid := func(path string) bool {
@@ -31,8 +34,21 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 	// Parent Codex processes also keep their child review rollouts open.
 	// Filter by session_meta before counting ownership; raw FD/thread counts
 	// incorrectly make a single resumed user conversation look ambiguous.
-	paths, probeErr := codexPaneOpenPaths(inst)
+	ownThread := ""
 	if probeErr == nil {
+		var conversationPaths []string
+		lockDir := codexWriterLockDir(home)
+		for _, path := range paths {
+			id := codexOpenFileThread(path, lockDir)
+			if id != "" && !excluded[id] && codexConversationFile(path, id, home) {
+				conversationPaths = append(conversationPaths, path)
+			}
+		}
+		var ambiguous bool
+		ownThread, ambiguous = codexThreadIdentityFromPaths(conversationPaths, home)
+		if ambiguous {
+			return "", fmt.Errorf("ambiguous Codex session ID: multiple process-owned threads; refusing to guess")
+		}
 		userIDs := map[string]bool{}
 		for _, path := range paths {
 			fileID := extractCodexSessionIDFromPath(path)
@@ -82,8 +98,11 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		// instance has no stronger claim to that disk candidate than a bound
 		// one. Require completed absence or matching live ownership, including
 		// a writer lock whose rollout is not itself held open by the pane.
-		threadID, live := inst.liveCodexBootstrapEvidence()
-		if !live || threadID == candidates[0] {
+		if ownThread == candidates[0] {
+			return candidates[0], nil
+		}
+		pids, err := codexPaneProcessPIDs(inst)
+		if ownThread == "" && err == nil && len(pids) == 0 {
 			return candidates[0], nil
 		}
 		noteCodexDiskMoveRefused(inst, candidates[0])
@@ -92,13 +111,18 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		return "", fmt.Errorf("uncertain Codex session ID: live pane has a newer rollout without process-owned evidence; refusing to guess")
 	}
 	if inst.CodexSessionID != "" {
-		if probeErr != nil {
-			// A lost descriptor can hide the current thread even when both
-			// it and the cached rollout predate this launch. Only a separate
-			// complete absence probe can make cached recovery safe here.
+		if ownThread != inst.CodexSessionID {
+			// An empty own snapshot is not proof that the cached thread is
+			// current: a new composer may hold a different writer lock without
+			// a rollout, or open it just after this observation. Shared daemon
+			// confirmation never substitutes for this own evidence. Preserve
+			// exact cached recovery only after independent complete absence.
 			pids, err := codexPaneProcessPIDs(inst)
-			if err != nil || len(pids) > 0 {
-				return "", fmt.Errorf("uncertain Codex session ID: incomplete process-owned evidence; refusing cached switch identity: %w", probeErr)
+			if ownThread != "" || err != nil || len(pids) > 0 {
+				if probeErr != nil {
+					return "", fmt.Errorf("uncertain Codex session ID: incomplete process-owned evidence; refusing cached switch identity: %w", probeErr)
+				}
+				return "", fmt.Errorf("uncertain Codex session ID: no matching own-process evidence; refusing cached switch identity")
 			}
 		}
 		path := codexRolloutPathInHome(inst.CodexSessionID, home)
@@ -253,7 +277,7 @@ func codexSwitchHookWarnings(sourceHome, targetHome string) []string {
 // open by the replacement pane in the requested home is fresh native evidence
 // even when notify hooks are missing or awaiting Codex trust approval.
 func observeNativeCodexResume(inst *Instance, id, home string) bool {
-	paths, err := codexPaneOpenPaths(inst)
+	paths, err := codexPaneOwnPaths(inst)
 	if err != nil {
 		return false
 	}
@@ -279,10 +303,14 @@ func codexProcessHome(inst *Instance) string {
 	if inst == nil || !inst.CodexRolloutIsResolvableLocally() {
 		return ""
 	}
-	paths, err := codexPaneOpenPaths(inst)
+	paths, err := codexPaneOwnPaths(inst)
 	if err != nil {
 		return ""
 	}
+	return codexProcessHomeFromPaths(inst, paths)
+}
+
+func codexProcessHomeFromPaths(inst *Instance, paths []string) string {
 	home := ""
 	for _, path := range paths {
 		if extractCodexSessionIDFromPath(path) == "" {

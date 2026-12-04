@@ -125,9 +125,9 @@ func TestCodexDockerProcProbeRequiresExecutableOwner(t *testing.T) {
 func TestCodexDockerProcProbePackageMarkersRequireLauncherPosition(t *testing.T) {
 	const daemon = "/srv/First Last/packages/app-server-daemon/bin/server.js"
 	for _, tc := range []struct {
-		name   string
-		argv   []string
-		shared bool
+		name     string
+		argv     []string
+		excluded bool
 	}{
 		{"package executable", []string{daemon}, true},
 		{"package Node script", []string{"node", daemon}, true},
@@ -138,7 +138,7 @@ func TestCodexDockerProcProbePackageMarkersRequireLauncherPosition(t *testing.T)
 		{"Codex exact package data", []string{"codex", daemon}, false},
 		{"Node Codex package data", []string{"node", "/opt/codex.js", daemon}, false},
 		{"Node maps Codex package data", []string{"node", "--enable-source-maps", "/opt/codex.js", daemon}, false},
-		{"unrelated script package data", []string{"node", "/opt/reader.js", daemon}, false},
+		{"unrelated script package data", []string{"node", "/opt/reader.js", daemon}, true},
 		{"unsupported launcher package data", []string{"node", "--require", "/opt/preload.js", daemon}, false},
 		{"package data before daemon flag", []string{"codex", daemon, "app-server"}, false},
 		{"package data after daemon flag", []string{"codex", "app-server", daemon}, false},
@@ -146,22 +146,27 @@ func TestCodexDockerProcProbePackageMarkersRequireLauncherPosition(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerOwnerProbeFixture(t)
 			f.writeProcess(t, "100", tc.argv, containerProbeRider)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "100"), tc.argv[0])
 			want := codexProbeIncompleteSentinel
-			if tc.shared {
+			if tc.excluded {
 				want = ""
 			}
+			expectedExcludedRead := ""
+			if tc.excluded {
+				expectedExcludedRead = filepath.Join(f.root, "100", "exe") + "\n"
+			}
 			out, calls := f.probe(t)
-			if out != want || calls != "" {
+			if out != want || calls != expectedExcludedRead {
 				t.Fatalf("launcher-only package exclusion: output=%q want=%q calls=%q", out, want, calls)
 			}
 			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
 			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
 			out, calls = f.probe(t)
 			wantMixed := containerProbeOwn
-			if !tc.shared {
+			if !tc.excluded {
 				wantMixed += "\n" + codexProbeIncompleteSentinel
 			}
-			if out != wantMixed || calls != filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
+			if out != wantMixed || calls != expectedExcludedRead+expectedExcludedRead+filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
 				t.Fatalf("mixed scan must exclude marked descriptors: output=%q want=%q calls=%q", out, wantMixed, calls)
 			}
 		})
@@ -235,6 +240,100 @@ func TestCodexDockerProcProbeRefusesExecutableMismatch(t *testing.T) {
 			out, calls = f.probe(t)
 			if out != containerProbeOwn+"\n"+codexProbeIncompleteSentinel || calls != expectedImageRead+expectedImageRead+filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
 				t.Fatalf("mixed evidence must retain only verified owner and uncertainty: output=%q calls=%q", out, calls)
+			}
+		})
+	}
+}
+
+func TestCodexDockerProcProbeRequiresSharedExecutableEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		argv       []string
+		executable string
+		complete   bool
+		readFails  bool
+	}{
+		{"native daemon", []string{"codex", "app-server"}, "/opt/bin/codex", true, false},
+		{"Node daemon", []string{"node", "/opt/codex.js", "app-server"}, "/usr/bin/node", true, false},
+		{"package executable", []string{"/srv/app-server-daemon/bin/server"}, "/srv/app-server-daemon/bin/server", true, false},
+		{"package Node script", []string{"node", "/srv/app-server-daemon/server.js"}, "/usr/bin/node", true, false},
+		{"missing image", []string{"codex", "app-server"}, "", false, false},
+		{"native argv on shell", []string{"codex", "app-server"}, "/bin/sh", false, false},
+		{"Node argv on native", []string{"node", "/opt/codex.js", "app-server"}, "/opt/bin/codex", false, false},
+		{"package argv on shell", []string{"/srv/app-server-daemon/bin/server"}, "/bin/sh", false, false},
+		{"deleted native image", []string{"codex", "app-server"}, "/opt/bin/codex (deleted)", false, false},
+		{"relative Node image", []string{"node", "/opt/codex.js", "app-server"}, "node", false, false},
+		{"unreadable Node image", []string{"node", "/opt/codex.js", "app-server"}, "/usr/bin/node", false, true},
+		{"package image behind native argv", []string{"codex", "app-server"}, "/srv/app-server-daemon/bin/codex", false, false},
+		{"package image behind Node argv", []string{"node", "/opt/codex.js", "app-server"}, "/srv/app-server-daemon/bin/node", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerOwnerProbeFixture(t)
+			f.writeProcess(t, "100", tc.argv, containerProbeRider)
+			exe := filepath.Join(f.root, "100", "exe")
+			if tc.executable != "" {
+				if err := os.Symlink(tc.executable, exe); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.readFails {
+				t.Setenv("PROBE_REAL_READLINK", filepath.Join(t.TempDir(), "unavailable-readlink"))
+			}
+			out, calls := f.probe(t)
+			want, expectedReads := codexProbeIncompleteSentinel, ""
+			if tc.complete {
+				want = ""
+			}
+			if tc.executable != "" {
+				expectedReads = exe + "\n"
+			}
+			if out != want || calls != expectedReads {
+				t.Fatalf("shared exclusion must verify its image without any FD reads: output=%q want=%q calls=%q", out, want, calls)
+			}
+			if tc.readFails {
+				return // The failing transport also covers the separate owner's image.
+			}
+			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
+			out, calls = f.probe(t)
+			want = containerProbeOwn
+			if !tc.complete {
+				want += "\n" + codexProbeIncompleteSentinel
+			}
+			if out != want || calls != expectedReads+expectedReads+filepath.Join(f.root, "200", "exe")+"\n"+filepath.Join(f.root, "200", "fd", "3")+"\n" {
+				t.Fatalf("mixed scan must retain uncertainty and never shared descriptors: output=%q want=%q calls=%q", out, want, calls)
+			}
+		})
+	}
+}
+
+func TestCodexDockerProcProbeUnrelatedNodeRequiresRuntimeEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, executable string
+	}{
+		{"missing image", ""},
+		{"native image", "/opt/bin/codex"},
+		{"shell image", "/bin/sh"},
+		{"deleted image", "/usr/bin/node (deleted)"},
+		{"relative image", "node"},
+		{"package image", "/srv/app-server-daemon/bin/node"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerOwnerProbeFixture(t)
+			f.writeProcess(t, "100", []string{"node", "/opt/helper.js", containerProbeRider}, containerProbeRider)
+			exe := filepath.Join(f.root, "100", "exe")
+			if tc.executable != "" {
+				if err := os.Symlink(tc.executable, exe); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, calls := f.probe(t)
+			wantCalls := ""
+			if tc.executable != "" {
+				wantCalls = exe + "\n"
+			}
+			if out != codexProbeIncompleteSentinel || calls != wantCalls {
+				t.Fatalf("unverified Node identity must remain incomplete without FD reads: output=%q calls=%q", out, calls)
 			}
 		})
 	}

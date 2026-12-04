@@ -157,6 +157,7 @@ func TestCodexDockerProcProbeRefusesUnresolvedOrdinaryLauncher(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(argv, "\x00")+"\x00"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	writeContainerProbeExecutable(t, dir, "/usr/bin/node")
 	if err := os.Symlink(own, filepath.Join(dir, "fd", "3")); err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +225,13 @@ func TestCodexDockerProcProbePreservesNULArgumentBoundaries(t *testing.T) {
 				if err != nil || string(got) != filepath.Join(dir, "exe")+"\n"+filepath.Join(dir, "fd", "3")+"\n" {
 					t.Fatalf("ordinary argv must inspect its own FD: err=%v calls=%q", err, got)
 				}
+			} else if tc.want == "" {
+				got, err := os.ReadFile(calls)
+				if err != nil || string(got) != filepath.Join(dir, "exe")+"\n" {
+					t.Fatalf("shared argv must verify only its executable: err=%v calls=%q", err, got)
+				}
 			} else if _, err := os.Stat(calls); !os.IsNotExist(err) {
-				t.Fatalf("shared or incomplete argv must not inspect any FD: %v", err)
+				t.Fatalf("incomplete argv must not inspect any FD: %v", err)
 			}
 		})
 	}
@@ -234,35 +240,30 @@ func TestCodexDockerProcProbePreservesNULArgumentBoundaries(t *testing.T) {
 func TestCodexDockerProcProbeRefusesIncompleteNULDecoder(t *testing.T) {
 	for _, tc := range []struct {
 		name, script string
+		complete     bool
 	}{
-		{"unsupported decoder", "#!/bin/sh\nexit 1\n"},
-		{"multiple batches", "#!/bin/sh\nprintf 'ordinary-native\\nordinary-native\\n'\n"},
-		{"empty classification", "#!/bin/sh\nexit 0\n"},
+		{"unsupported decoder", "#!/bin/sh\nexit 1\n", false},
+		{"multiple batches", "#!/bin/sh\nprintf 'ordinary-native\\nordinary-native\\n'\n", false},
+		{"empty classification", "#!/bin/sh\nexit 0\n", false},
+		{"single classification", "#!/bin/sh\nprintf 'ordinary-native\\n'\n", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, bin := t.TempDir(), t.TempDir()
-			dir := filepath.Join(root, "100")
-			if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte("codex\x00resume\x00"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			f := newContainerOwnerProbeFixture(t)
+			f.writeProcess(t, "100", []string{"codex", "resume"}, containerProbeOwn)
+			dir := filepath.Join(f.root, "100")
+			writeContainerProbeExecutable(t, dir, "/opt/bin/codex")
+			bin := t.TempDir()
 			if err := os.WriteFile(filepath.Join(bin, "xargs"), []byte(tc.script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			calls := filepath.Join(bin, "readlink-calls")
-			if err := os.WriteFile(filepath.Join(bin, "readlink"), []byte("#!/bin/sh\nprintf 'called\\n' >> \"$PROBE_READLINK_CALLS\"\nexit 1\n"), 0o700); err != nil {
-				t.Fatal(err)
-			}
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("PROBE_READLINK_CALLS", calls)
-			out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
-			if err != nil || strings.TrimSpace(string(out)) != codexProbeIncompleteSentinel {
-				t.Fatalf("decoder uncertainty must refuse FD admission: err=%v output=%q", err, out)
-			}
-			if _, err := os.Stat(calls); !os.IsNotExist(err) {
-				t.Fatalf("unclassified process must not inspect descriptors: %v", err)
+			out, calls := f.probe(t)
+			if tc.complete {
+				if out != containerProbeOwn || calls != filepath.Join(dir, "exe")+"\n"+filepath.Join(dir, "fd", "3")+"\n" {
+					t.Fatalf("one classification must read its verified rollout: output=%q calls=%q", out, calls)
+				}
+			} else if out != codexProbeIncompleteSentinel || calls != "" {
+				t.Fatalf("decoder uncertainty must refuse before any link reads: output=%q calls=%q", out, calls)
 			}
 		})
 	}

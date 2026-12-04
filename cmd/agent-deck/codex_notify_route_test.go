@@ -457,6 +457,81 @@ func TestCodexNotify_UnknownSourceWithoutStoreKeepsTheOldDestination(t *testing.
 	}
 }
 
+func TestCodexNotify_UnconfirmedExecutableRequiresStoredBinding(t *testing.T) {
+	for _, mode := range []string{"unbound environment", "bound environment", "bound thread owner", "no store", "missing payload thread"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCodexRouteFixture(t, codexNotifyFromUnknown)
+			thread := routeThread()
+			envDir := f.project("env")
+			targetDir := envDir
+			const envID = "uncertain-env-0040"
+			const ownerID = "uncertain-owner-0041"
+			envThread := ""
+			if mode == "bound environment" {
+				envThread = routeThread()
+			}
+			f.session(envID, envDir, envThread)
+			if mode == "bound thread owner" {
+				targetDir = f.project("target")
+				f.session(ownerID, targetDir, thread)
+			}
+			f.rollout(thread, targetDir, "exec")
+
+			restoreProcs := codexNotifyProcs
+			t.Cleanup(func() { codexNotifyProcs = restoreProcs })
+			codexNotifyProcs.parent = func() int { return 100 }
+			codexNotifyProcs.argv = func(pid int) ([]string, error) {
+				if pid != 100 {
+					t.Fatalf("unexpected process observation: %d", pid)
+				}
+				return []string{"/opt/bin/codex-real", "app-server"}, nil
+			}
+			codexNotifyProcs.ppid = func(int) (int, error) {
+				t.Fatal("an unconfirmed Codex source must not acquire trust from its ancestor")
+				return 0, errors.New("unexpected parent lookup")
+			}
+			codexNotifySourceOf = classifyCodexNotifySource
+			if got := classifyCodexNotifySource(); got != codexNotifyFromUnconfirmed {
+				t.Fatalf("source = %v, want unconfirmed rather than pane or env-compatible unknown", got)
+			}
+			if mode == "no store" {
+				restoreLookup := codexThreadLookup
+				t.Cleanup(func() { codexThreadLookup = restoreLookup })
+				codexThreadLookup = func(string, string) (session.CodexThreadLookup, error) {
+					return session.CodexThreadLookup{}, session.ErrNoCodexThreadStore
+				}
+			}
+
+			payload := turnComplete(thread, targetDir)
+			if mode == "missing payload thread" {
+				t.Setenv("CODEX_SESSION_ID", thread)
+				payload = `{"type":"agent-turn-complete"}`
+			}
+			f.notify(envID, payload)
+			if rec := f.record(envID); rec != nil {
+				t.Fatalf("unconfirmed source filed under inherited environment: %+v", rec)
+			}
+			if got := session.ReadHookSessionAnchor(envID); got != "" {
+				t.Fatalf("unconfirmed source wrote an env anchor: %q", got)
+			}
+			if got := f.reload(envID).CodexSessionID; got != envThread {
+				t.Fatalf("stored env binding changed: %q, want %q", got, envThread)
+			}
+			if mode == "bound thread owner" {
+				rec := f.record(ownerID)
+				if rec == nil || rec.SessionID != thread || rec.CodexThreadEvidence != session.CodexThreadEvidenceBinding {
+					t.Fatalf("stored owner's record = %+v, want its bound thread", rec)
+				}
+				if got := f.reload(ownerID).CodexSessionID; got != thread {
+					t.Fatalf("stored owner binding = %q, want %q", got, thread)
+				}
+			} else if rec := f.record(ownerID); rec != nil {
+				t.Fatalf("unowned event created an unrelated record: %+v", rec)
+			}
+		})
+	}
+}
+
 func TestClassifyCodexNotifySource(t *testing.T) {
 	const tui = "/opt/codex/vendor/x86_64-unknown-linux-musl/bin/codex"
 	const daemonBin = "/home/u/.codex/packages/app-server-daemon/releases/0.171.0/bin/codex"
@@ -472,6 +547,9 @@ func TestClassifyCodexNotifySource(t *testing.T) {
 		{"resume prompt is not daemon subcommand", map[int][]string{100: {tui, "resume", "01b0", "app-server"}}, nil, codexNotifyFromPane},
 		{"shared daemon", map[int][]string{100: {daemonBin, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"daemon from another install", map[int][]string{100: {tui, "app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
+		{"renamed native daemon remains unconfirmed", map[int][]string{100: {"/opt/bin/codex-real", "app-server"}}, nil, codexNotifyFromUnconfirmed},
+		{"renamed native TUI remains unconfirmed", map[int][]string{100: {"/opt/bin/codex-real", "resume", "01b0"}}, nil, codexNotifyFromUnconfirmed},
+		{"Windows native daemon", map[int][]string{100: {"codex.exe", "app-server"}}, nil, codexNotifyFromDaemon},
 		{"daemon package binary", map[int][]string{100: {daemonBin, "--listen"}}, nil, codexNotifyFromDaemon},
 		{"daemon package binary not named codex", map[int][]string{100: {"/home/u/.codex/packages/app-server-daemon/releases/0.172.0/bin/app-server", "--listen", "unix://"}}, nil, codexNotifyFromDaemon},
 		{"managed daemon flag alone", map[int][]string{100: {tui, "serve", "--managed-daemon"}}, nil, codexNotifyFromDaemon},
