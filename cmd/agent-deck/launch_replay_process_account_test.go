@@ -129,15 +129,21 @@ func keyedRetryWithoutMessage(inst *session.Instance) []string {
 		"--idempotency-key", inst.LaunchIdempotencyKey, "--json"}
 }
 
+// keyedRetryWithMessage is the retry, with the same key, of the launch with a
+// message that savedKeyedLaunch saved (retry, without its leading "launch").
+func keyedRetryWithMessage(retry []string) []string {
+	return append(append([]string(nil), retry[1:]...), "--json")
+}
+
 // A launch whose Claude process runs on another account than the one it was
 // launched with exits 1 with PROCESS_ACCOUNT_MISMATCH and keeps its session,
 // and its caller may retry it with the same key. The retry looks at the
-// session's process once and fails as that launch did, still naming the
-// session, instead of handing it back as a launch that went well.
+// session's process once and fails with that code, as a launch, still naming
+// the session, instead of handing it back as a launch that went well.
 func TestLaunchIdempotencyKeyReplayReportsAProcessAccountMismatch(t *testing.T) {
 	home, inst, _ := savedKeyedLaunch(t)
 	mismatch := keyedReplayVerdict(home, "mismatch")
-	wantText := keyedReplayWantText(t, "start", mismatch, nil)
+	wantText := keyedReplayWantText(t, "launch", mismatch, nil)
 
 	out, stderr, exit := runKeyedReplay(t, home, "mismatch", keyedRetryWithoutMessage(inst))
 	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch {
@@ -175,6 +181,66 @@ func TestLaunchIdempotencyKeyReplayWithoutAKnownMismatchSucceeds(t *testing.T) {
 			}
 			if probes := strings.Count(stderr, "probed "+inst.ID+" wait=0s"); probes != 1 {
 				t.Errorf("the replay looked at %s %d time(s) without waiting; want once:\n%s", inst.ID, probes, stderr)
+			}
+			if n := len(launchedSessions(t)); n != 1 {
+				t.Errorf("rows = %d, want 1 (no twin)", n)
+			}
+		})
+	}
+}
+
+// A keyed launch with a message, whose Claude process ran on another account,
+// held its message, exited 1 with PROCESS_ACCOUNT_MISMATCH and kept its
+// session; its row records that the message was not sent. Its retry looks at
+// the process first: still on another account, the retry fails with that code
+// too, not with the DELIVERY_FAILED of a stopped message, and says that the
+// message was not sent, still naming the session.
+func TestLaunchIdempotencyKeyReplayOfAHeldMessageReportsAProcessAccountMismatch(t *testing.T) {
+	home, inst, retry := savedKeyedLaunch(t)
+	recordMessageNotSent(t, inst.ID)
+
+	out, stderr, exit := runKeyedReplay(t, home, "mismatch", keyedRetryWithMessage(retry))
+	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch {
+		t.Fatalf("exit %d, output %v; want exit 1 and code %s\nstderr: %s", exit, out, ErrCodeProcessAccountMismatch, stderr)
+	}
+	if out["id"] != inst.ID || out["session_id"] != inst.ID || out["replayed"] != true || out["started"] != true ||
+		out["running"] != true || out["message_sent"] != false {
+		t.Errorf("output %v; want the session %s, replayed, started, running and message_sent false", out, inst.ID)
+	}
+	if text, _ := out["error"].(string); text == "" {
+		t.Errorf("output %v; want an error", out)
+	}
+	verdict, _ := out["process_account"].(map[string]any)
+	if verdict == nil || verdict["known"] != true || verdict["match"] != false {
+		t.Errorf("process_account = %v; want the mismatched verdict", out["process_account"])
+	}
+	if probes := strings.Count(stderr, "probed "+inst.ID+" wait=0s"); probes != 1 {
+		t.Errorf("the replay looked at %s %d time(s) without waiting; want once:\n%s", inst.ID, probes, stderr)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// The retry of a launch whose message was held looks at the session's process
+// first, also when that finds no mismatch: the check cannot tell, or the
+// expected dir came from the retry's own CLAUDE_CONFIG_DIR. The retry then
+// fails as before, with DELIVERY_FAILED: started, message not sent.
+func TestLaunchIdempotencyKeyReplayOfAHeldMessageWithoutAKnownMismatchFailsDelivery(t *testing.T) {
+	for _, verdict := range []string{"unknown", "env"} {
+		t.Run(verdict, func(t *testing.T) {
+			home, inst, retry := savedKeyedLaunch(t)
+			recordMessageNotSent(t, inst.ID)
+
+			out, stderr, exit := runKeyedReplay(t, home, verdict, keyedRetryWithMessage(retry))
+			if exit != 1 || out["success"] != false || out["code"] != ErrCodeDeliveryFailed {
+				t.Fatalf("exit %d, output %v; want exit 1 and code %s\nstderr: %s", exit, out, ErrCodeDeliveryFailed, stderr)
+			}
+			if out["session_id"] != inst.ID || out["replayed"] != true || out["started"] != true || out["message_sent"] != false {
+				t.Errorf("output %v; want the session %s, replayed, started and message_sent false", out, inst.ID)
+			}
+			if probes := strings.Count(stderr, "probed "+inst.ID+" wait=0s"); probes != 1 {
+				t.Errorf("the replay looked at %s %d time(s) without waiting; want once, before its message check:\n%s", inst.ID, probes, stderr)
 			}
 			if n := len(launchedSessions(t)); n != 1 {
 				t.Errorf("rows = %d, want 1 (no twin)", n)
