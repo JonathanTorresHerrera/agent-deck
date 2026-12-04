@@ -206,6 +206,28 @@ func TestObservedProcessAccount(t *testing.T) {
 	}
 }
 
+// Observers flag the same sessions through one predicate: an unknown verdict
+// with one of the six reasons that leave a running session's process account
+// unverified. A compared verdict is never unverified, whatever its reason.
+func TestProcessAccountUnverified(t *testing.T) {
+	for _, reason := range everyProcessAccountReason {
+		v := ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: "/srv/claude/work", ExpectedSource: "account"}
+		if got, want := ProcessAccountUnverified(v), unverifiedProcessAccountReasons[reason]; got != want {
+			t.Errorf("ProcessAccountUnverified(unknown, %s) = %v; want %v", reason, got, want)
+		}
+	}
+	for _, v := range []ProcessAccountVerdict{
+		{},
+		{Known: true, Match: true, PID: 41},
+		{Known: true, PID: 41},
+		{Known: true, Reason: ProcessAccountNoPane},
+	} {
+		if ProcessAccountUnverified(v) {
+			t.Errorf("ProcessAccountUnverified(%+v) = true; want false", v)
+		}
+	}
+}
+
 // The same holds when a worker scratch exists for the session. With no
 // account, conductor or group dir, only the audit's own CLAUDE_CONFIG_DIR opens
 // the gate, so the scratch the probe expects, and the account dir behind it,

@@ -124,6 +124,27 @@ func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
 	return v
 }
 
+// ProcessAccountUnverified reports a running session whose Claude process's
+// config dir could not be verified. Either the probe could not read the pane,
+// the Claude process or that process's environment, or the process got a dir
+// the probe cannot hold it to from here: a worker scratch whose account cannot
+// be told, a dir handed to a Windows Claude untranslated, or one written the
+// Windows way. Every other unknown is by design (nothing to compare, or no way
+// to compare from here), and a compared verdict is never unverified. Observers
+// pass the verdict they may state (ObservedProcessAccount), so the account
+// audit and the TUI flag the same sessions.
+func ProcessAccountUnverified(v ProcessAccountVerdict) bool {
+	if v.Known {
+		return false
+	}
+	switch v.Reason {
+	case ProcessAccountNoPane, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
+		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir:
+		return true
+	}
+	return false
+}
+
 // Summary says in one line what the probe found.
 func (v ProcessAccountVerdict) Summary() string {
 	if !v.Known {
