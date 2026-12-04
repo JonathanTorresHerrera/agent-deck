@@ -510,6 +510,7 @@ type publicationOps struct {
 	link   func(int, string, int, string, int) error
 	unlink func(int, string, int) error
 	sync   func(int) error
+	close  func(*os.File) error
 }
 
 func (s *store) publicationState(f *os.File, prior fileStamp, raw []byte, links uint64, end time.Time, names ...string) (fileStamp, error) {
@@ -550,6 +551,45 @@ func (s *store) publicationState(f *os.File, prior fileStamp, raw []byte, links 
 	return current, nil
 }
 
+// Revoke only the still-retained inode created by this publication. A replaced
+// pathname never grants write authority. The parent independently requires a
+// successful process exit: arbitrary storage failures can prevent rollback.
+func (s *store) revokePublication(f *os.File, name string, created unix.Stat_t) error {
+	if s.checkRoot() != nil {
+		return refused
+	}
+	var held, named unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &held) != nil || held.Dev != created.Dev || held.Ino != created.Ino || held.Uid != created.Uid || held.Gid != created.Gid || held.Mode != created.Mode || held.Mode&unix.S_IFMT != unix.S_IFREG || statAt(s.fd, name, &named, atSymlinkNoFollow) != nil || stamp(named) != stamp(held) || s.checkRoot() != nil {
+		return refused
+	}
+	// The descriptor, rather than the checked pathname, selects the write even
+	// if the pathname is replaced after the identity check.
+	if f.Truncate(0) != nil || f.Sync() != nil {
+		return refused
+	}
+	return nil
+}
+
+// This existing marker also covers errors discovered when the last created-file
+// descriptor closes. Exclusive creation never changes an existing marker or a
+// replaced final record, and no released inode number grants new authority.
+func (s *store) retainPublicationPending(pending string) error {
+	if (pending != ".app-proxy-ready.json.pending" && pending != ".app-proxy-answer.json.pending") || s.checkRoot() != nil {
+		return refused
+	}
+	fd, err := unix.Openat(s.fd, pending, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, unix.EEXIST) {
+		return nil
+	}
+	if err != nil {
+		return refused
+	}
+	if unix.Close(fd) != nil || unix.Fsync(s.fd) != nil {
+		return refused
+	}
+	return nil
+}
+
 func (s *store) publish(name string, value any, end time.Time) error {
 	return s.publishWith(name, value, end, publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync})
 }
@@ -568,16 +608,31 @@ func (s *store) publishWith(name string, value any, end time.Time, ops publicati
 		return refused
 	}
 	f := os.NewFile(uintptr(fd), pending)
+	var created, written unix.Stat_t
+	createdOwned := false
+	closeFile := ops.close
+	if closeFile == nil {
+		closeFile = (*os.File).Close
+	}
 	defer func() {
-		closeErr := f.Close()
+		if err == nil && !time.Now().Before(end) {
+			err = refused
+		}
+		if err != nil && createdOwned {
+			_ = s.revokePublication(f, name, created)
+		}
+		closeErr := closeFile(f)
 		if err == nil && (closeErr != nil || !time.Now().Before(end)) {
 			err = refused
 		}
+		if err != nil && createdOwned {
+			_ = s.retainPublicationPending(pending)
+		}
 	}()
-	var created, written unix.Stat_t
 	if unix.Fstat(fd, &created) != nil || created.Mode&unix.S_IFMT != unix.S_IFREG || created.Mode&07777 != 0600 || created.Nlink != 1 || created.Uid != s.root.UID || created.Size != 0 {
 		return refused
 	}
+	createdOwned = true
 	n, werr := f.Write(raw)
 	serr := f.Sync()
 	if werr != nil || n != len(raw) || serr != nil || unix.Fstat(fd, &written) != nil || written.Dev != created.Dev || written.Ino != created.Ino || written.Uid != created.Uid || written.Gid != created.Gid || written.Mode != created.Mode || written.Nlink != 1 || written.Size != int64(len(raw)) || s.revalidate() != nil || !time.Now().Before(end) {
@@ -671,15 +726,52 @@ func encode(response native.Response, request native.Request, source native.Sour
 	default:
 		return nil, refused
 	}
-	raw, err := json.Marshal(v)
-	if err != nil {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(v) != nil {
 		return nil, refused
 	}
-	if _, err = native.DecodeResponse(raw, request, source, original); err != nil {
+	// Encode adds a newline; it is not part of the bounded wire payload.
+	raw := bytes.TrimSuffix(encoded.Bytes(), []byte{'\n'})
+	// Match nativeprovider's canonical UTF-8 separator encoding. Skip escaped
+	// backslashes so literal "\\u2028" and "\\u2029" text is not changed.
+	var compact []byte
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			if i+5 < len(raw) && (string(raw[i:i+6]) == `\u2028` || string(raw[i:i+6]) == `\u2029`) {
+				if raw[i+5] == '8' {
+					compact = append(compact, []byte("\u2028")...)
+				} else {
+					compact = append(compact, []byte("\u2029")...)
+				}
+				i += 5
+				continue
+			}
+			compact = append(compact, raw[i], raw[i+1])
+			i++
+			continue
+		}
+		compact = append(compact, raw[i])
+	}
+	raw = compact
+	if _, err := native.DecodeResponse(raw, request, source, original); err != nil {
 		return nil, refused
 	}
 	return native.Frame(raw)
 }
+
+// Preserve the connection's original shared cutoff across request decoding and
+// receipt-idle admission; exchange's own five-second budget cannot renew it.
+func (s *scenario) connectionForward(cutoff int64, forward exchangeFunc) exchangeFunc {
+	return func(ctx context.Context, request native.Request, original *native.Request) (native.Response, error) {
+		if forward == nil || cutoff <= 0 || cutoff > s.sharedEnd || s.fence(ctx) != nil || s.sharedLast >= cutoff {
+			return native.Response{}, refused
+		}
+		return forward(ctx, request, original)
+	}
+}
+
 func (s *scenario) exchange(ctx context.Context, body []byte, forward exchangeFunc, idle func(string) error) (frame []byte, done bool, err error) {
 	defer func() {
 		if err != nil {
@@ -956,7 +1048,7 @@ func run() (err error) {
 			if e != nil {
 				return false, refused
 			}
-			out, done, e := s.exchange(active, body, proxy.Exchange, func(digest string) error { return s.idle(store, digest) })
+			out, done, e := s.exchange(active, body, s.connectionForward(connectionSharedEnd, proxy.Exchange), func(digest string) error { return s.idle(store, digest) })
 			if e != nil {
 				return false, e
 			}

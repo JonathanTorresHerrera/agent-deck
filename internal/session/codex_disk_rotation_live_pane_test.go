@@ -97,8 +97,16 @@ func TestCodexDiskScan_IncompleteProbeOfALivePaneDoesNotMove(t *testing.T) {
 	require.Empty(t, id)
 	require.Equal(t, own, inst.CodexSessionID, "a pane whose process tree could not be read may still run Codex")
 
-	// No pane at all: nothing runs there, and the disk branch decides as before.
+	// A failed existence check cannot turn an incomplete process probe into
+	// authoritative absence.
 	stubCodexPaneExists(t, false)
+	id, err = resolveCurrentCodexIdentity(inst, nil)
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id)
+	require.Equal(t, own, inst.CodexSessionID)
+
+	// A completed empty process probe permits the original cold disk fallback.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	id, err = resolveCurrentCodexIdentity(inst, nil)
 	require.NoError(t, err)
 	require.Equal(t, sibling, id)
@@ -109,8 +117,15 @@ func TestCodexDiskScan_StillBootstrapsAnUnboundSession(t *testing.T) {
 	inst.CodexSessionID = ""
 	stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 200}}, nil)
 
-	// The disk branch stays the bootstrap source riders depend on.
+	// An unbound live pane cannot establish ownership from a recent sibling.
 	id, err := resolveCurrentCodexIdentity(inst, nil)
+	require.ErrorContains(t, err, "uncertain Codex session ID")
+	require.Empty(t, id)
+	require.Empty(t, inst.CodexSessionID)
+
+	// The disk branch remains available once absence is established completely.
+	stubCodexPaneProcesses(t, nil, nil)
+	id, err = resolveCurrentCodexIdentity(inst, nil)
 	require.NoError(t, err)
 	require.Equal(t, sibling, id)
 }

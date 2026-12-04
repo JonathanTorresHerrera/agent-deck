@@ -12,8 +12,8 @@ import (
 
 // resolveCurrentCodexIdentity never ranks unrelated conversations by mtime.
 // A live process-owned user thread wins; otherwise exactly one newer user
-// rollout in this launch's cwd/home may advance an unbound or non-live pane.
-// A newer rollout without ownership evidence leaves a bound live pane uncertain. Subagents,
+// rollout in this launch's cwd/home requires a completed no-process probe or
+// matching live thread evidence. A live pane with unknown ownership stays uncertain. Subagents,
 // exec/title threads, peer-owned IDs and copied historical files cannot bind.
 func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (string, error) {
 	if inst == nil || !inst.CodexRolloutIsResolvableLocally() {
@@ -77,10 +77,12 @@ func resolveCurrentCodexIdentity(inst *Instance, excluded map[string]bool) (stri
 		// since the launch, not whose pane runs it: a sibling session in the
 		// same project, or its /new, matches as well as this pane's own
 		// rotation. Riders of Codex's shared app-server daemon hold no thread
-		// files at all, so this branch is all they ever reach. While Codex runs
-		// in the pane, a bound instance therefore moves only on its own process
-		// evidence above; the disk branch still bootstraps an unbound one.
-		if inst.CodexSessionID == "" || !codexPaneMayRunCodex(inst) {
+		// files at all, so this branch is all they ever reach. An unbound
+		// instance has no stronger claim to that disk candidate than a bound
+		// one. Require completed absence or matching live ownership, including
+		// a writer lock whose rollout is not itself held open by the pane.
+		threadID, live := inst.liveCodexBootstrapEvidence()
+		if !live || threadID == candidates[0] {
 			return candidates[0], nil
 		}
 		noteCodexDiskMoveRefused(inst, candidates[0])

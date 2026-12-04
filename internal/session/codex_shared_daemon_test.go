@@ -216,6 +216,157 @@ func TestCodexSharedDaemon_PaneOwnFilesComeFirst(t *testing.T) {
 	require.Equal(t, current, id)
 }
 
+func TestCodexSharedDaemon_HomeDriftRefusesOwnWriterLock(t *testing.T) {
+	for _, binding := range []string{"unbound", "matching-shared-binding"} {
+		t.Run(binding, func(t *testing.T) {
+			for _, metadata := range []string{"missing", "subagent-in-changed-home"} {
+				t.Run(metadata, func(t *testing.T) {
+					f := newSharedDaemonFixture(t)
+					host, rider := uniqueSID(t), uniqueSID(t)
+					ownLock := f.lock(host)
+					require.NoError(t, os.WriteFile(ownLock, nil, 0o600))
+					shared := []string{f.rollout(t, rider), f.lock(rider)}
+					if binding == "matching-shared-binding" {
+						f.inst.CodexSessionID = rider
+					}
+					originalBinding := f.inst.CodexSessionID
+					f.pane(t, []string{ownLock}, shared)
+					require.Empty(t, f.inst.runtimeCodexHome, "this is an ordinary unpinned launch")
+					require.Equal(t, f.home, f.inst.getCodexHomeDir())
+					require.Equal(t, shared, f.inst.codexSharedDaemonEvidence(nil, shared), "the sole daemon conversation is otherwise admissible")
+					require.Empty(t, f.inst.codexSharedDaemonEvidence([]string{ownLock}, shared), "own lock precedes the daemon before drift")
+
+					changedHome := filepath.Join(filepath.Dir(f.home), "changed-codex")
+					require.NoError(t, os.MkdirAll(filepath.Join(changedHome, "thread-writer-locks"), 0o700))
+					t.Setenv("CODEX_HOME", changedHome)
+					require.Equal(t, changedHome, f.inst.getCodexHomeDir())
+					require.Empty(t, codexOpenFileThread(ownLock, codexWriterLockDir(changedHome)), "the old-home lock is outside the recomputed directory")
+					require.Equal(t, rider, codexOpenFileThread(shared[0], codexWriterLockDir(changedHome)), "rollout recognition alone does not establish pane ownership")
+					if metadata == "subagent-in-changed-home" {
+						writeRollout(t, changedHome, host, f.inst.ProjectPath, uniqueSID(t), "", time.Now().Add(-48*time.Hour))
+						require.False(t, codexConversationFile(ownLock, host, changedHome), "unrelated metadata must not erase the own-lock fence")
+					}
+
+					require.Empty(t, f.inst.codexSharedDaemonEvidence([]string{ownLock}, shared))
+					paths, err := f.inst.openCodexProcessPaths()
+					require.NoError(t, err)
+					require.Equal(t, []string{ownLock}, paths, "retain own evidence without appending any shared rider path")
+					require.Empty(t, f.inst.LiveCodexThreadID())
+					require.Empty(t, codexProcessHome(f.inst), "a shared rider must not supply the running home")
+					id, err := resolveCurrentCodexIdentity(f.inst, nil)
+					require.Error(t, err, "no exact conversation is known in the changed home")
+					require.Empty(t, id)
+					require.Equal(t, originalBinding, f.inst.CodexSessionID, "observation must not mutate the stored binding")
+
+					unrelated := uniqueSID(t)
+					recent := switchRotationRollout(t, changedHome, unrelated, f.inst.ProjectPath, time.Now().Add(-time.Minute))
+					require.True(t, codexRolloutStartedAt(recent).After(f.inst.LastStartedAt), "exercise a genuinely fresh session, not only a recent mtime")
+					candidates := codexUserRolloutsForCwd(changedHome, canonicalDir(f.inst.EffectiveWorkingDir()), f.inst.LastStartedAt, nil)
+					require.Len(t, candidates, 1)
+					require.Equal(t, unrelated, candidates[0].id)
+					id, err = resolveCurrentCodexIdentity(f.inst, nil)
+					require.ErrorContains(t, err, "uncertain Codex session ID", "a disk candidate must not bypass withheld process evidence")
+					require.Empty(t, id)
+					require.Equal(t, originalBinding, f.inst.CodexSessionID)
+				})
+			}
+		})
+	}
+}
+
+func TestCodexSharedDaemon_SameHomeOwnLockKeepsPriority(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	host, rider := uniqueSID(t), uniqueSID(t)
+	shared := []string{f.rollout(t, rider), f.lock(rider)}
+	ownLock := f.lock(host)
+	f.pane(t, []string{ownLock}, shared)
+	paths, err := f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, []string{ownLock}, paths)
+	require.Equal(t, host, f.inst.LiveCodexThreadID(), "a same-home own lock remains authoritative before its rollout exists")
+
+	f.pane(t, nil, shared)
+	paths, err = f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, shared, paths)
+	require.Equal(t, rider, f.inst.LiveCodexThreadID(), "without an own lock, a sole same-home conversation can bootstrap")
+	require.Equal(t, f.home, codexProcessHome(f.inst))
+	require.Empty(t, f.inst.CodexSessionID, "observation alone must not persist a binding")
+}
+
+func TestCodexSharedDaemon_HomeDriftIncompleteProbeNeverBinds(t *testing.T) {
+	for _, failedProbe := range []string{"processes", "own-files"} {
+		t.Run(failedProbe, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			host, rider := uniqueSID(t), uniqueSID(t)
+			own := []string{f.lock(host)}
+			shared := []string{f.rollout(t, rider), f.lock(rider)}
+			f.pane(t, own, shared)
+			changedHome := filepath.Join(filepath.Dir(f.home), "changed-codex")
+			require.NoError(t, os.MkdirAll(changedHome, 0o700))
+			t.Setenv("CODEX_HOME", changedHome)
+			require.Equal(t, changedHome, f.inst.getCodexHomeDir())
+			unrelated := uniqueSID(t)
+			recent := switchRotationRollout(t, changedHome, unrelated, f.inst.ProjectPath, time.Now().Add(-time.Minute))
+			require.True(t, codexRolloutStartedAt(recent).After(f.inst.LastStartedAt))
+			probeErr := fmt.Errorf("synthetic incomplete pane probe")
+			if failedProbe == "processes" {
+				codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+					return []codexPaneProcess{{pid: 101, shared: true}}, probeErr
+				}
+			} else {
+				codexProcessOpenFiles = func(pid int) ([]string, error) {
+					if pid == 100 {
+						return own, probeErr
+					}
+					require.Equal(t, 101, pid)
+					return shared, nil
+				}
+			}
+			_, err := f.inst.openCodexProcessPaths()
+			require.ErrorIs(t, err, probeErr)
+			require.Empty(t, f.inst.LiveCodexThreadID())
+			require.Empty(t, codexProcessHome(f.inst))
+			id, err := resolveCurrentCodexIdentity(f.inst, nil)
+			require.ErrorContains(t, err, "uncertain Codex session ID")
+			require.Empty(t, id)
+			require.Empty(t, f.inst.CodexSessionID)
+		})
+	}
+}
+
+func TestCodexSharedDaemon_RecentDiskCandidateRequiresOwnershipOrAbsence(t *testing.T) {
+	for _, evidence := range []string{"own-rollout", "own-writer-lock", "complete-empty", "unknown-nil-pane"} {
+		t.Run(evidence, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			current := uniqueSID(t)
+			recent := switchRotationRollout(t, f.home, current, f.inst.ProjectPath, time.Now().Add(-time.Minute))
+			require.True(t, codexRolloutStartedAt(recent).After(f.inst.LastStartedAt))
+			switch evidence {
+			case "own-rollout":
+				f.pane(t, []string{recent}, nil)
+			case "own-writer-lock":
+				f.pane(t, []string{f.lock(current)}, nil)
+			case "complete-empty":
+				stubCodexPaneProcesses(t, nil, nil)
+			case "unknown-nil-pane":
+				stubCodexPaneProcesses(t, nil, nil)
+				stubCodexPaneProcessPIDs(t, nil, fmt.Errorf("synthetic unknown process state"))
+				f.inst.tmuxSession = nil
+			}
+			id, err := resolveCurrentCodexIdentity(f.inst, nil)
+			if evidence == "unknown-nil-pane" {
+				require.ErrorContains(t, err, "uncertain Codex session ID")
+				require.Empty(t, id)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, current, id)
+			}
+			require.Empty(t, f.inst.CodexSessionID, "identity observation alone must not persist the candidate")
+		})
+	}
+}
+
 func TestIsCodexAppServerArgv(t *testing.T) {
 	const pkg = "/home/u/.codex/packages/app-server-daemon/releases/0.172.0-x86_64-unknown-linux-musl/bin/"
 	for _, tc := range []struct {

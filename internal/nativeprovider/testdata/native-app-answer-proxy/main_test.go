@@ -29,6 +29,25 @@ const requestID = "77777777-7777-4777-8777-777777777777"
 const commandID = "88888888-8888-4888-8888-888888888888"
 const deliveryID = "99999999-9999-4999-8999-999999999999"
 
+// Store custody rejects symlinked ancestors. Use the same short, explicit
+// Linux base as the socket fixture rather than inheriting a runner's TMPDIR.
+func privateStoreRoot(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("/tmp", "nap-")
+	if err != nil {
+		t.Fatal("short private fixture directory")
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error("synthetic fixture directory cleanup")
+		}
+	})
+	if os.Chmod(root, 0700) != nil {
+		t.Fatal("root")
+	}
+	return root
+}
+
 func fixture(t *testing.T) (*scenario, native.Request, native.Response) {
 	t.Helper()
 	now := time.Now().UTC()
@@ -425,7 +444,7 @@ func TestMetadataRejectsDuplicateUnknownMissingAndInvalidUnicode(t *testing.T) {
 func TestPrivateRecordReadbackDetectsReplacementAndPending(t *testing.T) {
 	for _, kind := range []string{"replace", "pending", "link", "mode"} {
 		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
+			root := privateStoreRoot(t)
 			if os.Chmod(root, 0700) != nil {
 				t.Fatal("root")
 			}
@@ -497,18 +516,7 @@ func TestSharedDeadlineCannotResetOrUseFloatParsing(t *testing.T) {
 func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	// This is a local synthetic native peer, not a Rust handler witness. The
 	// fixture nevertheless calls the real New/Exchange/socket/codec paths.
-	root, err := os.MkdirTemp("/tmp", "nap-")
-	if err != nil {
-		t.Fatal("short private socket directory")
-	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(root); err != nil {
-			t.Error("synthetic socket directory cleanup")
-		}
-	})
-	if os.Chmod(root, 0700) != nil {
-		t.Fatal("root")
-	}
+	root := privateStoreRoot(t)
 	socketPath := filepath.Join(root, "app-native.sock")
 	if len(socketPath) > 107 {
 		t.Fatal("socket path bound")
@@ -540,6 +548,16 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal("actual New")
 	}
+	expectedFrames := make(chan []byte, 4)
+	queueRequest := func(request native.Request) []byte {
+		raw := requestBytes(t, request)
+		frame, e := native.Frame(raw)
+		if e != nil {
+			t.Fatal("expected request frame")
+		}
+		expectedFrames <- frame
+		return raw
+	}
 	settled := make(chan error, 1)
 	go func() {
 		var original *native.Request
@@ -560,6 +578,14 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 				}
 				frame, e := io.ReadAll(io.LimitReader(conn, native.MaxPayload+5))
 				if e != nil {
+					return refused
+				}
+				select {
+				case expected := <-expectedFrames:
+					if !bytes.Equal(frame, expected) {
+						return refused
+					}
+				default:
 					return refused
 				}
 				body, e := native.Unframe(frame)
@@ -620,13 +646,13 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), s.end)
 	defer cancel()
 	for i := 0; i < 2; i++ {
-		if _, done, e := s.exchange(ctx, requestBytes(t, o), proxy.Exchange, nil); e != nil || done {
+		if _, done, e := s.exchange(ctx, queueRequest(o), proxy.Exchange, nil); e != nil || done {
 			t.Fatal("actual observation")
 		}
 	}
 	a := answerFor(s, o)
 	a.Authority.ExpiresAt = s.now().Add(30 * time.Second).UTC().Format("2006-01-02T15:04:05.000Z")
-	frame, done, err := s.exchange(ctx, requestBytes(t, a), proxy.Exchange, nil)
+	frame, done, err := s.exchange(ctx, queueRequest(a), proxy.Exchange, nil)
 	if err != nil || done || frame != nil || !s.uncertain {
 		t.Fatal("actual lost acknowledgement")
 	}
@@ -635,7 +661,7 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	r.CommandID = a.CommandID
 	r.DeliveryID = a.DeliveryID
 	r.RequestSHA256 = s.commitment
-	frame, done, err = s.exchange(ctx, requestBytes(t, r), proxy.Exchange, func(digest string) error {
+	frame, done, err = s.exchange(ctx, queueRequest(r), proxy.Exchange, func(digest string) error {
 		if digest != s.commitment {
 			return refused
 		}
@@ -727,7 +753,7 @@ func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
 }
 
 func TestPublishedRecordsAreExclusiveAndSettled(t *testing.T) {
-	root := t.TempDir()
+	root := privateStoreRoot(t)
 	if os.Chmod(root, 0700) != nil {
 		t.Fatal("root")
 	}
@@ -812,7 +838,7 @@ func TestIdleRequiresExactOriginalCommitmentAndSharedNamespace(t *testing.T) {
 			case "history":
 				idle.History.SavedVerifiedAnswers = 2
 			}
-			root := t.TempDir()
+			root := privateStoreRoot(t)
 			if os.Chmod(root, 0700) != nil {
 				t.Fatal("root")
 			}
@@ -833,7 +859,7 @@ func TestIdleRequiresExactOriginalCommitmentAndSharedNamespace(t *testing.T) {
 }
 
 func TestOwnedDescriptorClosePreservesPrimaryAndActuallyCloses(t *testing.T) {
-	root := t.TempDir()
+	root := privateStoreRoot(t)
 	if os.Chmod(root, 0700) != nil {
 		t.Fatal("root")
 	}
@@ -933,7 +959,7 @@ func TestFiniteOptionRemainsAvailableWhenOtherIsLocalOnly(t *testing.T) {
 func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 	for _, kind := range []string{"unchanged", "pending-before-link", "pending-after-link", "final-after-link", "content-after-link", "extra-link"} {
 		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
+			root := privateStoreRoot(t)
 			if os.Chmod(root, 0700) != nil {
 				t.Fatal("root")
 			}
@@ -1226,5 +1252,293 @@ func TestOriginalBindingRejectsNumericMissingDuplicateAndLegacyClockShape(t *tes
 		if _, _, e := admit(changed, ar, rr, uint32(os.Geteuid()), local, 9007199254740993, ns); e == nil {
 			t.Fatal("invalid original clock shape")
 		}
+	}
+}
+
+func TestPrivateStoreRootDoesNotInheritSymlinkedTempBase(t *testing.T) {
+	base := privateStoreRoot(t)
+	link := filepath.Join(base, "temp-link")
+	if os.Symlink("/tmp", link) != nil {
+		t.Fatal("controlled temp symlink")
+	}
+	t.Setenv("TMPDIR", link)
+	root := privateStoreRoot(t)
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal("explicit private base rejected")
+	}
+	defer store.close(nil)
+	if other, err := openStore(filepath.Join(link, filepath.Base(root))); err == nil {
+		other.close(nil)
+		t.Fatal("symlinked ancestor accepted")
+	}
+}
+
+func TestFailedPublicationRevokesOnlyItsCreatedRecord(t *testing.T) {
+	for _, kind := range []string{"second-sync", "foreign-final"} {
+		t.Run(kind, func(t *testing.T) {
+			root := privateStoreRoot(t)
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("store")
+			}
+			defer store.close(nil)
+			name := "app-proxy-answer.json"
+			foreign := []byte(`{"foreign":true}`)
+			var replacement unix.Stat_t
+			syncs := 0
+			ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: func(fd int) error {
+				syncs++
+				if syncs == 2 {
+					if kind == "foreign-final" {
+						if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-created")) != nil || os.WriteFile(filepath.Join(root, name), foreign, 0600) != nil || statAt(fd, name, &replacement, atSymlinkNoFollow) != nil {
+							t.Fatal("controlled foreign replacement")
+						}
+					}
+					return unix.EIO
+				}
+				return unix.Fsync(fd)
+			}}
+			if store.publishWith(name, map[string]any{"status": "passed"}, time.Now().Add(time.Second), ops) == nil || syncs != 2 || store.absent("."+name+".pending") {
+				t.Fatal("second sync refusal not reached")
+			}
+			// Reopen through the real admission path, independently of the failed
+			// publisher's cached files. Its success record must not be readable.
+			reopened, err := openStore(root)
+			if err != nil {
+				t.Fatal("reopen store")
+			}
+			defer reopened.close(nil)
+			if got, err := reopened.read(name); err == nil || got != nil {
+				t.Fatal("failed publication retained an admitted record")
+			}
+			got, err := os.ReadFile(filepath.Join(root, name))
+			if kind == "second-sync" {
+				if err != nil || len(got) != 0 {
+					t.Fatal("created success contents were not revoked")
+				}
+			} else {
+				var after unix.Stat_t
+				if err != nil || !bytes.Equal(got, foreign) || statAt(reopened.fd, name, &after, atSymlinkNoFollow) != nil || stamp(after) != stamp(replacement) {
+					t.Fatal("foreign replacement was invalidated")
+				}
+			}
+		})
+	}
+}
+
+func TestResponseEncodingPreservesBoundedHTMLPayload(t *testing.T) {
+	for _, kind := range []string{"html", "line-separator", "paragraph-separator", "literal-backslashes", "mixed-separators", "exact-limit", "over-limit"} {
+		t.Run(kind, func(t *testing.T) {
+			s, request, response := fixture(t)
+			question := &response.Prompt.Event.Questions[0]
+			question.Question = strings.Repeat("<>&", 4000)
+			renderedQuestion := ""
+			switch kind {
+			case "line-separator":
+				question.Question = strings.Repeat("\u2028", 12000)
+				renderedQuestion = question.Question
+			case "paragraph-separator":
+				question.Question = strings.Repeat("\u2029", 12000)
+				renderedQuestion = question.Question
+			case "literal-backslashes":
+				question.Question = strings.Repeat(`\u2028\u2029`, 1000)
+			case "mixed-separators":
+				question.Question = strings.Repeat(`\u2028`+"\u2028"+`\u2029`+"\u2029", 1000)
+				renderedQuestion = strings.Repeat(`\\u2028`+"\u2028"+`\\u2029`+"\u2029", 1000)
+			}
+			wire := func() []byte {
+				digest, err := native.PromptCommitment(instance, generation, thread, response.Prompt.Event)
+				if err != nil {
+					t.Fatal("prompt commitment")
+				}
+				response.Prompt.FullPromptSHA256 = digest
+				value := map[string]any{"protocol": response.Protocol, "operation": response.Operation, "requestKey": response.RequestKey,
+					"binding": response.Binding, "incarnation": response.Incarnation, "epoch": response.Epoch, "status": response.Status,
+					"nativeRevision": response.NativeRevision, "nativePatchSha256": response.NativePatchSHA256, "prompt": response.Prompt, "lifecycle": response.Lifecycle}
+				var b bytes.Buffer
+				encoder := json.NewEncoder(&b)
+				encoder.SetEscapeHTML(false)
+				if encoder.Encode(value) != nil {
+					t.Fatal("wire fixture")
+				}
+				raw := bytes.TrimSuffix(b.Bytes(), []byte{'\n'})
+				if renderedQuestion != "" {
+					quoted, err := json.Marshal(question.Question)
+					if err != nil {
+						t.Fatal("quoted fixture")
+					}
+					// Fixed known field replacement is independent of the product's
+					// escape walk, including literal backslashes beside real runes.
+					old := append([]byte(`"question":`), quoted...)
+					next := []byte(`"question":"` + renderedQuestion + `"`)
+					if bytes.Count(raw, old) != 1 {
+						t.Fatal("fixed question fixture")
+					}
+					raw = bytes.Replace(raw, old, next, 1)
+				}
+				return raw
+			}
+			raw := wire()
+			if kind == "exact-limit" || kind == "over-limit" {
+				target := native.MaxPayload
+				if kind == "over-limit" {
+					target++
+				}
+				question.Question += strings.Repeat("x", target-len(raw))
+				raw = wire()
+				if len(raw) != target {
+					t.Fatal("exact payload fixture")
+				}
+			} else if kind == "html" || kind == "line-separator" || kind == "paragraph-separator" {
+				escaped, err := json.Marshal(response.Prompt)
+				if err != nil || len(escaped) <= native.MaxPayload {
+					t.Fatal("escaped expansion fixture")
+				}
+			}
+			_, admitted := native.DecodeResponse(raw, request, s.ready.Source, nil)
+			frame, err := encode(response, request, s.ready.Source, nil)
+			if kind == "over-limit" {
+				if admitted == nil || err == nil || frame != nil {
+					t.Fatal("oversized response accepted")
+				}
+				return
+			}
+			if admitted != nil || err != nil || len(frame) != len(raw)+4 {
+				t.Fatal("valid bounded observation rejected")
+			}
+			body, err := native.Unframe(frame)
+			if err != nil || !bytes.Equal(body, raw) || len(body) > native.MaxPayload || bytes.HasSuffix(body, []byte{'\n'}) {
+				t.Fatal("wire bytes or bound changed")
+			}
+			decoded, err := native.DecodeResponse(body, request, s.ready.Source, nil)
+			if err != nil || decoded.Prompt == nil || decoded.Prompt.Event.Questions[0].Question != question.Question {
+				t.Fatal("separator or literal backslash text changed")
+			}
+		})
+	}
+}
+
+func TestConnectionSharedCutoffPrecedesNativeForward(t *testing.T) {
+	for _, kind := range []string{"before", "at", "after"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, request, response := prepared(t)
+			cutoff := s.activeSharedEnd()
+			clock := s.sharedLast
+			s.sharedClock = func() (int64, error) { return clock, nil }
+			calls, idleCalls := 0, 0
+			forward := s.connectionForward(cutoff, func(context.Context, native.Request, *native.Request) (native.Response, error) {
+				calls++
+				return response, nil
+			})
+			frame, done, err := s.exchange(context.Background(), requestBytes(t, request), forward, func(string) error {
+				idleCalls++
+				clock = cutoff
+				if kind == "before" {
+					clock--
+				} else if kind == "after" {
+					clock++
+				}
+				return nil
+			})
+			if idleCalls != 1 || s.activeSharedEnd() <= cutoff {
+				t.Fatal("earlier connection cutoff fixture")
+			}
+			if kind == "before" {
+				if err != nil || !done || len(frame) == 0 || calls != 1 || s.recovered == nil {
+					t.Fatal("in-budget connection refused")
+				}
+			} else if !errors.Is(err, refused) || done || frame != nil || calls != 0 || s.recovered != nil || !s.uncertain {
+				t.Fatal("expired connection reached native")
+			}
+		})
+	}
+}
+
+func TestIndeterminateNativeReceiptDoesNotRecover(t *testing.T) {
+	s, original, request, response := prepared(t)
+	response.Receipt.Outcome = "indeterminate"
+	response.Receipt.Entered = true
+	response.Receipt.Code = "receipt_missing"
+	encoded, err := encode(response, request, s.ready.Source, &original)
+	if err != nil {
+		t.Fatal("valid indeterminate response fixture")
+	}
+	body, err := native.Unframe(encoded)
+	if err != nil {
+		t.Fatal("indeterminate frame fixture")
+	}
+	decoded, err := native.DecodeResponse(body, request, s.ready.Source, &original)
+	if err != nil || decoded.Receipt == nil || decoded.Receipt.Outcome != "indeterminate" {
+		t.Fatal("indeterminate response did not reach scenario policy")
+	}
+	calls, idleCalls := 0, 0
+	frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		calls++
+		return response, nil
+	}, func(string) error { idleCalls++; return nil })
+	if !errors.Is(err, refused) || done || frame != nil || calls != 1 || idleCalls != 1 || s.recovered != nil || !s.uncertain || !s.failed {
+		t.Fatal("indeterminate receipt settled")
+	}
+}
+
+func TestActiveSharedEndCapsRemainingScenarioBudget(t *testing.T) {
+	for _, seconds := range []int64{3, 5, 120} {
+		t.Run(strconv.FormatInt(seconds, 10), func(t *testing.T) {
+			s, _, _ := fixture(t)
+			s.sharedEnd = s.sharedLast + seconds*int64(time.Second)
+			want := s.sharedLast + int64(5*time.Second)
+			if seconds <= 5 {
+				want = s.sharedEnd
+			}
+			if got := s.activeSharedEnd(); got != want || got > s.sharedEnd {
+				t.Fatal("active shared cutoff extended")
+			}
+		})
+	}
+}
+
+func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
+	root := privateStoreRoot(t)
+	store, err := openStore(root)
+	if err != nil {
+		t.Fatal("store")
+	}
+	defer store.close(nil)
+	if store.publish("app-proxy-ready.json", map[string]any{"status": "ready"}, time.Now().Add(time.Second)) != nil {
+		t.Fatal("positive closed publication")
+	}
+	name := "app-proxy-answer.json"
+	pending := "." + name + ".pending"
+	closed := 0
+	ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync, close: func(f *os.File) error {
+		closed++
+		fd := int(f.Fd())
+		if f.Close() != nil {
+			t.Fatal("real created descriptor close")
+		}
+		var st unix.Stat_t
+		if !errors.Is(unix.Fstat(fd, &st), unix.EBADF) {
+			t.Fatal("created descriptor retained")
+		}
+		return unix.EIO
+	}}
+	// The real close happens before the synthetic error. The publisher must
+	// automatically retain its existing refusal marker without adopting a PID,
+	// released descriptor or inode number.
+	if store.publishWith(name, map[string]any{"status": "passed"}, time.Now().Add(time.Second), ops) == nil || closed != 1 {
+		t.Fatal("late close refusal not reached")
+	}
+	var before, after unix.Stat_t
+	if statAt(store.fd, pending, &before, atSymlinkNoFollow) != nil || store.retainPublicationPending(pending) != nil || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || stamp(before) != stamp(after) {
+		t.Fatal("existing pending marker was modified")
+	}
+	reopened, err := openStore(root)
+	if err != nil {
+		t.Fatal("reopen store")
+	}
+	defer reopened.close(nil)
+	if got, err := reopened.read(name); err == nil || got != nil {
+		t.Fatal("failed-close record remained admitted")
 	}
 }

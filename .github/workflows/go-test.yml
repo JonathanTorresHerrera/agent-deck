@@ -138,8 +138,12 @@ jobs:
         timeout-minutes: 1
         run: |
           unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
+            internal/nativeprovider/testdata/native-app-answer-proxy/main.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
+            internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
+            internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
+            internal/session/codex_live_rollout_test.go \
             internal/session/codex_subagent_gate_test.go internal/session/codex_exclusion_cache_test.go \
             internal/session/instance_test.go cmd/agent-deck/native_attach_test.go)"
           if [ -n "$unformatted" ]; then

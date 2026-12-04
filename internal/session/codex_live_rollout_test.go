@@ -52,6 +52,7 @@ func writeRolloutSource(t *testing.T, home, id, cwd, parent, src, extra string, 
 func noPaneProcess(t *testing.T) {
 	t.Helper()
 	stubCodexPaneOpenPaths(t, nil, errors.New("no pane"))
+	stubCodexPaneProcessPIDs(t, nil, nil)
 }
 
 // TestCodexLiveRolloutMacappReceiptCase reproduces the Mac app receipt:

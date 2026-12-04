@@ -195,6 +195,13 @@ func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 	home := i.getCodexHomeDir()
 	lockDir := codexWriterLockDir(home)
 	for _, path := range own {
+		// Config can change after the pane starts. An own writer lock outside
+		// the current home still takes precedence over shared daemon files;
+		// metadata in the recomputed home cannot establish that lock's origin.
+		// Withhold shared evidence rather than infer a different process home.
+		if codexThreadWriterLockPathRE.MatchString(path) && !strings.HasPrefix(path, lockDir) {
+			return nil
+		}
 		if id := codexOpenFileThread(path, lockDir); id != "" && codexConversationFile(path, id, home) {
 			return nil
 		}
