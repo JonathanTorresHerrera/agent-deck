@@ -3478,6 +3478,8 @@ func TestInstance_HookFastPath_CodexWaitingExpiresPromptly(t *testing.T) {
 }
 
 func TestInstance_UpdateCodexSession_ScanCooldown(t *testing.T) {
+	// Isolate disk-scan cooldown after confirmed absence, not an unavailable pane.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	origCodexHome := os.Getenv("CODEX_HOME")
 	codexHome := t.TempDir()
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {
@@ -3564,6 +3566,8 @@ func writeCodexSessionFile(t *testing.T, codexHome, sessionID, cwd string) strin
 // instances sharing the same project_path don't claim the same Codex session
 // file via the excludeIDs mechanism. Regression test for PR #423.
 func TestInstance_CodexSessionExclusion_SameProjectPath(t *testing.T) {
+	// These disk-exclusion controls require a complete empty process probe.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	origCodexHome := os.Getenv("CODEX_HOME")
 	codexHome := t.TempDir()
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {

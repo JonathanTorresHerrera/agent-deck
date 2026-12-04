@@ -140,7 +140,8 @@ jobs:
           unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
-            internal/session/codex_subagent_gate_test.go)"
+            internal/session/codex_subagent_gate_test.go internal/session/codex_exclusion_cache_test.go \
+            internal/session/instance_test.go)"
           if [ -n "$unformatted" ]; then
             printf '%s\n' "$unformatted"
             exit 1
