@@ -66,7 +66,8 @@ type AccountAuditRow struct {
 	FoundUnder []string `json:"found_under,omitempty"`
 	Detail     string   `json:"detail,omitempty"`
 	// ProcessAccount is what the session's running Claude process really got
-	// (ProbeProcessAccount, without waiting for the process).
+	// (ProbeProcessAccount, without waiting for the process), as an observer
+	// may state it (ObservedProcessAccount).
 	ProcessAccount *ProcessAccountVerdict `json:"process_account,omitempty"`
 }
 
@@ -139,15 +140,12 @@ func AuditClaudeSessionAccounts(instances []*Instance) ([]AccountAuditRow, error
 }
 
 // auditProcessAccount asks the session's running process which config dir it
-// really got, without waiting for one to appear. A session that is not
-// running has no process to ask and adds no issue.
+// really got, without waiting for one to appear. The audit did not start the
+// session, so the verdict is the one an observer may state
+// (ObservedProcessAccount). A session that is not running has no process to
+// ask and adds no issue.
 func auditProcessAccount(row *AccountAuditRow, inst *Instance) {
-	v := processAccountProbe(inst, 0)
-	if v.Known && v.ExpectedSource == "env" {
-		// The expectation came from this process's own CLAUDE_CONFIG_DIR,
-		// which is not what the process that started the session exported.
-		v.Known, v.Match, v.Reason = false, false, ProcessAccountExpectedFromEnv
-	}
+	v := ObservedProcessAccount(processAccountProbe(inst, 0))
 	row.ProcessAccount = &v
 	switch {
 	case v.Mismatch():

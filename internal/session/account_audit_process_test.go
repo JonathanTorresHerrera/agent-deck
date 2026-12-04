@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -111,6 +112,79 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 	if len(rows) != 1 || !hasIssue(rows[0].Issues, AuditProcessAccountUnknown) || hasIssue(rows[0].Issues, AuditProcessAccountMismatch) ||
 		rows[0].ProcessAccount == nil || rows[0].ProcessAccount.Known || rows[0].ProcessAccount.Reason != ProcessAccountExpectedFromEnv {
 		t.Fatalf("rows = %+v; want %s (%s), not a mismatch", rows, AuditProcessAccountUnknown, ProcessAccountExpectedFromEnv)
+	}
+}
+
+// The observer's rule reads the verdict alone, so the audit and the TUI apply
+// the same one. An expected dir from the observer's own CLAUDE_CONFIG_DIR,
+// directly or behind a worker scratch, cannot compare; any other verdict
+// stands.
+func TestObservedProcessAccount(t *testing.T) {
+	work, personal := "/srv/claude/work", "/srv/claude/personal"
+	scratch := "/srv/deck/worker-scratch/s-0001"
+	compared := func(match bool, expected, source, accountSource string) ProcessAccountVerdict {
+		effective := personal
+		if match {
+			effective = expected
+		}
+		return ProcessAccountVerdict{Known: true, Match: match, PID: 41, ExpectedConfigDir: expected, ExpectedSource: source,
+			ExpectedAccountSource: accountSource, EffectiveConfigDir: effective, EffectiveSource: ProcessAccountEffectiveFromEnv}
+	}
+	for _, tc := range []struct {
+		name       string
+		in         ProcessAccountVerdict
+		downgraded bool
+	}{
+		{"a mismatch against the observer's env", compared(false, work, "env", ""), true},
+		{"a match against the observer's env", compared(true, work, "env", ""), true},
+		{"a scratch the observer's env opened", compared(false, scratch, ClaudeConfigSourceWorkerScratch, "env"), true},
+		{"a scratch the record's account opened", compared(false, scratch, ClaudeConfigSourceWorkerScratch, "account"), false},
+		{"a mismatch against the record's account", compared(false, work, "account", ""), false},
+		{"a match against a group dir", compared(true, work, "group", ""), false},
+		{"an unknown verdict keeps its reason", ProcessAccountVerdict{Reason: ProcessAccountNoPane, ExpectedConfigDir: work, ExpectedSource: "env"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.in
+			if tc.downgraded {
+				want.Known, want.Match, want.Reason = false, false, ProcessAccountExpectedFromEnv
+			}
+			if got := ObservedProcessAccount(tc.in); !reflect.DeepEqual(got, want) {
+				t.Fatalf("ObservedProcessAccount(%+v) = %+v; want %+v", tc.in, got, want)
+			}
+		})
+	}
+}
+
+// The same holds when a worker scratch exists for the session. With no
+// account, conductor or group dir, only the audit's own CLAUDE_CONFIG_DIR opens
+// the gate, so the scratch the probe expects, and the account dir behind it,
+// come from the audit's environment: the process that started the session may
+// have exported nothing at all. The real probe resolves the expectation here.
+func TestAuditClaudeSessionAccounts_AScratchOpenedByItsOwnEnvironmentIsUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	t.Setenv("CLAUDE_CONFIG_DIR", work)
+	inst := probeInstance(home, "")
+	if err := os.MkdirAll(WorkerScratchConfigDirFor(inst.ID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The process got no CLAUDE_CONFIG_DIR, so it runs on Claude's default dir.
+	installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+		101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+	}})
+	if v := ProbeProcessAccount(inst, 0); v.ExpectedSource != ClaudeConfigSourceWorkerScratch || !v.Mismatch() {
+		t.Fatalf("probe = %+v; the case needs a worker-scratch expectation that the probe alone calls a mismatch", v)
+	}
+
+	rows, err := AuditClaudeSessionAccounts([]*Instance{inst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v; want one", rows)
+	}
+	if got := rows[0]; hasIssue(got.Issues, AuditProcessAccountMismatch) || got.ProcessAccount == nil ||
+		got.ProcessAccount.Known || got.ProcessAccount.Reason != ProcessAccountExpectedFromEnv {
+		t.Fatalf("issues %v, process account %+v; want it unknown (%s), not a mismatch", got.Issues, got.ProcessAccount, ProcessAccountExpectedFromEnv)
 	}
 }
 
