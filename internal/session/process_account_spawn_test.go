@@ -479,3 +479,29 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 		})
 	}
 }
+
+// A view reads the kept verdict on its own goroutine (a TUI render, a web
+// handler) while a title sync (SetTitleThreadSafe) or an account switch
+// (setAccountThreadSafe) writes the session on another, so
+// ProcessAccountMismatch reads the title and the account under the session's
+// lock. Only -race can fail this test.
+func TestProcessAccountMismatch_ReadsTitleAndAccountUnderTheLock(t *testing.T) {
+	inst := &Instance{ID: "s-0002", Title: "pm-race", Account: "work"}
+	v := spawnMismatchVerdict("/srv/claude/work", "/srv/claude/personal")
+	inst.processAccount.Store(&v)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := 0; n < 100; n++ {
+			inst.SetTitleThreadSafe("pm-race")
+			inst.setAccountThreadSafe("work")
+		}
+	}()
+	for n := 0; n < 100; n++ {
+		if !errors.Is(inst.ProcessAccountMismatch(), ErrProcessAccountMismatch) {
+			t.Fatal("ProcessAccountMismatch() = nil; want the kept mismatch")
+		}
+	}
+	<-done
+}
