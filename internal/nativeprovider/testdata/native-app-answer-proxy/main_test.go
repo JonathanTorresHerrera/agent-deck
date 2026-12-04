@@ -391,7 +391,7 @@ func TestAbsoluteEndAndCancellationCannotPublishRecovery(t *testing.T) {
 			s, _, r, response := prepared(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			calls := 0
+			calls, idleCalls := 0, 0
 			if kind == "expired" {
 				s.end = s.now()
 			}
@@ -401,7 +401,14 @@ func TestAbsoluteEndAndCancellationCannotPublishRecovery(t *testing.T) {
 			_, done, err := s.exchange(ctx, requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
 				calls++
 				return response, nil
-			}, func(string) error { s.end = s.now(); return nil })
+			}, func(string) error { idleCalls++; s.end = s.now(); return nil })
+			wantIdleCalls := 0
+			if kind == "during-idle" {
+				wantIdleCalls = 1
+			}
+			if idleCalls != wantIdleCalls {
+				t.Fatal("deadline/cancellation did not reach the intended idle boundary")
+			}
 			if err == nil || done || calls != 0 || s.recovered != nil {
 				t.Fatal("deadline/cancellation bypass")
 			}
@@ -916,7 +923,6 @@ func TestPrivateSocketModeIsSetAtCreationWithoutPathChmod(t *testing.T) {
 					return nil, err
 				}
 				// Register ownership before any assertion can abort this callback.
-				listener.SetUnlinkOnClose(false)
 				t.Cleanup(func() { listener.Close() })
 				if _, err := store.socket("app-proxy.sock"); err != nil {
 					t.Fatal("socket not private at creation")
@@ -1627,6 +1633,41 @@ func TestActiveSharedEndCapsRemainingScenarioBudget(t *testing.T) {
 			if got := s.activeSharedEnd(); got != want || got > s.sharedEnd {
 				t.Fatal("active shared cutoff extended")
 			}
+			// Advance only the controlled local sample after the shared clock is
+			// read. The actual exchange must retain the earlier local deadline;
+			// a new local sample here would incorrectly add these two seconds.
+			localBefore := s.now()
+			localNow := localBefore
+			shared := s.sharedLast
+			clockCalls, forwards := 0, 0
+			s.now = func() time.Time { return localNow }
+			s.sharedClock = func() (int64, error) {
+				clockCalls++
+				if clockCalls == 2 {
+					localNow = localBefore.Add(2 * time.Second)
+				}
+				return shared, nil
+			}
+			_, request, response := fixture(t)
+			wantDeadline := localBefore.Add(time.Duration(want - shared))
+			frame, done, err := s.exchange(context.Background(), requestBytes(t, request), func(ctx context.Context, _ native.Request, _ *native.Request) (native.Response, error) {
+				forwards++
+				deadline, ok := ctx.Deadline()
+				if !ok || !deadline.Equal(wantDeadline) || ctx.Err() != nil {
+					t.Fatal("shared budget renewed by a later local sample")
+				}
+				return response, nil
+			}, nil)
+			if err != nil || done || len(frame) == 0 || forwards != 1 || clockCalls != 3 {
+				t.Fatal("in-budget delayed sample did not reach successful forwarding")
+			}
+			// The original local scenario end is also a hard cap even when its
+			// remaining duration is shorter than the shared-clock allowance.
+			s.end = localNow.Add(time.Second)
+			deadline, cutoff, err := s.activeDeadline(context.Background())
+			if err != nil || !deadline.Equal(s.end) || cutoff != want {
+				t.Fatal("original local end was widened")
+			}
 		})
 	}
 }
@@ -1643,9 +1684,22 @@ func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
 	}
 	name := "app-proxy-answer.json"
 	pending := "." + name + ".pending"
+	value := map[string]any{"status": "passed"}
+	want, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal("late close record fixture")
+	}
 	closed := 0
 	ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync, close: func(f *os.File) error {
 		closed++
+		defer f.Close()
+		if !store.absent(pending) {
+			t.Fatal("late close reached before pending unlink")
+		}
+		got, err := store.read(name)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("late close reached before final record readback")
+		}
 		fd := int(f.Fd())
 		if f.Close() != nil {
 			t.Fatal("real created descriptor close")
@@ -1659,7 +1713,7 @@ func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
 	// The real close happens before the synthetic error. The publisher must
 	// automatically retain its existing refusal marker without adopting a PID,
 	// released descriptor or inode number.
-	if store.publishWith(name, map[string]any{"status": "passed"}, time.Now().Add(time.Second), ops) == nil || closed != 1 {
+	if store.publishWith(name, value, time.Now().Add(time.Second), ops) == nil || closed != 1 {
 		t.Fatal("late close refusal not reached")
 	}
 	var before, after unix.Stat_t

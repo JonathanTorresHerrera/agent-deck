@@ -3954,38 +3954,43 @@ func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
 }
 
 func codexProcFDProbeScript(procRoot string) string {
+	// xargs -0 supplies intact arguments to a fixed classifier. Unlike newline
+	// decoding, embedded prompt newlines cannot become separate daemon flags.
+	const classify = `
+if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+	printf 'incomplete\n'
+	exit 0
+fi
+n=0
+codex=0
+daemon_marker=0
+for arg in "$@"; do
+	n=$((n + 1))
+	# This container rotation probe only excludes shared files; it never
+	# promotes them into bootstrap evidence.
+	case "$arg" in */app-server-daemon/*) printf 'shared\n'; exit 0 ;; esac
+	case "$arg" in app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1 ;; esac
+	if [ "$n" -le 2 ]; then
+		case "${arg##*/}" in *[cC][oO][dD][eE][xX]*) codex=1 ;; esac
+	fi
+	if [ "$codex" -eq 1 ] && [ "$n" -gt 1 ]; then
+		case "$arg" in app-server|--managed-daemon|--managed-daemon=*) printf 'shared\n'; exit 0 ;; esac
+	fi
+done
+if [ "$codex" -eq 0 ] && [ "$daemon_marker" -eq 1 ]; then
+	printf 'incomplete\n'
+else
+	printf 'ordinary\n'
+fi`
 	root := shellescape.Quote(strings.TrimRight(procRoot, "/"))
 	return fmt.Sprintf(
 		`command -v readlink >/dev/null 2>&1 || {
 	echo %q
 	exit 0
 }
-command -v tr >/dev/null 2>&1 || {
+command -v xargs >/dev/null 2>&1 || {
 	echo %q
 	exit 0
-}
-shared_codex() {
-	n=0
-	codex=0
-	daemon_marker=0
-	while IFS= read -r arg; do
-		n=$((n + 1))
-		# Conservatively withhold any package marker in decoded argv.
-		case "$arg" in */app-server-daemon/*) return 0 ;; esac
-		case "$arg" in app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1 ;; esac
-		if [ "$n" -le 2 ]; then
-			case "${arg##*/}" in *[cC][oO][dD][eE][xX]*) codex=1 ;; esac
-		fi
-		if [ "$codex" -eq 1 ] && [ "$n" -gt 1 ]; then
-			case "$arg" in app-server|--managed-daemon|--managed-daemon=*) return 0 ;; esac
-		fi
-	done
-	# An exact daemon marker cannot admit FDs when launcher options leave
-	# the executable unresolved. Keep this distinct from an ordinary TUI.
-	if [ "$codex" -eq 0 ] && [ "$daemon_marker" -eq 1 ]; then
-		return 2
-	fi
-	return 1
 }
 proc_root=%s
 saw_process=0
@@ -4001,19 +4006,20 @@ for p in "$proc_root"/[0-9]*; do
 	fi
 	# Classify inside the container: a host PID classification cannot cover
 	# this scan. Missing/empty command evidence never admits that process's FDs.
-	if ! cmdline=$(tr '\000' '\n' 2>/dev/null < "$p/cmdline") || [ -z "$cmdline" ]; then
+	if ! classification=$(xargs -0 sh -c %s sh 2>/dev/null < "$p/cmdline"); then
 		incomplete=1
 		continue
 	fi
-	if printf '%%s\n' "$cmdline" | shared_codex; then
-		continue
-	else
-		classification=$?
-		if [ "$classification" -ne 1 ]; then
+	case "$classification" in
+		shared) continue ;;
+		ordinary) ;;
+		*)
+			# Empty/unreadable input, an unsupported decoder, or multiple
+			# xargs batches cannot establish one complete argv classification.
 			incomplete=1
 			continue
-		fi
-	fi
+			;;
+	esac
 	d="$p/fd"
 	if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
 		incomplete=1
@@ -4044,6 +4050,7 @@ fi`,
 		codexProbeMissingSentinel,
 		codexProbeIncompleteSentinel,
 		root,
+		shellescape.Quote(classify),
 		codexProbeIncompleteSentinel,
 	)
 }

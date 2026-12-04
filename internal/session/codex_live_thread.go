@@ -44,24 +44,36 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 		}
 		probeErr = errors.Join(probeErr, err)
 	}
-	return append(own, i.codexSharedDaemonEvidence(own, shared)...), probeErr
+	if probeErr != nil {
+		// Incomplete own evidence cannot establish that the daemon's sole
+		// conversation belongs to this pane. Retain the error for all callers.
+		return own, probeErr
+	}
+	return append(own, i.codexSharedDaemonEvidence(own, shared)...), nil
 }
 
-// procFDLinkTargets lists the targets of /proc/<pid>/fd. Descriptors that
-// close mid-scan are skipped.
+// procFDLinkTargets lists the targets of /proc/<pid>/fd. A descriptor that
+// closes mid-scan leaves the result incomplete, not proof of absent ownership.
 func procFDLinkTargets(pid int) ([]string, error) {
-	fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+	return procFDLinkTargetsIn(filepath.Join("/proc", strconv.Itoa(pid), "fd"), os.Readlink)
+}
+
+func procFDLinkTargetsIn(fdDir string, readlink func(string) (string, error)) ([]string, error) {
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
 		return nil, err
 	}
 	var targets []string
+	var probeErr error
 	for _, entry := range entries {
-		if target, err := os.Readlink(filepath.Join(fdDir, entry.Name())); err == nil {
-			targets = append(targets, target)
+		target, err := readlink(filepath.Join(fdDir, entry.Name()))
+		if err != nil {
+			probeErr = errors.Join(probeErr, err)
+			continue
 		}
+		targets = append(targets, target)
 	}
-	return targets, nil
+	return targets, probeErr
 }
 
 // LiveCodexThreadID returns the single Codex thread the pane's live Codex

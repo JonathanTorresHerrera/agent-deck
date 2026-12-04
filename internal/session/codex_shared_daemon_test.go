@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -446,9 +447,6 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"ordinary TUI under managed-daemon path", "/opt/--managed-daemon/bin/codex", "/opt/--managed-daemon/bin/codex resume 01b0", true, false},
 		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
 		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
-		{"launcher script path with spaces", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/.codex/packages/app-server-daemon/bin/server.js"`, true, true},
-		{"launcher with custom non-codex home", "/usr/bin/node", "/usr/bin/node /srv/Agent Home/packages/app-server-daemon/bin/server.js --listen unix://", true, true},
-		{"package marker without comm", "", "node /srv/Agent Home/packages/app-server-daemon/bin/server.js", true, true},
 		{"other process", "/usr/bin/sh", "/usr/bin/sh -c read", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -470,6 +468,9 @@ func TestCodexProcessKindFromPSRefusesAmbiguousLauncher(t *testing.T) {
 		{"managed daemon flag", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js --managed-daemon"},
 		{"managed daemon value", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js --managed-daemon=1"},
 		{"missing comm", "", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server"},
+		{"launcher script path with spaces", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/.codex/packages/app-server-daemon/bin/server.js"`},
+		{"launcher with custom non-codex home", "/usr/bin/node", "/usr/bin/node /srv/Agent Home/packages/app-server-daemon/bin/server.js --listen unix://"},
+		{"package marker without comm", "", "node /srv/Agent Home/packages/app-server-daemon/bin/server.js"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			codex, shared, err := codexProcessPSKind(tc.comm, tc.args)
@@ -774,4 +775,244 @@ func TestCodexSharedDaemon_ToolOpenedRolloutCannotOverrideHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+// CI-only: all production entry points below are exercised through controlled
+// directory, process-observation, or writer seams; no live session is a fixture.
+func TestCodexFDScanRetainsReadlinkUncertainty(t *testing.T) {
+	for _, failure := range []struct {
+		name string
+		err  error
+	}{
+		{"disappeared", os.ErrNotExist},
+		{"denied", os.ErrPermission},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{"3", "4"} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
+			}
+			var seen []string
+			targets, err := procFDLinkTargetsIn(dir, func(path string) (string, error) {
+				seen = append(seen, filepath.Base(path))
+				if filepath.Base(path) == "3" {
+					return "", failure.err
+				}
+				return "/dev/null", nil
+			})
+			require.ErrorIs(t, err, failure.err)
+			require.Equal(t, []string{"3", "4"}, seen, "one missing descriptor must not truncate the remaining scan")
+			require.Equal(t, []string{"/dev/null"}, targets)
+		})
+	}
+	targets, err := procFDLinkTargetsIn(t.TempDir(), func(string) (string, error) {
+		t.Fatal("an empty directory must not read a descriptor")
+		return "", nil
+	})
+	require.NoError(t, err)
+	require.Empty(t, targets, "complete empty evidence remains distinct from a lost descriptor")
+}
+
+func TestCodexSharedDaemon_IncompleteOwnFDScanCannotBootstrap(t *testing.T) {
+	for _, incomplete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("incomplete=%t", incomplete), func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			rider := uniqueSID(t)
+			shared := []string{f.rollout(t, rider), f.lock(rider)}
+			seedCodexClaims(t, f.inst, nil)
+			f.pane(t, nil, shared)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "3"), nil, 0o600))
+			codexProcessOpenFiles = func(pid int) ([]string, error) {
+				if pid == 101 {
+					return shared, nil
+				}
+				require.Equal(t, 100, pid)
+				return procFDLinkTargetsIn(dir, func(string) (string, error) {
+					if incomplete {
+						return "", os.ErrNotExist
+					}
+					return "/dev/null", nil
+				})
+			}
+			paths, err := f.inst.openCodexProcessPaths()
+			if incomplete {
+				require.ErrorIs(t, err, os.ErrNotExist)
+				require.Empty(t, paths, "shared paths must not be promoted after the own scan loses a descriptor")
+				require.Empty(t, f.inst.LiveCodexThreadID())
+				id, live := f.inst.liveCodexBootstrapEvidence()
+				require.Empty(t, id)
+				require.True(t, live, "uncertainty must not enable disk bootstrap")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, append([]string{"/dev/null"}, shared...), paths)
+				require.Equal(t, rider, f.inst.LiveCodexThreadID(), "a complete scan without an own thread still permits the existing sole-daemon fallback")
+			}
+			require.Empty(t, f.inst.CodexSessionID, "observation never writes a binding")
+		})
+	}
+}
+
+func TestCodexSharedDaemon_UnrelatedNodeDataKeepsOwnEvidence(t *testing.T) {
+	for _, option := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source-maps=%t", option), func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			host := uniqueSID(t)
+			files := []string{f.rollout(t, host), f.lock(host)}
+			argv := []string{"node"}
+			if option {
+				argv = append(argv, "--enable-source-maps")
+			}
+			argv = append(argv, "/opt/helper.js", "/home/u/.codex/config.toml", "app-server")
+			codex, shared, err := codexProcessIntactArgvKind(argv)
+			require.NoError(t, err)
+			require.False(t, codex)
+			require.False(t, shared)
+			stubCodexPaneProcesses(t, nil, nil)
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+				c, s, err := codexProcessIntactArgvKind(argv)
+				if err != nil {
+					return nil, err
+				}
+				procs := []codexPaneProcess{{pid: 100}}
+				if c {
+					procs = append(procs, codexPaneProcess{pid: 101, shared: s})
+				}
+				return procs, nil
+			}
+			reads := 0
+			codexProcessOpenFiles = func(pid int) ([]string, error) {
+				reads++
+				require.Equal(t, 100, pid, "the unrelated helper's descriptors must not be inspected")
+				return files, nil
+			}
+			require.Equal(t, host, f.inst.LiveCodexThreadID())
+			require.Positive(t, reads)
+			c, s, err := codexProcessPSKind("node", "node /Users/First Middle Last/tools/codex.js resume")
+			require.ErrorContains(t, err, "incomplete ps launcher arguments")
+			require.False(t, c)
+			require.False(t, s, "lossy script boundaries remain unresolved")
+		})
+	}
+}
+
+func TestCodexSharedDaemon_PackageDataCannotBootstrapUnboundPane(t *testing.T) {
+	for _, probe := range []string{"intact", "ps"} {
+		t.Run(probe, func(t *testing.T) {
+			for _, argv := range [][]string{
+				{"cat", "/srv/packages/app-server-daemon/data/rollout.jsonl"},
+				{"node", "/opt/helper.js", "/srv/packages/app-server-daemon/data/rollout.jsonl"},
+				{"codex", "resume", "/srv/packages/app-server-daemon/data/rollout.jsonl"},
+			} {
+				t.Run(argv[0], func(t *testing.T) {
+					f := newSharedDaemonFixture(t)
+					rider := uniqueSID(t)
+					files := []string{f.rollout(t, rider), f.lock(rider)}
+					seedCodexClaims(t, f.inst, nil)
+					require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files), "the unbound sole-thread fixture must reach the vulnerable admission shape")
+					require.True(t, IsCodexAppServerArgv(argv), "the conservative ownership exclusion remains intact")
+					classify := func() (bool, bool, error) {
+						if probe == "intact" {
+							return codexProcessIntactArgvKind(argv)
+						}
+						return codexProcessPSKind(argv[0], strings.Join(argv, " "))
+					}
+					c, s, err := classify()
+					require.Error(t, err)
+					require.False(t, c)
+					require.False(t, s, "a package data argument must never manufacture confirmed shared identity")
+					stubCodexPaneProcesses(t, nil, nil)
+					codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+						c, s, err := classify()
+						if err != nil || !c {
+							return nil, err
+						}
+						return []codexPaneProcess{{pid: 101, shared: s}}, nil
+					}
+					codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+						_, _, err := classify()
+						return nil, err
+					}
+					codexProcessOpenFiles = func(int) ([]string, error) {
+						t.Fatal("unconfirmed daemon files must not be read")
+						return files, nil
+					}
+					paths, err := f.inst.openCodexProcessPaths()
+					require.Error(t, err)
+					require.Empty(t, paths)
+					require.Empty(t, f.inst.LiveCodexThreadID())
+					id, live := f.inst.liveCodexBootstrapEvidence()
+					require.Empty(t, id)
+					require.True(t, live)
+					require.Empty(t, f.inst.CodexSessionID)
+				})
+			}
+		})
+	}
+}
+
+func TestCodexProcessPSProbeRecoversOrdinarySpacedExecutable(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, comm string
+		readErr          error
+		wantComm         bool
+		codex, shared    bool
+		wantErr          bool
+	}{
+		{"ordinary spaced executable", "/Users/First Middle Last/tools/codex resume", "/Users/First Middle Last/tools/codex", nil, true, true, false, false},
+		{"spaced package executable", "/srv/Agent Home/packages/app-server-daemon/bin/server --listen unix://", "/srv/Agent Home/packages/app-server-daemon/bin/server", nil, true, true, true, false},
+		{"recognized ordinary fast path", "/opt/bin/codex resume", "", nil, false, true, false, false},
+		{"recognized daemon fast path", "/opt/bin/codex app-server", "", nil, false, true, true, false},
+		{"unrelated fast path", "/bin/sh -c read", "", nil, false, false, false, false},
+		{"comm denied", "/Users/First Last/tools/codex resume", "", os.ErrPermission, true, false, false, true},
+		{"comm empty", "/Users/First Last/tools/codex resume", "", nil, true, false, false, true},
+		{"spaced script remains unresolved", "node /Users/First Middle Last/tools/codex.js resume", "node", nil, true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			c, s, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+				reads++
+				return []byte(tc.comm), tc.readErr
+			})
+			require.Equal(t, tc.wantComm, reads == 1)
+			require.LessOrEqual(t, reads, 1)
+			require.Equal(t, tc.wantErr, err != nil)
+			require.Equal(t, tc.codex, c)
+			require.Equal(t, tc.shared, s)
+		})
+	}
+}
+
+func TestCodexDiskMoveRefusalRetriesFailedLifecycleWrite(t *testing.T) {
+	inst := &Instance{ID: t.Name(), Tool: "codex", CodexSessionID: "old"}
+	codexDiskMovesRefused.Delete(inst.ID)
+	t.Cleanup(func() { codexDiskMovesRefused.Delete(inst.ID) })
+	calls := 0
+	write := func(event SessionIDLifecycleEvent) error {
+		calls++
+		require.Equal(t, inst.ID, event.InstanceID)
+		require.Equal(t, "codex", event.Tool)
+		require.Equal(t, "reject", event.Action)
+		require.Equal(t, "disk_scan", event.Source)
+		require.Equal(t, "old", event.OldID)
+		require.Equal(t, "live_pane_disk_move", event.Reason)
+		if calls == 1 {
+			require.Equal(t, "candidate", event.Candidate)
+			return errors.New("synthetic writer unavailable")
+		}
+		return nil
+	}
+	noteCodexDiskMoveRefusedWith(inst, "candidate", write)
+	_, cached := codexDiskMovesRefused.Load(inst.ID)
+	require.False(t, cached, "a failed write must remain retryable")
+	noteCodexDiskMoveRefusedWith(inst, "candidate", write)
+	require.Equal(t, 2, calls)
+	value, cached := codexDiskMovesRefused.Load(inst.ID)
+	require.True(t, cached)
+	require.Equal(t, "candidate", value)
+	noteCodexDiskMoveRefusedWith(inst, "candidate", write)
+	require.Equal(t, 2, calls, "a successful write remains deduplicated")
+	noteCodexDiskMoveRefusedWith(inst, "next", write)
+	require.Equal(t, 3, calls, "a different refusal must still be recorded")
+	require.Equal(t, "old", inst.CodexSessionID)
 }

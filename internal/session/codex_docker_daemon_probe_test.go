@@ -156,3 +156,101 @@ func TestCodexDockerProcProbePreservesUnresolvedOrdinaryLauncher(t *testing.T) {
 		t.Fatalf("ordinary unresolved launcher must retain its own rollout: err=%v output=%q", err, out)
 	}
 }
+
+// CI-only: this executes the fixed container script against synthetic proc
+// files. It never queries a real host/container process or sends a signal.
+func TestCodexDockerProcProbePreservesNULArgumentBoundaries(t *testing.T) {
+	const own = "/home/u/.codex/sessions/rollout-2026-11-29T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
+	readlink, err := exec.LookPath("readlink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{"multiline app-server prompt", []string{"codex", "explain this\napp-server\nconfiguration"}, own},
+		{"multiline managed prompt", []string{"codex", "explain this\n--managed-daemon\nconfiguration"}, own},
+		{"multiline valued flag prompt", []string{"codex", "explain this\n--managed-daemon=1\nconfiguration"}, own},
+		{"trailing newline prompt", []string{"codex", "explain this\napp-server\n"}, own},
+		{"literal shell syntax is data", []string{"codex", "do not execute $(exit 9); app-server"}, own},
+		{"real app-server argument", []string{"codex", "app-server"}, ""},
+		{"real managed argument", []string{"codex", "serve", "--managed-daemon"}, ""},
+		{"real valued flag argument", []string{"codex", "serve", "--managed-daemon=1"}, ""},
+		{"empty executable", []string{""}, codexProbeIncompleteSentinel},
+		{"empty executable with data", []string{"", "resume"}, codexProbeIncompleteSentinel},
+		{"later empty data argument", []string{"codex", "", "resume"}, own},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin := t.TempDir(), t.TempDir()
+			calls := filepath.Join(bin, "readlink-calls")
+			spy := "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$PROBE_READLINK_CALLS\"\nexec \"$PROBE_REAL_READLINK\" \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "readlink"), []byte(spy), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("PROBE_READLINK_CALLS", calls)
+			t.Setenv("PROBE_REAL_READLINK", readlink)
+			dir := filepath.Join(root, "100")
+			if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(strings.Join(tc.argv, "\x00")+"\x00"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(own, filepath.Join(dir, "fd", "3")); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != tc.want {
+				t.Fatalf("intact argv classification: err=%v output=%q want=%q", err, out, tc.want)
+			}
+			if tc.want == own {
+				got, err := os.ReadFile(calls)
+				if err != nil || string(got) != filepath.Join(dir, "fd", "3")+"\n" {
+					t.Fatalf("ordinary argv must inspect its own FD: err=%v calls=%q", err, got)
+				}
+			} else if _, err := os.Stat(calls); !os.IsNotExist(err) {
+				t.Fatalf("shared or incomplete argv must not inspect any FD: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexDockerProcProbeRefusesIncompleteNULDecoder(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+	}{
+		{"unsupported decoder", "#!/bin/sh\nexit 1\n"},
+		{"multiple batches", "#!/bin/sh\nprintf 'ordinary\\nordinary\\n'\n"},
+		{"empty classification", "#!/bin/sh\nexit 0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin := t.TempDir(), t.TempDir()
+			dir := filepath.Join(root, "100")
+			if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte("codex\x00resume\x00"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "xargs"), []byte(tc.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			calls := filepath.Join(bin, "readlink-calls")
+			if err := os.WriteFile(filepath.Join(bin, "readlink"), []byte("#!/bin/sh\nprintf 'called\\n' >> \"$PROBE_READLINK_CALLS\"\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("PROBE_READLINK_CALLS", calls)
+			out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != codexProbeIncompleteSentinel {
+				t.Fatalf("decoder uncertainty must refuse FD admission: err=%v output=%q", err, out)
+			}
+			if _, err := os.Stat(calls); !os.IsNotExist(err) {
+				t.Fatalf("unclassified process must not inspect descriptors: %v", err)
+			}
+		})
+	}
+}

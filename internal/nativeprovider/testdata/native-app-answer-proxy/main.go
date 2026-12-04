@@ -711,6 +711,22 @@ func (s *scenario) activeSharedEnd() int64 {
 	}
 	return s.sharedLast + int64(5*time.Second)
 }
+
+// Capture the local clock before the shared fence. A delay after either sample
+// consumes the same window instead of starting a fresh local five-second budget.
+func (s *scenario) activeDeadline(ctx context.Context) (time.Time, int64, error) {
+	localBefore := s.now()
+	if err := s.fence(ctx); err != nil {
+		return time.Time{}, 0, err
+	}
+	cutoff := s.activeSharedEnd()
+	deadline := localBefore.Add(time.Duration(cutoff - s.sharedLast))
+	if s.end.Before(deadline) {
+		deadline = s.end
+	}
+	return deadline, cutoff, nil
+}
+
 func encode(response native.Response, request native.Request, source native.Source, original *native.Request) ([]byte, error) {
 	v := map[string]any{"protocol": response.Protocol, "operation": response.Operation, "requestKey": response.RequestKey, "binding": response.Binding, "incarnation": response.Incarnation, "epoch": response.Epoch, "status": response.Status}
 	switch response.Status {
@@ -825,13 +841,9 @@ func (s *scenario) exchange(ctx context.Context, body []byte, forward exchangeFu
 	default:
 		return nil, false, refused
 	}
-	if err = s.fence(ctx); err != nil {
+	deadline, activeSharedEnd, err := s.activeDeadline(ctx)
+	if err != nil {
 		return nil, false, err
-	}
-	activeSharedEnd := s.activeSharedEnd()
-	deadline := s.now().Add(5 * time.Second)
-	if s.end.Before(deadline) {
-		deadline = s.end
 	}
 	active, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -1048,13 +1060,9 @@ func run() (err error) {
 					err = refused
 				}
 			}()
-			if s.fence(ctx) != nil {
+			activeEnd, connectionSharedEnd, e := s.activeDeadline(ctx)
+			if e != nil {
 				return false, refused
-			}
-			connectionSharedEnd := s.activeSharedEnd()
-			activeEnd := time.Now().Add(5 * time.Second)
-			if end.Before(activeEnd) {
-				activeEnd = end
 			}
 			if conn.SetDeadline(activeEnd) != nil || peer(conn, ready.UID) != nil {
 				return false, refused
