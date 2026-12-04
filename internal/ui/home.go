@@ -14803,6 +14803,13 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		titleChanged := false
 		hadRestartRequired := false
 		var postCommits []func()
+		// Drop the Process line's result, and disown a probe still running,
+		// before the first write: both answer for the record these writes
+		// change (a title can select a conductor's config dir), and a field
+		// that fails stops the save with the fields before it written.
+		// invalidateProcessAccount takes its own lock, so it runs before
+		// instancesMu is held and the two locks never nest.
+		h.invalidateProcessAccount(sessionID)
 		h.instancesMu.Lock()
 		for _, c := range orderedChanges {
 			_, postCommit, err := session.SetField(inst, c.Field, c.Value, nil)
@@ -14827,10 +14834,6 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		for _, fn := range postCommits {
 			fn()
 		}
-		// The Process line's result, and a probe still running, were taken
-		// against the record these edits changed (a title can select a
-		// conductor's config dir): drop both so the session is probed again.
-		h.invalidateProcessAccount(sessionID)
 
 		// Mirror the rename-path #697 race fix: queue title so a watcher
 		// reload can re-apply it after the load swap.

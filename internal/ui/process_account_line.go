@@ -10,10 +10,11 @@ package ui
 // older than processAccountCacheTTL or was dropped. Update prepares each probe
 // from the session, and the command only runs what was prepared. Every
 // lifecycle message that can replace or stop a session's process drops that
-// session's result, and so does a save in the edit dialog, which can change
-// the record the process is held to. The result of a probe dispatched before
-// a drop is ignored. View only reads the cached result of the selected
-// session.
+// session's result, and so does a save in the edit dialog, before its first
+// write: a write can change the record the process is held to, and a field
+// that fails stops the save with the fields before it written. The result of
+// a probe dispatched before a drop is ignored. View only reads the cached
+// result of the selected session.
 
 import (
 	"path/filepath"
