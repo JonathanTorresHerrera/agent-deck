@@ -111,6 +111,10 @@ func processAccountUnverifiedText(reason string) string {
 		why = "config dir passed to Windows untranslated"
 	case session.ProcessAccountWindowsFormConfigDir:
 		why = "config dir written the Windows way"
+	case session.ProcessAccountRelativeConfigDir:
+		why = "config dir is relative"
+	case session.ProcessAccountLookTimedOut:
+		why = "check did not finish in time"
 	}
 	return "not verified (" + why + ")"
 }
