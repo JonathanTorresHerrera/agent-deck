@@ -1116,7 +1116,10 @@ func (inst *Instance) SetToolThreadSafe(t string) {
 	inst.mu.Unlock()
 }
 
-// GetCommandThreadSafe returns the stored command with read-lock protection.
+// GetCommandThreadSafe returns the stored command under the read lock. The
+// command's writers, SetField and the harness switch, take no lock, so this
+// orders nothing against them: a caller must still run on the goroutine that
+// owns the session, as PrepareProcessAccountProbe does.
 func (inst *Instance) GetCommandThreadSafe() string {
 	inst.mu.RLock()
 	defer inst.mu.RUnlock()

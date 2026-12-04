@@ -265,9 +265,10 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.
 // once. It reads tmux and /proc and changes nothing.
 //
 // It is PrepareProcessAccountProbe and then Observe, both on the calling
-// goroutine, so it may be called only where Prepare may. To look at a session
-// from another goroutine, prepare the probe on the session's own goroutine and
-// observe on the other.
+// goroutine, so it may be called only where Prepare may: on the goroutine that
+// owns the session, since the tool and the command have writers that take no
+// lock. To look at a session from another goroutine, prepare the probe on the
+// session's own goroutine and observe on the other.
 func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdict {
 	return PrepareProcessAccountProbe(inst).Observe(wait)
 }
@@ -291,13 +292,15 @@ type ProcessAccountProbe struct {
 // PrepareProcessAccountProbe copies what ProbeProcessAccount reads of inst, so
 // that Observe can probe on any goroutine. It does no I/O.
 //
-// Call it on the goroutine that owns inst's unlocked fields: the goroutine that
-// spawned the session, the account audit's goroutine, or the TUI's UI
-// goroutine. It reads the tool, the command, the account and the title under
-// the session's lock, since other goroutines write some of them under it, so
-// it must not be called with that lock (mu) held. The id, the group path, the
-// SSH host, the sandbox, the prepared scratch, and the tmux session and its
-// socket are read as they are.
+// Call it only on the goroutine that owns inst: the goroutine that spawned the
+// session, the account audit's goroutine, or the TUI's UI goroutine. That is
+// by design. The tool and the command have writers that take no lock
+// (SetField and the harness switch), so the session's lock orders nothing
+// against them. It still reads the tool, the command, the account and the
+// title through their locked getters, for the writers that do take the lock,
+// so it must not be called with that lock (mu) held. The id, the group path,
+// the SSH host, the sandbox, the prepared scratch, and the tmux session and
+// its socket are read as they are.
 func PrepareProcessAccountProbe(inst *Instance) ProcessAccountProbe {
 	if inst == nil {
 		return ProcessAccountProbe{}
