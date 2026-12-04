@@ -119,15 +119,37 @@ func (v ProcessAccountVerdict) Summary() string {
 	if !v.Known {
 		return "not compared: " + v.Reason
 	}
-	effective := v.EffectiveConfigDir
-	if effective == "" {
-		effective = "its Windows default (no CLAUDE_CONFIG_DIR reached it)"
-	}
 	if v.Match {
-		return fmt.Sprintf("Claude (pid %d) runs under %s%s, as launched", v.PID, effective, accountsNote(v.EffectiveAccounts))
+		return fmt.Sprintf("Claude (pid %d) runs %s, as launched", v.PID, v.runsOn())
 	}
-	return fmt.Sprintf("Claude (pid %d) runs under %s%s, but agent-deck launched it with %s%s",
-		v.PID, effective, accountsNote(v.EffectiveAccounts), v.ExpectedConfigDir, accountsNote(v.ExpectedAccounts))
+	return fmt.Sprintf("Claude (pid %d) runs %s, but agent-deck launched it with %s%s",
+		v.PID, v.runsOn(), v.ExpectedConfigDir, accountsNote(v.ExpectedAccounts))
+}
+
+// runsOn says where a compared process runs, for Summary and the mismatch
+// error: "on <dir> (<accounts>)". A process with no CLAUDE_CONFIG_DIR runs on
+// Claude's default for its home, which is named with why. A Windows process
+// that got none is named no dir: it may use a Windows-side setting that cannot
+// be seen from here.
+func (v ProcessAccountVerdict) runsOn() string {
+	switch {
+	case v.EffectiveSource == ProcessAccountEffectiveWindowsDefault || v.EffectiveConfigDir == "":
+		return "with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting)"
+	case v.EffectiveSource == ProcessAccountEffectiveDefault:
+		return fmt.Sprintf("on %s, Claude's default for its home (no CLAUDE_CONFIG_DIR, and %s)", v.EffectiveConfigDir, dirUsers(v.EffectiveAccounts))
+	}
+	return fmt.Sprintf("on %s%s", v.EffectiveConfigDir, accountsNote(v.EffectiveAccounts))
+}
+
+// dirUsers says which configured accounts use a dir, for runsOn.
+func dirUsers(accounts []string) string {
+	switch len(accounts) {
+	case 0:
+		return "no configured account uses that dir"
+	case 1:
+		return "account " + accounts[0] + " uses that dir"
+	}
+	return "accounts " + strings.Join(accounts, ", ") + " use that dir"
 }
 
 func accountsNote(accounts []string) string {

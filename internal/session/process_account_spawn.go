@@ -63,24 +63,13 @@ func (e *ProcessAccountMismatchError) Report(verb string, messageHeld bool) stri
 	if verb != "" {
 		b.WriteString(verb + " and ")
 	}
-	b.WriteString("is running on " + e.Verdict.effectiveSeat() + ", but " + e.record())
+	b.WriteString("is running " + e.Verdict.runsOn() + ", but " + e.record())
 	if messageHeld {
 		b.WriteString(", so its message was not sent")
 	}
 	fmt.Fprintf(&b, ": stop it and start it again (agent-deck session stop %[1]s, then agent-deck session start %[1]s), or switch it %[2]s",
 		e.SessionID, e.switchHint())
 	return b.String()
-}
-
-// effectiveSeat names the config dir the process runs on, for Report.
-func (v ProcessAccountVerdict) effectiveSeat() string {
-	switch {
-	case v.EffectiveSource == ProcessAccountEffectiveWindowsDefault || v.EffectiveConfigDir == "":
-		return "the Windows default seat (no CLAUDE_CONFIG_DIR reached it)"
-	case v.EffectiveSource == ProcessAccountEffectiveDefault:
-		return fmt.Sprintf("the default seat %s (no CLAUDE_CONFIG_DIR; %s)", v.EffectiveConfigDir, accountsLabel(v.EffectiveAccounts))
-	}
-	return fmt.Sprintf("%s (%s)", v.EffectiveConfigDir, accountsLabel(v.EffectiveAccounts))
 }
 
 // record says which account the session's record names, and the dir
