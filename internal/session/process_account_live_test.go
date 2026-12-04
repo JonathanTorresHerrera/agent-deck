@@ -75,6 +75,10 @@ func requireLiveMatch(t *testing.T, v ProcessAccountVerdict, work string) {
 // the fields other goroutines write. The subtests run the real probe against a
 // live pane while the fields it reads are written with the values they already
 // hold: Tool, Command, Account and Title. Only -race can fail them.
+//
+// The writers take no lock the probe also takes, and start no process: the
+// race detector orders the two goroutines by any lock both take, which would
+// hide a read that is not safe.
 func TestProcessAccountProbe_ReadsTheSessionOnlyWhereItMay(t *testing.T) {
 	home, work, personal := probeAccountsFixture(t, "")
 	inst := probeInstance(home, "work")
@@ -82,24 +86,27 @@ func TestProcessAccountProbe_ReadsTheSessionOnlyWhereItMay(t *testing.T) {
 	requireLiveMatch(t, ProbeProcessAccount(inst, 5*time.Second), work)
 	title, command := inst.Title, inst.Command
 
-	// The TUI's shape: the UI goroutine owns the session and edits it through
-	// SetField while the probe looks at the process on another goroutine.
+	// The TUI's shape: its UI goroutine owns the session and edits it while
+	// the probe looks at the process on another goroutine. SetField writes the
+	// tool and the command without the session's lock; the account and the
+	// title are written under it.
 	t.Run("observe_while_the_owner_edits", func(t *testing.T) {
-		edits := [][2]string{{FieldTool, "claude"}, {FieldCommand, command}, {FieldAccount, "work"}, {FieldTitle, title}}
 		for round := 0; round < 3; round++ {
 			observed := make(chan ProcessAccountVerdict, 1)
 			go func() { observed <- ProbeProcessAccount(inst, 0) }()
 			var v ProcessAccountVerdict
 			for waiting := true; waiting; {
-				for _, edit := range edits {
+				for _, edit := range [][2]string{{FieldTool, "claude"}, {FieldCommand, command}} {
 					if _, _, err := SetField(inst, edit[0], edit[1], nil); err != nil {
 						t.Fatalf("SetField(%s): %v", edit[0], err)
 					}
 				}
+				inst.setAccountThreadSafe("work")
+				inst.SetTitleThreadSafe(title)
 				select {
 				case v = <-observed:
 					waiting = false
-				default:
+				case <-time.After(100 * time.Microsecond):
 				}
 			}
 			requireLiveMatch(t, v, work)
@@ -125,7 +132,7 @@ func TestProcessAccountProbe_ReadsTheSessionOnlyWhereItMay(t *testing.T) {
 		stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
 		stop := writeUnderTheLock(func() { inst.SetToolThreadSafe("claude") })
 		defer stop()
-		for n := 0; n < 3; n++ {
+		for n := 0; n < 20; n++ {
 			if err := inst.checkProcessAccountAfterSpawn(); !errors.Is(err, ErrProcessAccountMismatch) {
 				t.Fatalf("checkProcessAccountAfterSpawn() = %v; want the mismatch", err)
 			}
@@ -133,8 +140,8 @@ func TestProcessAccountProbe_ReadsTheSessionOnlyWhereItMay(t *testing.T) {
 	})
 }
 
-// writeUnderTheLock runs write on another goroutine, every millisecond, until
-// the returned stop is called.
+// writeUnderTheLock runs write on another goroutine, every 100µs, until the
+// returned stop is called.
 func writeUnderTheLock(write func()) (stop func()) {
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -144,7 +151,7 @@ func writeUnderTheLock(write func()) (stop func()) {
 			select {
 			case <-quit:
 				return
-			case <-time.After(time.Millisecond):
+			case <-time.After(100 * time.Microsecond):
 			}
 		}
 	}()

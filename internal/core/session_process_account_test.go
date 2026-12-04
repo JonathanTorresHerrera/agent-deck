@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -308,12 +309,13 @@ func TestProcessAccountFailure_ReadsTitleAndAccountUnderTheLock(t *testing.T) {
 			select {
 			case <-quit:
 				return
-			case <-time.After(time.Millisecond):
+			default:
+				runtime.Gosched()
 			}
 		}
 	}()
 	defer func() { close(quit); <-done }()
-	for n := 0; n < 20; n++ {
+	for n := 0; n < 200; n++ {
 		if ce := ProcessAccountFailure("start", inst, nil); ce == nil || ce.Code != CodeProcessAccountMismatch {
 			t.Fatalf("ProcessAccountFailure = %v; want %s", ce, CodeProcessAccountMismatch)
 		}
