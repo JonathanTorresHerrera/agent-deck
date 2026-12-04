@@ -24,6 +24,10 @@ func uiProcessAccountHome(t *testing.T) (work, personal string) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("AGENTDECK_ACCOUNT", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
