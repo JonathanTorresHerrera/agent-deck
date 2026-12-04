@@ -363,9 +363,11 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 // judge compares the config dir Claude really got with the expected one, for
 // the session with this id.
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
+	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
+	// trims nothing, so neither does this. It is only cleaned below.
 	value := ""
 	if env.ConfigDirSet {
-		value = strings.TrimSpace(env.ConfigDir)
+		value = env.ConfigDir
 	}
 	if windows && !wslenvPasses(env.WSLENV, "CLAUDE_CONFIG_DIR") {
 		// WSL hands a Windows process only the variables WSLENV lists.
@@ -382,7 +384,7 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		v.Reason = ProcessAccountWSLENVUntranslated
 		return
 	case value != "":
-		v.EffectiveConfigDir, v.EffectiveSource = cleanConfigDir(value), ProcessAccountEffectiveFromEnv
+		v.EffectiveConfigDir, v.EffectiveSource = filepath.Clean(value), ProcessAccountEffectiveFromEnv
 	case windows:
 		v.EffectiveConfigDir, v.EffectiveSource = "", ProcessAccountEffectiveWindowsDefault
 		if windowsDefaultClaudeDir.MatchString(filepath.ToSlash(expectedAccountDir)) {
