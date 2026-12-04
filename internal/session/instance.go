@@ -4142,17 +4142,19 @@ func (i *Instance) queryCodexSessionFromDockerProcFD() (string, string, error) {
 	// hardcoded shell probe script (the sentinels are compile-time constants);
 	// no external input flows here.
 	out, err := exec.Command("docker", "exec", i.SandboxContainer, "sh", "-lc", script).Output()
-	if bytes.Contains(out, []byte(codexProbeIncompleteSentinel)) {
-		return "", "", errors.New("codex process probe: container fd scan is incomplete")
-	}
-	if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
-		return sessionID, "", nil
-	}
+	// Partial stdout is not a completed ownership probe. A later scan or
+	// transport failure invalidates any earlier rollout path in that output.
 	if err != nil {
 		return "", "", fmt.Errorf("codex process probe: docker exec: %w", err)
 	}
+	if bytes.Contains(out, []byte(codexProbeIncompleteSentinel)) {
+		return "", "", errors.New("codex process probe: container fd scan is incomplete")
+	}
 	if bytes.Contains(out, []byte(codexProbeMissingSentinel)) {
 		return "", "readlink", errors.New("codex process probe: readlink is unavailable")
+	}
+	if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
+		return sessionID, "", nil
 	}
 	return "", "", nil
 }
@@ -8525,15 +8527,92 @@ func (i *Instance) LatestCodexTurnGeneration() (string, error) {
 // peers, this refuses the read with the same collision semantics #1352 gave
 // `session output --stream` (GetJSONLPathChecked: live peers sharing both the
 // session id and the transcript dir), instead of silently returning another
-// session's output. Non-Claude tools and the no-collision case delegate to
-// GetLastResponseBestEffort unchanged.
+// session's output. Recovery also excludes a different transcript already
+// assigned to a peer before reading it or changing this instance's binding.
 func (i *Instance) GetLastResponseBestEffortChecked(peers []*Instance) (*ResponseOutput, error) {
 	if IsClaudeCompatible(i.Tool) {
 		if _, err := i.GetJSONLPathChecked(peers); err != nil {
 			return nil, fmt.Errorf("refusing to read a colliding transcript: %w", err)
 		}
 	}
-	return i.GetLastResponseBestEffort()
+	return i.getLastResponseBestEffort(peers)
+}
+
+// claudeResponseCandidateBelongsToPeer rejects a recovery candidate, not an
+// already-bound response. A stopped peer's transcript is still that peer's
+// history; mtime alone does not make it this instance's rollover. Existing
+// exact-ID reads retain GetJSONLPathChecked's live-only collision semantics.
+func (i *Instance) claudeResponseCandidateBelongsToPeer(candidate string, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == "" || candidate == i.ClaudeSessionID {
+		return false
+	}
+	mine := i.claudeTranscriptDir()
+	for _, peer := range peers {
+		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) || !IsClaudeCompatible(peer.Tool) {
+			continue
+		}
+		if peer.ClaudeSessionID == candidate && peer.claudeTranscriptDir() == mine {
+			return true
+		}
+	}
+	return false
+}
+
+// Own-pane recovery uses resolveClaudeTranscriptPath, whose UUID fallback can
+// resolve outside the target's project. Compare the actual file selected by
+// that resolver, not only the expected project directory, before reading it.
+func (i *Instance) claudeResponsePathBelongsToPeer(candidate, path string, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == i.ClaudeSessionID || path == "" {
+		return false
+	}
+	configDir := GetClaudeConfigDir()
+	info, infoErr := os.Stat(path)
+	for _, peer := range peers {
+		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) ||
+			!IsClaudeCompatible(peer.Tool) || !peer.TranscriptIsResolvableLocally() || peer.ClaudeSessionID != candidate {
+			continue
+		}
+		peerPath := resolveClaudeTranscriptPath(configDir, peer.ProjectPath, candidate)
+		if peerPath == "" {
+			continue
+		}
+		if peerPath == path {
+			return true
+		}
+		if peerInfo, err := os.Stat(peerPath); err == nil && infoErr == nil && os.SameFile(info, peerInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+// recoverClaudeResponseFromOwnPane checks the proposed identity before either
+// recording its weak vouch or opening its transcript. Kept separate from the
+// tmux read so the identity boundary can be tested without a live process.
+func (i *Instance) recoverClaudeResponseFromOwnPane(sessionID string, peers []*Instance) *ResponseOutput {
+	if sessionID == "" || i.claudeResponseCandidateBelongsToPeer(sessionID, peers) {
+		return nil
+	}
+	path := ""
+	if i.TranscriptIsResolvableLocally() {
+		path = resolveClaudeTranscriptPath(GetClaudeConfigDir(), i.ProjectPath, sessionID)
+	}
+	if i.claudeResponsePathBelongsToPeer(sessionID, path, peers) {
+		return nil
+	}
+	i.ClaudeSessionID = sessionID
+	// #1815: own pane env — weak vouch.
+	i.noteClaudeSessionIDFromOwnPane()
+	i.ClaudeDetectedAt = time.Now()
+	if path == "" {
+		return nil
+	}
+	// Read the checked path rather than performing another global-ID lookup.
+	recovered, err := readClaudeLastResponseAtPath(path)
+	if err != nil {
+		return nil
+	}
+	return recovered
 }
 
 // GetLastResponseBestEffort returns the last assistant response with fallback logic
@@ -8555,6 +8634,10 @@ func (i *Instance) GetLastResponseBestEffortChecked(peers []*Instance) (*Respons
 // 4. Fallback to terminal parsing.
 // 5. If still unavailable, return an empty response (no error).
 func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
+	return i.getLastResponseBestEffort(nil)
+}
+
+func (i *Instance) getLastResponseBestEffort(peers []*Instance) (*ResponseOutput, error) {
 	if IsCodexCompatible(i.Tool) {
 		// Prefer the exact rollout response, avoiding a tmux subprocess on the
 		// normal local path. On failure, retain the historical terminal fallback.
@@ -8570,14 +8653,8 @@ func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
 	// Claude-specific recovery path
 	if IsClaudeCompatible(i.Tool) {
 		// Refresh from tmux env (fast path)
-		if sessionID := i.GetSessionIDFromTmux(); sessionID != "" {
-			i.ClaudeSessionID = sessionID
-			// #1815: own pane env — weak vouch.
-			i.noteClaudeSessionIDFromOwnPane()
-			i.ClaudeDetectedAt = time.Now()
-			if recovered, recoverErr := i.getClaudeLastResponse(); recoverErr == nil {
-				return recovered, nil
-			}
+		if recovered := i.recoverClaudeResponseFromOwnPane(i.GetSessionIDFromTmux(), peers); recovered != nil {
+			return recovered, nil
 		}
 
 		// Disk scan: the tmux env var is fixed at launch, so after a /clear or
@@ -8606,7 +8683,7 @@ func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
 		// alone is sufficient and rollover recovery must not be blocked by
 		// the bound id's own file having not appeared yet.
 		if !i.LastStartedAt.IsZero() || i.GetJSONLPath() != "" {
-			if id, recovered := i.findLatestClaudeTranscriptOnDisk(); recovered != nil {
+			if id, recovered := i.findLatestClaudeTranscriptOnDiskChecked(peers); recovered != nil {
 				// #1815: this is an mtime-based disk scan — the same evidence
 				// class as the restart discovery prelude, and in a shared working
 				// directory the newest transcript can belong to another session.
@@ -9042,7 +9119,10 @@ func (i *Instance) getClaudeLastResponse() (*ResponseOutput, error) {
 	if sessionFile == "" {
 		return nil, fmt.Errorf("session file not found for claude_session_id %s", i.ClaudeSessionID)
 	}
+	return readClaudeLastResponseAtPath(sessionFile)
+}
 
+func readClaudeLastResponseAtPath(sessionFile string) (*ResponseOutput, error) {
 	// Read and parse the JSONL file
 	data, err := os.ReadFile(sessionFile)
 	if err != nil {
@@ -9074,6 +9154,10 @@ func (i *Instance) getClaudeLastResponse() (*ResponseOutput, error) {
 // early once ClaudeSessionID is non-empty). Hence the same unconditional gate the
 // other two doors have.
 func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) {
+	return i.findLatestClaudeTranscriptOnDiskChecked(nil)
+}
+
+func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (string, *ResponseOutput) {
 	if !i.TranscriptIsResolvableLocally() {
 		return "", nil
 	}
@@ -9117,6 +9201,12 @@ func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) 
 	})
 
 	for _, c := range candidates {
+		// The caller checked the original binding before recovery. A later
+		// candidate needs its own check: same-project mtimes (including the
+		// whole-second persisted start boundary) are not session ownership.
+		if i.claudeResponseCandidateBelongsToPeer(c.id, peers) {
+			continue
+		}
 		// Issue #2299: this scan exists to recover THIS instance's own
 		// conversation after it rolls over (/clear or compaction), not to
 		// adopt some other session's transcript that merely lives in the

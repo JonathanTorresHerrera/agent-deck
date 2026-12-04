@@ -60,7 +60,7 @@ func TestCodexPSUnconfirmedDaemonCannotBootstrap(t *testing.T) {
 			files := []string{f.rollout(t, id), f.lock(id)}
 			f.pane(t, nil, files)
 			seedCodexClaims(t, f.inst, nil)
-			require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files), "the unbound sole-thread fixture reaches shared bootstrap")
+			require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, files), "even a confirmed shared daemon cannot bootstrap an unbound pane")
 			previousPaths := codexPaneOpenPaths
 			codexPaneOpenPaths = (*Instance).openCodexProcessPaths
 			t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
@@ -83,9 +83,9 @@ func TestCodexPSUnconfirmedDaemonCannotBootstrap(t *testing.T) {
 			paths, err := f.inst.openCodexProcessPaths()
 			if tc.wantShared {
 				require.NoError(t, err)
-				require.Equal(t, files, paths)
+				require.Empty(t, paths)
 				require.Equal(t, 1, reads)
-				require.Equal(t, id, f.inst.LiveCodexThreadID())
+				require.Empty(t, f.inst.LiveCodexThreadID())
 			} else {
 				require.Error(t, err)
 				require.Empty(t, paths)
@@ -93,6 +93,11 @@ func TestCodexPSUnconfirmedDaemonCannotBootstrap(t *testing.T) {
 				require.Zero(t, reads)
 			}
 			require.Empty(t, f.inst.CodexSessionID, "observation never writes a binding")
+			if tc.wantShared {
+				f.inst.CodexSessionID = id
+				require.Equal(t, id, f.inst.LiveCodexThreadID(), "confirmed shared evidence still confirms the same existing binding")
+				require.Equal(t, id, f.inst.CodexSessionID)
+			}
 		})
 	}
 }

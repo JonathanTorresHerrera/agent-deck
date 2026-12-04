@@ -59,8 +59,10 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	if len(shared) > 0 {
 		// The daemon scan can overlap a /new or the first composer opening
 		// its writer lock. Refresh both the process list and own descriptors
-		// after that scan, so shared admission cannot use the earlier absence.
-		// A newly appeared own process must participate in this fence too.
+		// after that scan to prefer newer own evidence, including new processes.
+		// This is not an atomic snapshot: a lock can open after the refresh.
+		// Shared evidence therefore only confirms an existing identical binding;
+		// it never bootstraps an unbound pane from an observed absence.
 		current, err := codexPaneProcesses(i)
 		var refreshed []string
 		for _, p := range current {

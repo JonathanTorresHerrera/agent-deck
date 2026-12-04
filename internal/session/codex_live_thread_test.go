@@ -23,7 +23,7 @@ func TestCodexSharedAdmissionRefreshesOwnLockAfterDaemonScan(t *testing.T) {
 			shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
 			f.pane(t, nil, shared)
 			seedCodexClaims(t, f.inst, nil)
-			require.Equal(t, shared, f.inst.codexSharedDaemonEvidence(nil, shared), "stale empty own evidence would admit the daemon")
+			require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, shared), "an unbound pane cannot adopt a daemon from empty own evidence")
 			previousPaths := codexPaneOpenPaths
 			codexPaneOpenPaths = (*Instance).openCodexProcessPaths
 			t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
@@ -77,6 +77,69 @@ func TestCodexSharedAdmissionRefreshesOwnLockAfterDaemonScan(t *testing.T) {
 			require.Empty(t, f.inst.CodexSessionID, "observations never write a binding")
 		})
 	}
+}
+
+func TestCodexSharedAdmissionRejectsOwnLockOpenedAfterRefresh(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	ownID, daemonID := uniqueSID(t), uniqueSID(t)
+	shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
+	f.pane(t, nil, shared)
+	seedCodexClaims(t, f.inst, nil)
+	previousPaths := codexPaneOpenPaths
+	codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+	t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
+	var lock *os.File
+	t.Cleanup(func() {
+		if lock != nil {
+			require.NoError(t, lock.Close())
+		}
+	})
+	lists, ownReads := 0, 0
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		lists++
+		return []codexPaneProcess{{pid: 100}, {pid: 101, shared: true}}, nil
+	}
+	var reads []int
+	codexProcessOpenFiles = func(pid int) ([]string, error) {
+		reads = append(reads, pid)
+		if pid == 101 {
+			return shared, nil
+		}
+		require.Equal(t, 100, pid)
+		ownReads++
+		var snapshot []string
+		if lock != nil {
+			snapshot = []string{lock.Name()}
+		}
+		if ownReads == 2 {
+			// Capture the final empty snapshot, then open the own writer lock
+			// before admission receives it. Another finite scan is no fence.
+			require.Empty(t, snapshot)
+			var err error
+			lock, err = os.OpenFile(f.lock(ownID), os.O_CREATE|os.O_RDWR, 0o600)
+			require.NoError(t, err)
+		}
+		return snapshot, nil
+	}
+
+	paths, err := f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Empty(t, paths, "a stale final snapshot must not authorize the daemon conversation")
+	require.Equal(t, 2, lists)
+	require.Equal(t, []int{100, 101, 100}, reads)
+	require.NotNil(t, lock)
+	_, err = lock.Stat()
+	require.NoError(t, err, "the own writer lock opened after the snapshot remains held")
+	require.Empty(t, codexRolloutPathInHome(ownID, f.home), "the own composer has no rollout")
+	require.Empty(t, f.inst.CodexSessionID, "refusal never writes the daemon binding")
+
+	// A later observation sees the pane's real own lock and may bootstrap it,
+	// even though its rollout has not been created yet.
+	require.Equal(t, ownID, f.inst.LiveCodexThreadID())
+	id, live := f.inst.liveCodexBootstrapEvidence()
+	require.True(t, live)
+	require.Equal(t, ownID, id)
+	require.Empty(t, f.inst.CodexSessionID, "observations never write a binding")
 }
 
 func TestCodexSharedAdmissionRejectsIncompleteOwnRefresh(t *testing.T) {

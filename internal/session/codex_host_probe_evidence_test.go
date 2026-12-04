@@ -73,25 +73,34 @@ func TestCodexPSReaderCannotSuppressSoleDaemonThread(t *testing.T) {
 	}
 	paths, err := f.inst.openCodexProcessPaths()
 	require.NoError(t, err)
-	require.Equal(t, hostFiles, paths)
+	require.Empty(t, paths)
 	require.Equal(t, 1, reads)
-	require.Equal(t, host, f.inst.LiveCodexThreadID(), "reader evidence must not suppress the valid sole-daemon fallback")
+	require.Empty(t, f.inst.LiveCodexThreadID(), "rejecting a non-Codex reader does not establish ownership of the daemon thread")
 	require.Empty(t, f.inst.CodexSessionID, "observation must not write a binding")
+
+	f.inst.CodexSessionID = host
+	paths, err = f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, hostFiles, paths)
+	require.Equal(t, host, f.inst.LiveCodexThreadID(), "reader evidence must not suppress confirmation of the same existing binding")
+	require.Equal(t, host, f.inst.CodexSessionID)
 }
 
 func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name, own, want                     string
 		listingError, ownError, daemonError bool
+		bound                              bool
 	}{
-		{"daemon failure keeps own", "one", "own", false, false, true},
-		{"daemon failure with no own cannot bootstrap", "none", "none", false, false, true},
-		{"daemon failure cannot resolve ambiguous own", "two", "none", false, false, true},
-		{"own failure withholds both", "one", "none", false, true, false},
-		{"both FD failures withhold both", "one", "none", false, true, true},
-		{"listing failure withholds own", "one", "none", true, false, false},
-		{"complete own still wins", "one", "own", false, false, false},
-		{"complete sole daemon still bootstraps", "none", "daemon", false, false, false},
+		{"daemon failure keeps own", "one", "own", false, false, true, false},
+		{"daemon failure with no own cannot bootstrap", "none", "none", false, false, true, false},
+		{"daemon failure cannot resolve ambiguous own", "two", "none", false, false, true, false},
+		{"own failure withholds both", "one", "none", false, true, false, false},
+		{"both FD failures withhold both", "one", "none", false, true, true, false},
+		{"listing failure withholds own", "one", "none", true, false, false, false},
+		{"complete own still wins", "one", "own", false, false, false, false},
+		{"complete sole daemon cannot bootstrap", "none", "none", false, false, false, false},
+		{"complete sole daemon confirms existing binding", "none", "daemon", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
@@ -106,6 +115,11 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 			shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
 			f.pane(t, own, shared)
 			seedCodexClaims(t, f.inst, nil)
+			originalBinding := ""
+			if tc.bound {
+				originalBinding = daemonID
+				f.inst.CodexSessionID = originalBinding
+			}
 			previousPaths := codexPaneOpenPaths
 			codexPaneOpenPaths = (*Instance).openCodexProcessPaths
 			t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
@@ -155,7 +169,7 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 			id, live := f.inst.liveCodexBootstrapEvidence()
 			require.Equal(t, want, id)
 			require.True(t, live, "a failed daemon scan never proves the pane is absent")
-			require.Empty(t, f.inst.CodexSessionID, "read-only observation must not write a binding")
+			require.Equal(t, originalBinding, f.inst.CodexSessionID, "read-only observation must not write a binding")
 		})
 	}
 }

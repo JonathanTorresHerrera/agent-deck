@@ -170,16 +170,22 @@ func TestCodexSharedDaemon_RotationProbeSkipsTheDaemon(t *testing.T) {
 	require.Equal(t, rider, id)
 }
 
-func TestCodexSharedDaemon_StillBootstrapsAFreshHost(t *testing.T) {
+func TestCodexSharedDaemon_FreshHostRequiresOwnWriterLock(t *testing.T) {
 	f := newSharedDaemonFixture(t)
 	host, rider := uniqueSID(t), uniqueSID(t)
 
-	// Fresh composer: the daemon the host just started holds only its lock.
+	// A sole shared conversation cannot establish a fresh pane's identity.
 	f.pane(t, nil, []string{f.lock(host)})
-	require.Equal(t, host, f.inst.LiveCodexThreadID(), "a daemon serving one conversation is the host pane's own")
+	require.Empty(t, f.inst.LiveCodexThreadID(), "shared evidence must not bootstrap an unbound pane")
 
 	f.pane(t, nil, []string{f.lock(host), f.lock(rider)})
 	require.Empty(t, f.inst.LiveCodexThreadID(), "with a rider's thread there too, neither is attributable")
+
+	// Its own writer lock still identifies the fresh composer before a rollout.
+	f.pane(t, []string{f.lock(host)}, []string{f.lock(rider)})
+	require.Empty(t, codexRolloutPathInHome(host, f.home))
+	require.Equal(t, host, f.inst.LiveCodexThreadID())
+	require.Empty(t, f.inst.CodexSessionID, "observation never writes a binding")
 }
 
 func TestCodexSharedDaemon_SubagentsDoNotCountAsConversations(t *testing.T) {
@@ -234,7 +240,11 @@ func TestCodexSharedDaemon_HomeDriftRefusesOwnWriterLock(t *testing.T) {
 					f.pane(t, []string{ownLock}, shared)
 					require.Empty(t, f.inst.runtimeCodexHome, "this is an ordinary unpinned launch")
 					require.Equal(t, f.home, f.inst.getCodexHomeDir())
-					require.Equal(t, shared, f.inst.codexSharedDaemonEvidence(nil, shared), "the sole daemon conversation is otherwise admissible")
+					if originalBinding == "" {
+						require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, shared), "unbound panes never adopt shared evidence")
+					} else {
+						require.Equal(t, shared, f.inst.codexSharedDaemonEvidence(nil, shared), "the sole daemon conversation may confirm the existing binding")
+					}
 					require.Empty(t, f.inst.codexSharedDaemonEvidence([]string{ownLock}, shared), "own lock precedes the daemon before drift")
 
 					changedHome := filepath.Join(filepath.Dir(f.home), "changed-codex")
@@ -289,10 +299,18 @@ func TestCodexSharedDaemon_SameHomeOwnLockKeepsPriority(t *testing.T) {
 	f.pane(t, nil, shared)
 	paths, err = f.inst.openCodexProcessPaths()
 	require.NoError(t, err)
-	require.Equal(t, shared, paths)
-	require.Equal(t, rider, f.inst.LiveCodexThreadID(), "without an own lock, a sole same-home conversation can bootstrap")
-	require.Equal(t, f.home, codexProcessHome(f.inst))
+	require.Empty(t, paths)
+	require.Empty(t, f.inst.LiveCodexThreadID(), "without an own lock, shared evidence cannot bootstrap an unbound pane")
+	require.Empty(t, codexProcessHome(f.inst))
 	require.Empty(t, f.inst.CodexSessionID, "observation alone must not persist a binding")
+
+	f.inst.CodexSessionID = rider
+	paths, err = f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, shared, paths)
+	require.Equal(t, rider, f.inst.LiveCodexThreadID(), "a sole shared conversation may confirm the same existing binding")
+	require.Equal(t, f.home, codexProcessHome(f.inst))
+	require.Equal(t, rider, f.inst.CodexSessionID)
 }
 
 func TestCodexSharedDaemon_HomeDriftIncompleteProbeNeverBinds(t *testing.T) {
@@ -834,10 +852,23 @@ func TestCodexSharedDaemon_IncompleteOwnFDScanCannotBootstrap(t *testing.T) {
 				require.True(t, live, "uncertainty must not enable disk bootstrap")
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, append([]string{"/dev/null"}, shared...), paths)
-				require.Equal(t, rider, f.inst.LiveCodexThreadID(), "a complete scan without an own thread still permits the existing sole-daemon fallback")
+				require.Equal(t, []string{"/dev/null"}, paths)
+				require.Empty(t, f.inst.LiveCodexThreadID(), "a complete empty own snapshot is not authority to bootstrap from the daemon")
 			}
 			require.Empty(t, f.inst.CodexSessionID, "observation never writes a binding")
+
+			f.inst.CodexSessionID = rider
+			paths, err = f.inst.openCodexProcessPaths()
+			if incomplete {
+				require.ErrorIs(t, err, os.ErrNotExist)
+				require.Empty(t, paths)
+				require.Empty(t, f.inst.LiveCodexThreadID(), "a binding does not override incomplete own evidence")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, append([]string{"/dev/null"}, shared...), paths)
+				require.Equal(t, rider, f.inst.LiveCodexThreadID(), "complete evidence may confirm the same existing binding")
+			}
+			require.Equal(t, rider, f.inst.CodexSessionID)
 		})
 	}
 }
@@ -898,7 +929,7 @@ func TestCodexSharedDaemon_PackageDataCannotBootstrapUnboundPane(t *testing.T) {
 					rider := uniqueSID(t)
 					files := []string{f.rollout(t, rider), f.lock(rider)}
 					seedCodexClaims(t, f.inst, nil)
-					require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files), "the unbound sole-thread fixture must reach the vulnerable admission shape")
+					require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, files), "a sole shared thread must not bootstrap an unbound pane")
 					require.False(t, IsCodexAppServerArgv(argv), "notify routing must not treat data as a daemon executable")
 					require.True(t, codexArgvHasPackageMarker(argv), "the separate conservative ownership exclusion remains intact")
 					classify := func() (bool, bool, error) {
@@ -1071,7 +1102,7 @@ func TestCodexSharedDaemon_PSLostScriptBoundaryCannotReadFiles(t *testing.T) {
 	rider := uniqueSID(t)
 	files := []string{f.rollout(t, rider), f.lock(rider)}
 	seedCodexClaims(t, f.inst, nil)
-	require.Equal(t, files, f.inst.codexSharedDaemonEvidence(nil, files))
+	require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, files))
 	stubCodexPaneProcesses(t, nil, nil)
 	classify := func() (bool, bool, error) {
 		return codexProcessPSKind("node", "node /opt/tools/codex.js helpers/read-rollout.js")

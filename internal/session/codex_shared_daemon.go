@@ -388,15 +388,16 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 //     holds counts.
 //   - A daemon serving several conversations says nothing about which one
 //     this pane talks to, so none of them counts.
-//   - The daemon's one conversation counts only if it can be this instance's:
-//     never a thread another live session claims, and never a thread other
-//     than the one a bound instance is already bound to. Daemon files can
-//     confirm a binding or bootstrap a fresh host, but never move a binding.
+//   - The daemon's one conversation can only confirm this instance's existing
+//     binding, and never a thread another live session claims. An empty own
+//     snapshot is not proof of absence: a writer may open its lock immediately
+//     afterward. Shared files therefore never create or move a binding.
 //
 // own is what the pane's other Codex processes hold open; shared is what the
 // daemon holds open. The result is the subset of shared that counts.
 func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
-	if len(shared) == 0 {
+	bound := strings.TrimSpace(i.CodexSessionID)
+	if len(shared) == 0 || bound == "" {
 		return nil
 	}
 	home := i.getCodexHomeDir()
@@ -423,7 +424,7 @@ func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 		return nil
 	}
 	for id, files := range byThread {
-		if bound := strings.TrimSpace(i.CodexSessionID); bound != "" && id != bound {
+		if id != bound {
 			return nil
 		}
 		if cachedCodexPeerIDs(i)[id] {

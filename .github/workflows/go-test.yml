@@ -150,7 +150,7 @@ jobs:
             internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
             internal/session/codex_switch_identity_test.go \
             internal/session/account_switch_test.go internal/session/harness_switch_failure_test.go \
-            internal/session/codex_status_pass_regression_test.go \
+            internal/session/codex_status_pass_regression_test.go internal/session/claude_response_peer_recovery_test.go \
             internal/session/harness_switch.go internal/session/codex_switch_reconcile_home_test.go \
             internal/session/codex_live_rollout_test.go \
             internal/session/instance.go internal/session/codex_docker_daemon_probe_test.go \
@@ -164,7 +164,8 @@ jobs:
             cmd/agent-deck/issue2394_codex_foreign_identity_test.go \
             cmd/agent-deck/issue2396_2400_codex_launch_identity_test.go \
             internal/session/codex_subagent_gate_test.go internal/session/codex_exclusion_cache_test.go \
-            internal/session/instance_test.go cmd/agent-deck/native_attach_test.go)"
+            internal/session/instance_test.go cmd/agent-deck/native_attach_test.go \
+            tools/funccheck/completion.go tools/funccheck/completion_pane_test.go)"
           if [ -n "$unformatted" ]; then
             printf '%s\n' "$unformatted"
             exit 1

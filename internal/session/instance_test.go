@@ -4031,10 +4031,21 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 		{name: "incomplete fd scan", output: codexProbeIncompleteSentinel, wantErr: true},
 		{name: "docker failure", exitCode: 2, wantErr: true},
 		{
-			name:     "positive output wins over docker failure",
+			name:     "docker failure refuses positive output",
 			output:   "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl",
 			exitCode: 2,
-			wantID:   wantID,
+			wantErr:  true,
+		},
+		{
+			name:   "complete positive output",
+			output: "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl",
+			wantID: wantID,
+		},
+		{
+			name:        "missing dependency refuses rollout path",
+			output:      "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeMissingSentinel,
+			wantMissing: "readlink",
+			wantErr:     true,
 		},
 		{
 			name:    "incomplete sentinel refuses rollout path",
