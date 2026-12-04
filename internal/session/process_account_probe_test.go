@@ -555,21 +555,27 @@ func TestClassifyClaudeProcess(t *testing.T) {
 
 func TestWSLENVPasses(t *testing.T) {
 	for _, tc := range []struct {
-		wslenv string
-		want   bool
+		wslenv     string
+		want       bool
+		translated bool // as a path (/p) or a list of paths (/l)
 	}{
-		{"", false},
-		{"AGENTDECK_INSTANCE_ID", false},
-		{"CLAUDE_CONFIG_DIR", true},
-		{"CLAUDE_CONFIG_DIR/p", true},
-		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true},
-		{"CLAUDE_CONFIG_DIR/up", false},
-		{"CLAUDE_CONFIG_DIR/u", false},
-		{"CLAUDE_CONFIG_DIR/wp", true},
-		{"CLAUDE_CONFIG_DIRX/p", false},
+		{"", false, false},
+		{"AGENTDECK_INSTANCE_ID", false, false},
+		{"CLAUDE_CONFIG_DIR", true, false},
+		{"CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/l", true, true},
+		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/up", false, false},
+		{"CLAUDE_CONFIG_DIR/u", false, false},
+		{"CLAUDE_CONFIG_DIR/w", true, false},
+		{"CLAUDE_CONFIG_DIR/wp", true, true},
+		{"CLAUDE_CONFIG_DIRX/p", false, false},
 	} {
 		if got := wslenvPasses(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.want {
 			t.Errorf("wslenvPasses(%q) = %v; want %v", tc.wslenv, got, tc.want)
+		}
+		if got := wslenvTranslatesPath(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.translated {
+			t.Errorf("wslenvTranslatesPath(%q) = %v; want %v", tc.wslenv, got, tc.translated)
 		}
 	}
 }

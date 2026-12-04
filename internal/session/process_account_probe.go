@@ -49,6 +49,15 @@ const (
 	// ProcessAccountNoHome: Claude runs on its default dir and the home that
 	// default is under cannot be resolved.
 	ProcessAccountNoHome = "no_home"
+	// ProcessAccountWSLENVUntranslated: WSLENV hands a Windows Claude started
+	// from WSL CLAUDE_CONFIG_DIR without /p or /l, so it gets the Linux path
+	// itself, which Windows does not read as that dir.
+	ProcessAccountWSLENVUntranslated = "wslenv_untranslated"
+	// ProcessAccountWindowsFormConfigDir: CLAUDE_CONFIG_DIR in the process's
+	// WSL-side environment is written the Windows way (a drive letter or
+	// backslashes). Claude on Linux reads it as a relative path, and which dir
+	// a Windows process makes of it cannot be told from here.
+	ProcessAccountWindowsFormConfigDir = "windows_form_config_dir"
 	// ProcessAccountExpectedFromEnv (observers only, ObservedProcessAccount):
 	// the expected dir came from the observing process's own CLAUDE_CONFIG_DIR,
 	// directly or as the account dir behind a worker scratch, which says
@@ -363,6 +372,15 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		value = ""
 	}
 	switch {
+	case value != "" && windowsFormPath(value):
+		// Neither a Linux dir nor one WSL translates: not compared.
+		v.Reason = ProcessAccountWindowsFormConfigDir
+		return
+	case value != "" && windows && !wslenvTranslatesPath(env.WSLENV, "CLAUDE_CONFIG_DIR"):
+		// The same string as the expected dir would name another dir on
+		// Windows: not compared.
+		v.Reason = ProcessAccountWSLENVUntranslated
+		return
 	case value != "":
 		v.EffectiveConfigDir, v.EffectiveSource = cleanConfigDir(value), ProcessAccountEffectiveFromEnv
 	case windows:
@@ -526,16 +544,44 @@ func pathBase(p string) string {
 }
 
 // wslenvPasses reports whether WSLENV hands variable name to a Windows process
-// started from WSL. Entries are NAME/flags; /u alone means the other way only
-// (Windows into WSL), /w restores this direction.
+// started from WSL.
 func wslenvPasses(wslenv, name string) bool {
+	_, ok := wslenvEntry(wslenv, name)
+	return ok
+}
+
+// wslenvTranslatesPath reports whether WSLENV hands variable name to a Windows
+// process started from WSL as a path (/p) or a list of paths (/l), translated
+// to a Windows path. Without either, the process gets the Linux value itself.
+func wslenvTranslatesPath(wslenv, name string) bool {
+	flags, ok := wslenvEntry(wslenv, name)
+	return ok && strings.ContainsAny(flags, "pl")
+}
+
+// wslenvEntry returns the flags of the first WSLENV entry that hands variable
+// name to a Windows process started from WSL. Entries are NAME/flags; /u alone
+// means the other way only (Windows into WSL), /w restores this direction.
+func wslenvEntry(wslenv, name string) (flags string, ok bool) {
 	for _, entry := range strings.Split(wslenv, ":") {
 		key, flags, _ := strings.Cut(entry, "/")
 		if key == name && (!strings.Contains(flags, "u") || strings.Contains(flags, "w")) {
-			return true
+			return flags, true
 		}
 	}
-	return false
+	return "", false
+}
+
+// windowsFormPath reports whether a config dir value is written the Windows
+// way: a drive letter and a colon, or any backslash.
+func windowsFormPath(value string) bool {
+	if strings.Contains(value, `\`) {
+		return true
+	}
+	if len(value) < 2 || value[1] != ':' {
+		return false
+	}
+	c := value[0] | 0x20 // lower case, for a letter
+	return c >= 'a' && c <= 'z'
 }
 
 // parseClaudeEnviron keeps CLAUDE_CONFIG_DIR and WSLENV from a NUL-separated
