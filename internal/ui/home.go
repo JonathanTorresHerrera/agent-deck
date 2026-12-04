@@ -1955,6 +1955,12 @@ func NewHomeWithProfile(profile string) *Home {
 // so status, log, pipe, and storage updates continue while the TUI is running.
 var homeBackgroundWorkersEnabled = true
 
+// awaitStartupLogMaintenance gets the channel the startup log maintenance
+// closes when it is done. Production does not wait for it. TestMain makes
+// NewHome wait, so the maintenance, which reads HOME and the XDG dirs, cannot
+// outlive the test that built the Home.
+var awaitStartupLogMaintenance = func(done <-chan struct{}) {}
+
 // shouldAutoInstallCursorHooks reports whether TUI startup should run the
 // Cursor hook auto-install/watcher-start block in NewHomeWithProfileAndMode:
 // background workers must be enabled, the user must not have durably opted
@@ -2441,10 +2447,14 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 	// Also initializes lastLogMaintenance and lastLogCheck so periodic checks start from now
 	h.lastLogMaintenance = time.Now()
 	h.lastLogCheck = time.Now()
+	logMaintenanceDone := make(chan struct{})
 	safego.Go(uiLog, "startup_log_maintenance", func() {
+		// Deferred, so a panic that safego recovers still closes it.
+		defer close(logMaintenanceDone)
 		logSettings := session.GetLogSettings()
 		tmux.RunLogMaintenance(logSettings.MaxSizeMB, logSettings.MaxLines, logSettings.GetRemoveOrphans())
 	})
+	awaitStartupLogMaintenance(logMaintenanceDone)
 
 	// v1.7.60: one-shot nav-discoverability hint. Reuses the maintenance-banner
 	// slot so no extra layout math is needed. Dismisses via the existing ESC
