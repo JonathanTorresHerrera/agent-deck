@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -944,6 +946,35 @@ func TestProcReadersOnARealProcess(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%+v", env), "s3cr3t") {
 		t.Fatalf("readProcClaudeEnviron = %+v; it kept a variable the probe does not need", env)
+	}
+	// The child runs as this test's effective user, so its home is that user's
+	// in the passwd database, or none where that user has no entry.
+	want, wantErr := "", error(nil)
+	if u, err := user.LookupId(strconv.Itoa(os.Geteuid())); err == nil {
+		want = u.HomeDir
+	} else {
+		wantErr = err
+	}
+	if home, err := readProcUserHome(pid); home != want || (err == nil) != (wantErr == nil) {
+		t.Fatalf("readProcUserHome = %q, %v; want %q (lookup error %v)", home, err, want, wantErr)
+	}
+}
+
+// The home node falls back to with no HOME is the effective user's (libuv
+// looks up geteuid()): the second id on the Uid line of /proc/<pid>/status.
+func TestProcessAccountUserHome_ReadsTheEffectiveUID(t *testing.T) {
+	for _, tc := range []struct{ name, status, uid string }{
+		{"the effective one of the four", "Name:\tclaude\nUid:\t1000\t1001\t1002\t1003\nGid:\t100\t100\t100\t100\n", "1001"},
+		{"no Uid line", "Name:\tclaude\nGid:\t100\t100\t100\t100\n", ""},
+		{"a Uid line with one id", "Uid:\t1000\n", ""},
+		{"an id that is no uid", "Uid:\t1000\t-1\t1000\t1000\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, err := procStatusEffectiveUID([]byte(tc.status))
+			if uid != tc.uid || (err == nil) != (tc.uid != "") {
+				t.Fatalf("procStatusEffectiveUID = %q, %v; want %q", uid, err, tc.uid)
+			}
+		})
 	}
 }
 
