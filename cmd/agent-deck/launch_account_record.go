@@ -51,24 +51,6 @@ func addAccountJSON(data map[string]interface{}, inst *session.Instance, source,
 	}
 }
 
-// replayProbeProcessAccount is the probe a keyed replay asks which config dir
-// the Claude process of the session it hands back runs under. A var so tests
-// can supply verdicts.
-var replayProbeProcessAccount = session.ProbeProcessAccount
-
-// replayProcessAccount looks once, without waiting, at which config dir the
-// Claude process of a replayed session runs under. A verdict whose expected
-// dir came from this process's own CLAUDE_CONFIG_DIR is not compared, as in
-// the account audit: that dir says nothing about what the launch being
-// replayed exported.
-func replayProcessAccount(inst *session.Instance) session.ProcessAccountVerdict {
-	v := replayProbeProcessAccount(inst, 0)
-	if v.Known && v.ExpectedSource == "env" {
-		v.Known, v.Match, v.Reason = false, false, session.ProcessAccountExpectedFromEnv
-	}
-	return v
-}
-
 // launchReplayAlive reports whether a keyed session can be handed back to a
 // retry: it is queued (no tmux session by design) or its tmux session exists.
 // The row is inserted before Start(), so a launch that died in between (Start
@@ -142,13 +124,11 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	}
 	// The launch this replays may have failed with PROCESS_ACCOUNT_MISMATCH
 	// (its Claude process ran on another account) and kept its session. When
-	// the process is found on another account now, fail as that launch did:
-	// same code, same text, and the fields above, so that the caller finds
-	// the session. When it is not, or the check cannot tell, replay.
-	if v := replayProcessAccount(existing); v.Mismatch() {
-		cause := &session.ProcessAccountMismatchError{SessionID: existing.ID, Verdict: v}
-		out.ErrorWithData(core.ProcessAccountMismatchText("start", existing.ID, existing.Title, cause),
-			ErrCodeProcessAccountMismatch, processAccountMismatchJSON(data, v))
+	// the process is found on another account now (a look without waiting),
+	// fail with that code and the fields above, so that the caller finds the
+	// session. When it is not, or the check cannot tell, replay.
+	session.ObserveProcessAccount(existing)
+	if reportProcessAccountMismatch(out, "start", existing, data, nil) {
 		os.Exit(1)
 	}
 	out.Success(fmt.Sprintf("Launch already done for idempotency key %s: %s", key, existing.Title), data)

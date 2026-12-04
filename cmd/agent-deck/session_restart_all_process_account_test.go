@@ -234,11 +234,6 @@ func TestRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.T) {
 			if match == nil || mismatch == nil {
 				t.Fatalf("sessions = %v; want pm-match and %s", byTitle, restartAllMismatchTitle)
 			}
-			// The text of a single restart of pm-mismatch, built as that restart
-			// builds it.
-			wantText := core.ProcessAccountMismatchText("restart", mismatch.ID, mismatch.Title,
-				&session.ProcessAccountMismatchError{SessionID: mismatch.ID, Verdict: restartAllVerdict(home, mismatch.Title)})
-
 			out, stderr, exit := runRestartAllHelper(t, home, handler, "--all", "--json")
 			if exit != 1 || out["success"] != false || out["total"] != float64(2) || out["restarted"] != float64(1) || out["failed"] != float64(1) {
 				t.Errorf("exit %d, output %v; want exit 1, success false, total 2, restarted 1 and failed 1", exit, out)
@@ -254,8 +249,9 @@ func TestRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.T) {
 			if row := rows[match.ID]; row["success"] != true || row["error"] != nil {
 				t.Errorf("row of %s = %v; want success", match.Title, row)
 			}
-			if row := rows[mismatch.ID]; row["success"] != false || row["code"] != ErrCodeProcessAccountMismatch || row["error"] != wantText {
-				t.Errorf("row of %s = %v; want success false, code %s and the error %q", mismatch.Title, row, ErrCodeProcessAccountMismatch, wantText)
+			failed := rows[mismatch.ID]
+			if text, _ := failed["error"].(string); failed["success"] != false || failed["code"] != ErrCodeProcessAccountMismatch || text == "" {
+				t.Errorf("row of %s = %v; want success false, code %s and an error", mismatch.Title, failed, ErrCodeProcessAccountMismatch)
 			}
 			if handler == "legacy" {
 				for _, inst := range []*session.Instance{match, mismatch} {
@@ -266,10 +262,15 @@ func TestRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.T) {
 			}
 			requireRestartAllLeftRunning(t)
 
+			// A single restart of pm-mismatch fails with the same code, and its
+			// error is the row's.
 			single, _, exit := runRestartAllHelper(t, home, handler, mismatch.Title, "--force", "--json")
-			if exit != 1 || single["success"] != false || single["code"] != ErrCodeProcessAccountMismatch || single["error"] != wantText {
-				t.Errorf("single restart of %s: exit %d, output %v; want exit 1, success false, code %s and the error %q",
-					mismatch.Title, exit, single, ErrCodeProcessAccountMismatch, wantText)
+			if text, _ := single["error"].(string); exit != 1 || single["success"] != false || single["code"] != ErrCodeProcessAccountMismatch || text == "" {
+				t.Errorf("single restart of %s: exit %d, output %v; want exit 1, success false, code %s and an error",
+					mismatch.Title, exit, single, ErrCodeProcessAccountMismatch)
+			}
+			if failed["error"] != single["error"] {
+				t.Errorf("row error %q; want the single restart's %q", failed["error"], single["error"])
 			}
 			requireRestartAllLeftRunning(t)
 		})

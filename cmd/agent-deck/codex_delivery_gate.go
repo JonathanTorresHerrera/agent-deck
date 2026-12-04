@@ -39,6 +39,11 @@ const reasonTrustPrompt = send.CodexDialogTrust
 // first window). Nothing was typed, so a retry is safe.
 const reasonAgentPaneUnconfirmed = send.AgentPaneUnconfirmed
 
+// reasonProcessAccountMismatch is deliveryComposerBlocked's reason when a
+// start held its message because the new Claude process runs on another
+// account than its record names. Nothing was typed.
+const reasonProcessAccountMismatch = send.ProcessAccountMismatch
+
 // Machine-readable reasons for the nothing-typed refusals, reported as
 // `reason_code` next to `delivery` in --json output.
 const (

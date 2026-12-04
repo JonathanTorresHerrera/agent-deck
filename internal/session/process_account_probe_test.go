@@ -466,6 +466,16 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 			t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountScratchSourceUnknown)
 		}
 	})
+	// A cross-harness target is launched with its account's own dir, the
+	// plan's home, even when a scratch exists for its id: it still runs on the
+	// account it was launched for.
+	t.Run("the account's own dir matches while a scratch exists", func(t *testing.T) {
+		inst := probeInstance(home, "work")
+		mkGeneration(t, WorkerScratchConfigDirFor(inst.ID), "generation-f6", work)
+		if v := probeWith(t, inst, work); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch {
+			t.Fatalf("verdict = %+v; want a known match: the process runs on the work account's own dir", v)
+		}
+	})
 }
 
 func TestClassifyClaudeProcess(t *testing.T) {

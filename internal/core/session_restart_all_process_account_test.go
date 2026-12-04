@@ -167,25 +167,20 @@ func TestSessionRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.
 	if row := rows[match.ID]; row.Success == nil || !*row.Success || row.Error != "" {
 		t.Errorf("row of %s = %+v; want success", match.Title, row)
 	}
-	// The text of a single restart of that session, built as it builds it.
-	wantText := ProcessAccountMismatchText("restart", mismatch.ID, mismatch.Title,
-		&session.ProcessAccountMismatchError{SessionID: mismatch.ID, Verdict: onPersonal})
 	failed := rows[mismatch.ID]
-	if failed.Success == nil || *failed.Success || failed.Error != wantText {
-		t.Errorf("row of %s = %+v; want success false and the error %q", mismatch.Title, failed, wantText)
+	if failed.Success == nil || *failed.Success || failed.Error == "" {
+		t.Errorf("row of %s = %+v; want success false and an error", mismatch.Title, failed)
 	}
 	if code := restartRowJSON(t, failed)["code"]; code != CodeProcessAccountMismatch {
 		t.Errorf("row code = %v; want %s", code, CodeProcessAccountMismatch)
 	}
 
-	var failedIDs, doneIDs []string
+	var failedIDs, doneIDs, failedTexts []string
 	for _, ev := range events {
 		switch ev.Kind {
 		case EventRestartFailed:
 			failedIDs = append(failedIDs, ev.ID)
-			if ev.Message != wantText {
-				t.Errorf("failed event says %q; want %q", ev.Message, wantText)
-			}
+			failedTexts = append(failedTexts, ev.Message)
 		case EventRestartDone:
 			doneIDs = append(doneIDs, ev.ID)
 		}
@@ -212,9 +207,18 @@ func TestSessionRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.
 		}
 	}
 
+	// A single restart of that session fails with the same code, and its
+	// error is the row's and the failed event's.
 	single := reg.Run(context.Background(), IDSessionRestart, SessionRestartIn{Profile: profile, Session: mismatch.Title, Force: true})
 	single.Finish()
-	if ce := AsError(single.Err); ce == nil || ce.Code != CodeProcessAccountMismatch || ce.Message != wantText {
-		t.Errorf("single restart of %s: %v; want %s with the error %q", mismatch.Title, single.Err, CodeProcessAccountMismatch, wantText)
+	ce := AsError(single.Err)
+	if ce == nil || ce.Code != CodeProcessAccountMismatch || ce.Message == "" {
+		t.Fatalf("single restart of %s: %v; want %s", mismatch.Title, single.Err, CodeProcessAccountMismatch)
+	}
+	if failed.Error != ce.Message {
+		t.Errorf("row error %q; want the single restart's %q", failed.Error, ce.Message)
+	}
+	if fmt.Sprint(failedTexts) != fmt.Sprint([]string{ce.Message}) {
+		t.Errorf("failed events say %q; want the single restart's %q", failedTexts, ce.Message)
 	}
 }

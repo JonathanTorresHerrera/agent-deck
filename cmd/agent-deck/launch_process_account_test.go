@@ -111,53 +111,74 @@ func requireLaunchKeptTheSession(t *testing.T, out map[string]any) {
 	}
 }
 
+// requireRunningLaunch checks a launch's answer for a session it left running
+// on another account: exit 1, PROCESS_ACCOUNT_MISMATCH, the session's id under
+// both keys, that it started and is running, its recorded account, the
+// verdict, and the text. It returns the session's id.
+func requireRunningLaunch(t *testing.T, label, home string, out map[string]any, exit int) string {
+	t.Helper()
+	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch || out["started"] != true || out["running"] != true {
+		t.Fatalf("%s: exit %d, output %v; want exit 1, code %s, started and running", label, exit, out, ErrCodeProcessAccountMismatch)
+	}
+	id, _ := out["session_id"].(string)
+	if id == "" || out["id"] != id || out["account"] != "work" {
+		t.Errorf("%s: id %v, session_id %v, account %v; want the session's id under both keys and account work", label, out["id"], out["session_id"], out["account"])
+	}
+	work, personal := filepath.Join(home, "accounts", "work"), filepath.Join(home, "accounts", "personal")
+	verdict, _ := out["process_account"].(map[string]any)
+	if verdict == nil || verdict["known"] != true || verdict["match"] != false || verdict["effective_config_dir"] != personal {
+		t.Errorf("%s: process_account = %v; want the mismatched verdict", label, out["process_account"])
+	}
+	text, _ := out["error"].(string)
+	requireRunningMismatchText(t, label, text, id, work, personal)
+	return id
+}
+
 // A launch whose new Claude runs on another account than the one it was
 // launched with fails with PROCESS_ACCOUNT_MISMATCH. The session started: it
-// is saved and left running, never rolled back, and the output names both
-// dirs.
+// is saved and left running, never rolled back, and the output says so, with
+// both dirs and the remedy.
 func TestLaunchReportsAProcessAccountMismatch(t *testing.T) {
 	home, project, _ := processAccountLaunchFixture(t)
-	work, personal := filepath.Join(home, "accounts", "work"), filepath.Join(home, "accounts", "personal")
 
 	out, exit := runProcessAccountLaunch(t, home, project, "-t", "pm launch", "-c", "claude", "--account", "work",
 		"--no-parent", "--no-wait", "--json")
 
-	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch || out["started"] != true {
-		t.Fatalf("exit %d, output %v; want exit 1, code %s and started true", exit, out, ErrCodeProcessAccountMismatch)
-	}
-	text, _ := out["error"].(string)
-	for _, want := range []string{work, personal, "account work", "account personal", "left running"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("error %q does not name %q", text, want)
-		}
-	}
-	verdict, _ := out["process_account"].(map[string]any)
-	if verdict == nil || verdict["known"] != true || verdict["match"] != false || verdict["effective_config_dir"] != personal {
-		t.Errorf("process_account = %v; want the mismatched verdict", out["process_account"])
-	}
+	requireRunningLaunch(t, "launch", home, out, exit)
 	requireLaunchKeptTheSession(t, out)
 }
 
-// With a message and --no-wait, launch types the message itself. Into a
-// session whose Claude runs on another account it types nothing: the launch
-// reports the message as stopped, with its reason, and keeps the session.
+// With a message, launch types nothing into a session whose Claude runs on
+// another account, whether it sends the message itself (--no-wait) or the
+// start does. It reports the RUNNING session with PROCESS_ACCOUNT_MISMATCH,
+// says that the message was not sent and why, keeps the session, and
+// journals the held message.
 func TestLaunchTypesNoMessageIntoAProcessAccountMismatch(t *testing.T) {
 	const marker = "pm-probe-message-7f3a"
-	home, project, tmuxLog := processAccountLaunchFixture(t)
+	for _, tc := range []struct {
+		name string
+		wait []string
+	}{
+		{"no-wait", []string{"--no-wait"}},
+		{"wait", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, project, tmuxLog := processAccountLaunchFixture(t)
+			args := append([]string{project, "-t", "pm launch message", "-c", "claude", "--account", "work", "--no-parent"}, tc.wait...)
 
-	out, exit := runProcessAccountLaunch(t, home, project, "-t", "pm launch message", "-c", "claude", "--account", "work",
-		"--no-parent", "--no-wait", "-m", marker, "--json")
+			out, exit := runProcessAccountLaunch(t, home, append(args, "-m", marker, "--json")...)
 
-	if exit != 1 || out["code"] != ErrCodeDeliveryFailed || out["started"] != true || out["message_sent"] != false ||
-		out["delivery"] != "composer_blocked" || out["reason_code"] != "process_account_mismatch" {
-		t.Fatalf("exit %d, output %v; want exit 1, %s, started, message not sent, composer_blocked / process_account_mismatch",
-			exit, out, ErrCodeDeliveryFailed)
-	}
-	requireLaunchKeptTheSession(t, out)
-	calls, _ := os.ReadFile(tmuxLog)
-	for _, typed := range []string{"send-keys", "paste-buffer", "load-buffer", marker} {
-		if strings.Contains(string(calls), typed) {
-			t.Errorf("tmux was asked to type into the session (%q):\n%s", typed, calls)
-		}
+			id := requireRunningLaunch(t, "launch -m", home, out, exit)
+			if out["message_sent"] != false || out["delivery"] != "composer_blocked" || out["reason_code"] != "process_account_mismatch" {
+				t.Errorf("message_sent %v, delivery %v, reason_code %v; want false, composer_blocked, process_account_mismatch",
+					out["message_sent"], out["delivery"], out["reason_code"])
+			}
+			if text, _ := out["error"].(string); !strings.Contains(text, "message was not sent") {
+				t.Errorf("error %q does not say that the message was not sent", text)
+			}
+			requireLaunchKeptTheSession(t, out)
+			requireNothingTyped(t, "launch -m", tmuxLog, marker)
+			requireHeldMessageJournaled(t, "launch -m", id)
+		})
 	}
 }

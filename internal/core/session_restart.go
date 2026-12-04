@@ -130,9 +130,9 @@ func (deps Deps) sessionRestartOnce(ctx context.Context, in SessionRestartIn) (S
 		session.RecordSessionEvent(in.Profile, inst.ID, health.KindRestart, nil)
 	})
 	// The restart itself succeeded; its new Claude process may still run on
-	// another account (see processAccountFailure).
-	if err := processAccountFailure("restart", inst); err != nil {
-		return SessionRestartOut{}, err
+	// another account (see ProcessAccountFailure).
+	if ce := ProcessAccountFailure("restart", inst, nil); ce != nil {
+		return SessionRestartOut{}, ce
 	}
 	return out, nil
 }
@@ -188,14 +188,14 @@ func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*Res
 			inst.PostStartSync(PostStartSyncWait)
 		}
 		// The restart itself succeeded, but its new Claude process may run on
-		// another account. That row fails with the single restart's text and
-		// code (processAccountFailure), and the session is left running. It is
-		// still a boot of the sweep, judged for auth like any other, so nil is
-		// returned to the sweep.
-		if err := processAccountFailure("restart", inst); err != nil {
+		// another account. That row fails with the error a single restart
+		// reports (ProcessAccountFailure), and the session is left running. It
+		// is still a boot of the sweep, judged for auth like any other, so nil
+		// is returned to the sweep.
+		if ce := ProcessAccountFailure("restart", inst, nil); ce != nil {
 			mismatched++
-			row.Code = CodeProcessAccountMismatch
-			_ = fail(err.Error(), err)
+			row.Code = ce.Code
+			_ = fail(ce.Message, ce)
 			return nil
 		}
 		row.Success = boolPtr(true)

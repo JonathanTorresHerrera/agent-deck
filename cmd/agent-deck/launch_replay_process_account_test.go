@@ -90,13 +90,34 @@ func TestKeyedReplayProcessAccountHelperProcess(t *testing.T) {
 	}
 	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
 	v := keyedReplayVerdict(os.Getenv("HOME"), kind)
-	prev := replayProbeProcessAccount
-	replayProbeProcessAccount = func(inst *session.Instance, wait time.Duration) session.ProcessAccountVerdict {
+	restore := session.SetProcessAccountProbeForTest(func(inst *session.Instance, wait time.Duration) session.ProcessAccountVerdict {
 		fmt.Fprintf(os.Stderr, "probed %s wait=%s\n", inst.ID, wait)
 		return v
-	}
-	defer func() { replayProbeProcessAccount = prev }()
+	})
+	defer restore()
 	handleLaunch("ch_support_test", strings.Split(os.Getenv(keyedReplayArgsEnv), "\x1f"))
+}
+
+// keyedReplayWantText is the error that a keyed replay reports when the look
+// at its session's process finds verdict: built from the session as the replay
+// loads it, with that verdict observed, by the constructor the replay reports
+// through. held is the error that held the launch's message, or nil.
+func keyedReplayWantText(t *testing.T, verb string, verdict session.ProcessAccountVerdict, held error) string {
+	t.Helper()
+	sessions := launchedSessions(t)
+	if len(sessions) != 1 {
+		t.Fatalf("rows = %d, want the saved launch", len(sessions))
+	}
+	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
+		return verdict
+	})
+	defer restore()
+	session.ObserveProcessAccount(sessions[0])
+	ce := core.ProcessAccountFailure(verb, sessions[0], held)
+	if ce == nil {
+		t.Fatalf("no mismatch reported for the verdict %+v", verdict)
+	}
+	return ce.Message
 }
 
 // keyedRetryWithoutMessage is the retry, with the same key, of the launch
@@ -116,6 +137,7 @@ func keyedRetryWithoutMessage(inst *session.Instance) []string {
 func TestLaunchIdempotencyKeyReplayReportsAProcessAccountMismatch(t *testing.T) {
 	home, inst, _ := savedKeyedLaunch(t)
 	mismatch := keyedReplayVerdict(home, "mismatch")
+	wantText := keyedReplayWantText(t, "start", mismatch, nil)
 
 	out, stderr, exit := runKeyedReplay(t, home, "mismatch", keyedRetryWithoutMessage(inst))
 	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch {
@@ -124,11 +146,8 @@ func TestLaunchIdempotencyKeyReplayReportsAProcessAccountMismatch(t *testing.T) 
 	if out["id"] != inst.ID || out["session_id"] != inst.ID || out["replayed"] != true || out["started"] != true {
 		t.Errorf("output %v; want the session %s, replayed and started", out, inst.ID)
 	}
-	// The text of the launch it replays, built as that launch builds it.
-	wantText := core.ProcessAccountMismatchText("start", inst.ID, inst.Title,
-		&session.ProcessAccountMismatchError{SessionID: inst.ID, Verdict: mismatch})
 	if out["error"] != wantText {
-		t.Errorf("error %q; want the launch's %q", out["error"], wantText)
+		t.Errorf("error %q; want %q", out["error"], wantText)
 	}
 	verdict, _ := out["process_account"].(map[string]any)
 	if verdict == nil || verdict["known"] != true || verdict["match"] != false || verdict["effective_config_dir"] != mismatch.EffectiveConfigDir {

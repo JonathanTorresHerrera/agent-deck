@@ -107,13 +107,18 @@ func (v ProcessAccountVerdict) Summary() string {
 }
 
 func accountsNote(accounts []string) string {
+	return " (" + accountsLabel(accounts) + ")"
+}
+
+// accountsLabel names the configured accounts whose config dir a dir is.
+func accountsLabel(accounts []string) string {
 	switch len(accounts) {
 	case 0:
-		return " (no configured account)"
+		return "no configured account"
 	case 1:
-		return " (account " + accounts[0] + ")"
+		return "account " + accounts[0]
 	}
-	return " (accounts " + strings.Join(accounts, ", ") + ")"
+	return "accounts " + strings.Join(accounts, ", ")
 }
 
 // processClaudeEnv is all the probe keeps of a process's environment.
