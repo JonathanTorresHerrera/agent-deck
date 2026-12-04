@@ -288,9 +288,12 @@ func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
 }
 
 // Claude takes CLAUDE_CONFIG_DIR as it got it: it expands no ~ and no $VAR,
-// and trims nothing. The probe compares that value, only cleaned, so a value
-// that names the expected dir once expanded or trimmed names another dir.
-// probeAccountsFixture puts the work account's dir at ~/accounts/work.
+// and trims nothing. The probe takes that value, only cleaned, so a value
+// that names the expected dir only once expanded or trimmed is not that dir.
+// An absolute one names another dir. A relative one (a leading ~, $VAR or
+// blank) names a dir under Claude's working directory, which the probe does
+// not read: unknown, and flagged. probeAccountsFixture puts the work
+// account's dir at ~/accounts/work.
 func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 	home, work, _ := probeAccountsFixture(t, "")
 	t.Setenv("PROBE_EMPTY", "")
@@ -301,16 +304,22 @@ func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 		}})
 		return ProbeProcessAccount(probeInstance(home, "work"), 0)
 	}
+	t.Run("a variable set to nothing", func(t *testing.T) {
+		value := work + "${PROBE_EMPTY}"
+		v := probe(t, value)
+		if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(value) {
+			t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(value), work)
+		}
+	})
 	for _, tc := range []struct{ name, value string }{
 		{"a tilde", "~/accounts/work"},
 		{"a variable", "$HOME/accounts/work"},
-		{"a variable set to nothing", work + "${PROBE_EMPTY}"},
 		{"surrounding spaces", " " + work + " "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := probe(t, tc.value)
-			if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(tc.value) {
-				t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(tc.value), work)
+			if v.Known || v.Reason != "relative_config_dir" || !ProcessAccountUnverified(v) || v.EffectiveConfigDir != filepath.Clean(tc.value) {
+				t.Fatalf("verdict = %+v; want unknown (relative_config_dir) and flagged, on %q as Claude got it: a relative dir, not %s", v, filepath.Clean(tc.value), work)
 			}
 		})
 	}
@@ -318,6 +327,58 @@ func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 		v := probe(t, strings.Replace(work, "/accounts/", "//accounts/", 1)+"/")
 		if !v.Known || !v.Match || v.EffectiveConfigDir != work {
 			t.Fatalf("verdict = %+v; want a known match on %s", v, work)
+		}
+	})
+}
+
+// A relative dir names a dir under the working directory of the process that
+// reads it. The probe does not read Claude's, and resolving the dir from its
+// own could land on the expected dir or miss it. So a relative value is the
+// expected dir only when it is the very dir the session was launched with;
+// any other relative value, or a relative launch dir that the process did not
+// get as it is, is unknown (relative_config_dir) and flagged.
+func TestProbeProcessAccount_ARelativeValueIsUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "\n[profiles.rel.claude]\nconfig_dir = \"accounts/work\"\n")
+	probe := func(t *testing.T, account, value string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)},
+		}})
+		return ProbeProcessAccount(probeInstance(home, account), 0)
+	}
+	requireUnknown := func(t *testing.T, v ProcessAccountVerdict) {
+		t.Helper()
+		if v.Known || v.Match || v.Reason != "relative_config_dir" || !ProcessAccountUnverified(v) {
+			t.Fatalf("verdict = %+v; want unknown (relative_config_dir) and flagged: a relative dir is not resolved from the probe's working directory", v)
+		}
+	}
+
+	t.Run("a link from the probe's working directory to the expected dir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Symlink(work, filepath.Join(dir, "acct")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		requireUnknown(t, probe(t, "work", "acct"))
+	})
+	t.Run("the expected dir's path from the probe's working directory", func(t *testing.T) {
+		t.Chdir(home)
+		requireUnknown(t, probe(t, "work", "accounts/work"))
+	})
+	t.Run("a path that names nothing from the probe's working directory", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		requireUnknown(t, probe(t, "work", "accounts/work"))
+	})
+	t.Run("a relative launch dir and an absolute value", func(t *testing.T) {
+		t.Chdir(home)
+		requireUnknown(t, probe(t, "rel", work))
+	})
+	t.Run("the relative dir the session was launched with matches", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		for _, value := range []string{"accounts/work", "./accounts//work/"} {
+			if v := probe(t, "rel", value); !v.Known || !v.Match || v.ExpectedConfigDir != "accounts/work" {
+				t.Fatalf("got %q: verdict = %+v; want a known match on the very dir it was launched with", value, v)
+			}
 		}
 	})
 }
