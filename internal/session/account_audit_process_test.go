@@ -242,7 +242,7 @@ func TestAuditClaudeSessionAccounts_AScratchOpenedByItsOwnEnvironmentIsUnknown(t
 	}
 	// The process got no CLAUDE_CONFIG_DIR, so it runs on Claude's default dir.
 	installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-		101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+		101: {argv: []string{"claude"}, env: environOf("HOME=" + home)},
 	}})
 	if v := ProbeProcessAccount(inst, 0); v.ExpectedSource != ClaudeConfigSourceWorkerScratch || !v.Mismatch() {
 		t.Fatalf("probe = %+v; the case needs a worker-scratch expectation that the probe alone calls a mismatch", v)

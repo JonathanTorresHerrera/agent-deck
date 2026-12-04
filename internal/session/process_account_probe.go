@@ -271,6 +271,10 @@ var processAccountExe = readProcExe
 
 var processAccountEnviron = readProcClaudeEnviron
 
+// processAccountUserHome reads the home of the user a process runs as from the
+// passwd database. Not implemented yet.
+var processAccountUserHome = func(int) (string, error) { return "", errors.ErrUnsupported }
+
 // processAccountSys is the probe's view of the system for one look, taken from
 // the vars above on the goroutine that starts the look. A look that is given up
 // runs on with the functions it started with.

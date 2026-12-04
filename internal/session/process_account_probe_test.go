@@ -20,11 +20,13 @@ import (
 // starts a process or a tmux server.
 
 // fakeProcess is one row of the fake process table. A nil env means the
-// process's environment cannot be read.
+// process's environment cannot be read. userHome is the home of the user it
+// runs as in the passwd database; empty, that user has no entry.
 type fakeProcess struct {
-	argv []string
-	exe  string
-	env  *processClaudeEnv
+	argv     []string
+	exe      string
+	env      *processClaudeEnv
+	userHome string
 }
 
 // fakeProcessTable is what the probe sees through its seams. tree answers the
@@ -43,10 +45,10 @@ func staticTree(pids ...int) func(int) ([]int, error) {
 func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 	t.Helper()
 	prevProcFS, prevAlive, prevTree := processAccountProcFS, processAccountSessionAlive, processAccountPaneTree
-	prevArgv, prevExe, prevEnv := processAccountArgv, processAccountExe, processAccountEnviron
+	prevArgv, prevExe, prevEnv, prevUserHome := processAccountArgv, processAccountExe, processAccountEnviron, processAccountUserHome
 	t.Cleanup(func() {
 		processAccountProcFS, processAccountSessionAlive, processAccountPaneTree = prevProcFS, prevAlive, prevTree
-		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
+		processAccountArgv, processAccountExe, processAccountEnviron, processAccountUserHome = prevArgv, prevExe, prevEnv, prevUserHome
 	})
 	processAccountProcFS = func() bool { return true }
 	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
@@ -77,6 +79,13 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 			return processClaudeEnv{}, os.ErrPermission
 		}
 		return *p.env, nil
+	}
+	processAccountUserHome = func(pid int) (string, error) {
+		p, ok := ft.procs[pid]
+		if !ok || p.userHome == "" {
+			return "", os.ErrNotExist
+		}
+		return p.userHome, nil
 	}
 }
 
@@ -175,13 +184,18 @@ func TestProbeProcessAccount_UnsetConfigDirIsTheDefaultHome(t *testing.T) {
 	})
 }
 
-// Claude's default dir is ~/.claude under the HOME in Claude's own
-// environment, which need not be the deck's: a wrapper or another user can
-// start Claude with another one. Without a HOME there, or with a relative one,
-// which dir that is cannot be told from here, and the verdict is unknown.
+// Claude's default dir is ~/.claude under the home node's os.homedir() gives
+// it. That is the HOME in Claude's own environment, which need not be the
+// deck's: a wrapper or another user can start Claude with another one. With no
+// HOME there, as after a wrapper that strips the environment, it is the home
+// of the user Claude runs as in the passwd database. An empty or relative HOME
+// is taken as it is, so the dir is relative to Claude's working directory:
+// unknown and flagged, as a relative CLAUDE_CONFIG_DIR is. Only a user with no
+// passwd entry leaves Claude without a home: unknown, not flagged.
 func TestProbeProcessAccount_DefaultDirIsUnderClaudesOwnHome(t *testing.T) {
 	home := setupConductorTest(t) // the deck's HOME
-	other := t.TempDir()          // the HOME Claude was started with
+	other := t.TempDir()          // the home Claude gets
+	elsewhere := t.TempDir()      // a passwd home that is not Claude's
 	deckDefault, otherDefault := filepath.Join(home, ".claude"), filepath.Join(other, ".claude")
 	for _, dir := range []string{deckDefault, otherDefault} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -189,28 +203,32 @@ func TestProbeProcessAccount_DefaultDirIsUnderClaudesOwnHome(t *testing.T) {
 		}
 	}
 	writeConductorConfig(t, home, fmt.Sprintf("[profiles.work.claude]\nconfig_dir = %q\n\n[profiles.alt.claude]\nconfig_dir = %q\n", deckDefault, otherDefault))
-	probe := func(t *testing.T, account string, env *processClaudeEnv) ProcessAccountVerdict {
+	probe := func(t *testing.T, account string, env *processClaudeEnv, userHome string) ProcessAccountVerdict {
 		t.Helper()
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-			101: {argv: []string{"claude"}, env: env},
+			101: {argv: []string{"claude"}, env: env, userHome: userHome},
 		}})
 		return ProbeProcessAccount(probeInstance(home, account), 0)
 	}
+	noHome := environOf("PATH=/usr/bin")
 
 	for _, tc := range []struct {
-		name    string
-		account string
-		env     *processClaudeEnv
-		match   bool
+		name     string
+		account  string
+		env      *processClaudeEnv
+		userHome string
+		match    bool
 	}{
-		{"another HOME: the default dir under it matches", "alt", environOf("HOME=" + other), true},
-		{"another HOME: the deck's own default dir is a mismatch", "work", environOf("HOME=" + other), false},
-		{"the first of a repeated HOME", "alt", environOf("HOME="+other, "HOME="+home), true},
+		{"another HOME: the default dir under it matches", "alt", environOf("HOME=" + other), elsewhere, true},
+		{"another HOME: the deck's own default dir is a mismatch", "work", environOf("HOME=" + other), elsewhere, false},
+		{"the first of a repeated HOME", "alt", environOf("HOME="+other, "HOME="+home), elsewhere, true},
+		{"no HOME: the default dir under its user's home matches", "alt", noHome, other, true},
+		{"no HOME: the deck's own default dir is a mismatch", "work", noHome, other, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := probe(t, tc.account, tc.env)
+			v := probe(t, tc.account, tc.env, tc.userHome)
 			if !v.Known || v.Match != tc.match || v.EffectiveSource != ProcessAccountEffectiveDefault || v.EffectiveConfigDir != otherDefault {
-				t.Fatalf("verdict = %+v; want known, match %v, on %s: the default dir under Claude's own HOME, not the deck's", v, tc.match, otherDefault)
+				t.Fatalf("verdict = %+v; want known, match %v, on %s: the default dir under the home node gives Claude, not the deck's", v, tc.match, otherDefault)
 			}
 		})
 	}
@@ -219,18 +237,23 @@ func TestProbeProcessAccount_DefaultDirIsUnderClaudesOwnHome(t *testing.T) {
 		name string
 		env  *processClaudeEnv
 	}{
-		{"no HOME", environOf("PATH=/usr/bin")},
 		{"an empty HOME", environOf("HOME=")},
 		{"a relative HOME", environOf("HOME=u")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The deck's own default dir is the expected one, so only reading the
-			// deck's HOME for Claude's would make this a match.
-			if v := probe(t, "work", tc.env); v.Known || v.Reason != ProcessAccountNoHome {
-				t.Fatalf("verdict = %+v; want unknown (%s): Claude's default dir is under its own HOME, and that names no dir here", v, ProcessAccountNoHome)
+			// Its user's passwd home is the deck's, the expected dir's: falling back
+			// to it, as node does only with HOME unset, would make this a match.
+			if v := probe(t, "work", tc.env, home); v.Known || v.Reason != ProcessAccountRelativeConfigDir || !ProcessAccountUnverified(v) {
+				t.Fatalf("verdict = %+v; want unknown (%s) and flagged: under a relative home, Claude's default dir is relative to its working directory", v, ProcessAccountRelativeConfigDir)
 			}
 		})
 	}
+
+	t.Run("no HOME, and no passwd entry for its user", func(t *testing.T) {
+		if v := probe(t, "work", noHome, ""); v.Known || v.Reason != ProcessAccountNoHome || ProcessAccountUnverified(v) {
+			t.Fatalf("verdict = %+v; want unknown (%s), not flagged: Claude has no home to put its default dir under", v, ProcessAccountNoHome)
+		}
+	})
 }
 
 // A Windows claude.exe started from WSL sees CLAUDE_CONFIG_DIR only when
