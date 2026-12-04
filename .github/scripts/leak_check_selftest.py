@@ -28,6 +28,7 @@ SYNTHETIC_NAMES = (
     "corp-fixture.test",
     "qx_fixture_dir",
     "zqfix9",
+    "l0.l1.l2.l3.l4.l5.l6.l7.l8.l9",  # more labels than a checked run
 )
 TEST_HASHES = frozenset(lc.token_hash(name) for name in SYNTHETIC_NAMES)
 
@@ -90,6 +91,7 @@ MUST_HIT = {
         ".zq-fixture-seat.",
         "--zq-fixture-seat",
         "a.b.corp-fixture.test",  # every dot-suffix is checked
+        "pre.l0.l1.l2.l3.l4.l5.l6.l7.l8.l9",  # however many labels it has
         "fixture-host-q7.local",  # a host name followed by a domain
         "fixture-host-q7.tail0000.ts.net",
         "ssh u@fixture-host-q7",
@@ -185,6 +187,32 @@ class DetectorTests(unittest.TestCase):
             lc._shown_path("docs/zq-fixture-seat/a.md", TEST_HASHES), "docs/***/a.md"
         )
         self.assertEqual(lc._shown_path("docs/x\n.md", TEST_HASHES), "docs/x?.md")
+
+    def test_every_name_in_a_token_is_masked(self):
+        """A token with a repeated name, or two names, is masked whole."""
+        for path in (
+            "docs/zqfix9.zqfix9.txt",
+            "docs/zqfix9.fixture-host-q7.txt",
+            "docs/ZQFIX9.Zqfix9.md",
+            "docs/--zqfix9.zqfix9--/a.md",
+        ):
+            with self.subTest(path=path):
+                shown = lc._shown_path(path, TEST_HASHES)
+                self.assertTrue(shown.startswith("docs/***"), shown)
+                for name in SYNTHETIC_NAMES:
+                    self.assertNotIn(name, shown.lower())
+
+    def test_long_dotted_tokens_stay_bounded(self):
+        """A token of many labels gives only short candidates; names still hit."""
+        filler = ".".join(["a"] * 20000)
+        for case, text in (
+            ("name first", "zqfix9." + filler),
+            ("name last", filler + ".corp-fixture.test"),
+        ):
+            with self.subTest(case=case):
+                longest = max(len(candidate) for candidate in lc._candidates(text))
+                self.assertLessEqual(longest, lc._MAX_CANDIDATE)
+                self.assertEqual(categories(text), {lc.CAT_NAME})
 
     def test_real_hash_list_shape(self):
         """The real list holds SHA-256 hex values and none of the test ones."""

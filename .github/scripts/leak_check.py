@@ -16,13 +16,17 @@ Internal names are matched by hash, so the names are not in this
 repository. Text is lowercased and split into tokens on every character
 outside [a-z0-9._-]. Each token loses its leading and trailing dots, and is
 also tried with leading and trailing "-" and "_" removed. A token that
-contains dots is also checked as every run of consecutive dot-separated
-labels: that covers each dot-suffix (a.b.example.com is checked as
-example.com too) and a host name followed by a domain. Each candidate is
-hashed as SHA-256 of HASH_PREFIX + candidate and looked up in HASHES.
+contains dots is also checked as every run of up to eight consecutive
+dot-separated labels, which covers a host name followed by a domain, and as
+every dot-suffix (a.b.example.com is checked as example.com too). Each
+candidate is hashed as SHA-256 of HASH_PREFIX + candidate and looked up in
+HASHES. Candidates longer than 253 characters, the longest DNS name, are
+skipped, so every name in HASHES must be at most that long.
 
 On a hit the check prints the category and the location only, never the
-matched text, because workflow logs are public. After a maintainer has
+matched text, because workflow logs are public. A file path that holds a hit
+is printed with the hit masked; for a name, the whole token that holds it
+is masked. After a maintainer has
 looked at the findings, the label named in OVERRIDE_LABEL makes the check
 pass; the log then says that the override was used and lists the findings
 as warnings.
@@ -85,6 +89,9 @@ HASHES = frozenset((
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _TOKEN = re.compile(r"[a-z0-9._-]+")
 _MAX_LABEL_RUN = 8
+# The longest candidate that is hashed: the longest DNS name. Longer runs are
+# skipped before they are built, so a long token costs linear time and memory.
+_MAX_CANDIDATE = 253
 
 
 def token_hash(token: str) -> str:
@@ -98,9 +105,10 @@ def _cached_hash(token: str) -> str:
     return token_hash(token)
 
 
-def _label_runs(token: str) -> Iterator[tuple[int, str]]:
-    """Yield (offset, text) for the token and its runs of dot-separated labels."""
-    yield 0, token
+def _label_runs(token: str) -> Iterator[str]:
+    """Yield the token and its runs of dot-separated labels, up to the cap."""
+    if len(token) <= _MAX_CANDIDATE:
+        yield token
     if "." not in token:
         return
     labels = token.split(".")
@@ -118,33 +126,36 @@ def _label_runs(token: str) -> Iterator[tuple[int, str]]:
         for end in sorted(ends):
             if (first == 0 and end == count) or not labels[end - 1]:
                 continue
-            yield starts[first], ".".join(labels[first:end])
+            stop = starts[end - 1] + len(labels[end - 1])
+            if stop - starts[first] > _MAX_CANDIDATE:
+                break  # a later end only makes the run longer
+            yield token[starts[first]:stop]
 
 
-def _candidates(raw: str) -> Iterator[tuple[int, str]]:
-    """Yield (offset, candidate) for one raw token, without repeats."""
+def _candidates(raw: str) -> Iterator[str]:
+    """Yield the candidates for one raw token, without repeats."""
     seen = set()
     for strip in (".", ".-_"):
         core = raw.strip(strip)
         if not core:
             continue
-        lead = len(raw) - len(raw.lstrip(strip))
-        for offset, candidate in _label_runs(core):
+        for candidate in _label_runs(core):
             if candidate not in seen:
                 seen.add(candidate)
-                yield lead + offset, candidate
+                yield candidate
 
 
 def _find_names(text: str, hashes: frozenset) -> Iterator[tuple[int, int]]:
-    """Yield the (start, end) span of every token that matches a hash."""
+    """Yield the (start, end) span of every token that holds a hashed name.
+
+    The span is the whole token, so masking it hides every name in the
+    token, a repeated name or a second name included.
+    """
     # Lowercasing ASCII only keeps offsets valid for the original text;
     # non-ASCII characters split tokens either way.
     for match in _TOKEN.finditer(text.translate(_ASCII_LOWER)):
-        for offset, candidate in _candidates(match.group()):
-            if _cached_hash(candidate) in hashes:
-                start = match.start() + offset
-                yield start, start + len(candidate)
-                break
+        if any(_cached_hash(c) in hashes for c in _candidates(match.group())):
+            yield match.span()
 
 
 # -------------------------------------------------------- user-profile paths

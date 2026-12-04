@@ -27,7 +27,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: leak-check-${{ github.event.pull_request.number }}
