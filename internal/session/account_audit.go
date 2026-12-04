@@ -40,7 +40,8 @@ const (
 	// AuditProcessAccountMismatch: the session's running Claude process got
 	// another config dir than the one agent-deck launches it with.
 	AuditProcessAccountMismatch = "process_account_mismatch"
-	// AuditProcessAccountUnknown: the session is running, but its process's
+	// AuditProcessAccountUnknown: the session is running, but its pane, its
+	// Claude process or that process's environment could not be read, so its
 	// config dir could not be compared; the row's process_account says why.
 	AuditProcessAccountUnknown = "process_account_unknown"
 )
@@ -142,17 +143,28 @@ func AuditClaudeSessionAccounts(instances []*Instance) ([]AccountAuditRow, error
 // auditProcessAccount asks the session's running process which config dir it
 // really got, without waiting for one to appear. The audit did not start the
 // session, so the verdict is the one an observer may state
-// (ObservedProcessAccount). A session that is not running has no process to
-// ask and adds no issue.
+// (ObservedProcessAccount). A mismatch is always flagged. An unknown verdict
+// is flagged only where the session runs but the probe could not see into it
+// (couldNotLook); any other reason is by design and adds no issue, and the
+// row's process_account still gives it.
 func auditProcessAccount(row *AccountAuditRow, inst *Instance) {
 	v := ObservedProcessAccount(processAccountProbe(inst, 0))
 	row.ProcessAccount = &v
 	switch {
 	case v.Mismatch():
 		row.Issues = append(row.Issues, AuditProcessAccountMismatch)
-	case !v.Known && v.Reason != ProcessAccountNotRunning:
+	case !v.Known && couldNotLook[v.Reason]:
 		row.Issues = append(row.Issues, AuditProcessAccountUnknown)
 	}
+}
+
+// couldNotLook holds the reasons for an unknown verdict that the audit flags:
+// the session runs, but its pane, its Claude process or that process's
+// environment could not be read.
+var couldNotLook = map[string]bool{
+	ProcessAccountNoPane:            true,
+	ProcessAccountNoClaudeProcess:   true,
+	ProcessAccountEnvironUnreadable: true,
 }
 
 func foundOutside(locations []string, account string) bool {
