@@ -811,12 +811,141 @@ func TestActiveSharedFiveSecondsCannotExtendUnderControlledLocalClock(t *testing
 	s, r, response := fixture(t)
 	counter := s.sharedLast
 	s.sharedClock = func() (int64, error) { return counter, nil }
-	_, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+	calls := 0
+	frame, done, err := s.exchange(context.Background(), requestBytes(t, r), func(context.Context, native.Request, *native.Request) (native.Response, error) {
+		calls++
 		counter += int64(5 * time.Second)
 		return response, nil
 	}, nil)
-	if err == nil || done || s.prompt != nil {
+	if err == nil || done || frame != nil || s.prompt != nil || calls != 1 {
 		t.Fatal("shared active deadline bypass")
+	}
+}
+
+func TestCapturedAdmissionIsRecheckedBeforeAnswerForward(t *testing.T) {
+	for _, kind := range []string{"unchanged", "equal-replacement", "changed", "pending", "clock-at-cutoff"} {
+		t.Run(kind, func(t *testing.T) {
+			root := privateStoreRoot(t)
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("store")
+			}
+			defer store.close(nil)
+			name := "app-native-admission.json"
+			raw := []byte(`{"synthetic":true}`)
+			if os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+				t.Fatal("admission fixture")
+			}
+			if _, err := store.read(name); err != nil {
+				t.Fatal("initial admission capture")
+			}
+			s, observe, response := fixture(t)
+			for i := 0; i < 2; i++ {
+				frame, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil)
+				if err != nil || done || len(frame) == 0 {
+					t.Fatal("observation setup")
+				}
+			}
+			request := answerFor(s, observe)
+			body := requestBytes(t, request)
+			cutoff, clock := s.activeSharedEnd(), s.sharedLast
+			s.sharedClock = func() (int64, error) { return clock, nil }
+			// The body and original admission have already been read. Replacement
+			// preserves the old inode under a second name, so inode reuse cannot
+			// accidentally make the negative fixture indistinguishable.
+			switch kind {
+			case "equal-replacement":
+				if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-admission")) != nil || os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+					t.Fatal("replace admission")
+				}
+			case "changed":
+				if os.WriteFile(filepath.Join(root, name), []byte(`{"synthetic":false}`), 0600) != nil {
+					t.Fatal("change admission")
+				}
+			case "pending":
+				if os.WriteFile(filepath.Join(root, "."+name+".pending"), nil, 0600) != nil {
+					t.Fatal("pending admission")
+				}
+			}
+			checks, forwards := 0, 0
+			forward := s.connectionForward(cutoff, func() error {
+				checks++
+				err := store.revalidate()
+				if kind == "clock-at-cutoff" {
+					clock = cutoff
+				}
+				return err
+			}, func(_ context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
+				forwards++
+				if prior != nil || !bytes.Equal(requestBytes(t, actual), body) {
+					t.Fatal("forwarded Answer changed")
+				}
+				return native.Response{}, native.ErrUncertain
+			})
+			frame, done, err := s.exchange(context.Background(), body, forward, nil)
+			if checks != 1 || done || frame != nil || s.recovered != nil {
+				t.Fatal("forwarding boundary not exercised")
+			}
+			if kind == "unchanged" {
+				if err != nil || forwards != 1 || !s.uncertain || s.failed {
+					t.Fatal("unchanged admission blocked Answer")
+				}
+			} else if !errors.Is(err, refused) || forwards != 0 || s.uncertain || !s.failed {
+				t.Fatal("changed admission or elapsed cutoff reached native")
+			}
+		})
+	}
+}
+
+func TestPrivateSocketModeIsSetAtCreationWithoutPathChmod(t *testing.T) {
+	for _, kind := range []string{"unchanged", "replaced-during-bind"} {
+		t.Run(kind, func(t *testing.T) {
+			root := privateStoreRoot(t)
+			path := filepath.Join(root, "app-proxy.sock")
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("store")
+			}
+			defer store.close(nil)
+			var before, after unix.Stat_t
+			binds := 0
+			listener, err := listenPrivateUnixWith(path, func(network string, address *net.UnixAddr) (*net.UnixListener, error) {
+				binds++
+				listener, err := net.ListenUnix(network, address)
+				if err != nil {
+					return nil, err
+				}
+				// Register ownership before any assertion can abort this callback.
+				listener.SetUnlinkOnClose(false)
+				t.Cleanup(func() { listener.Close() })
+				if _, err := store.socket("app-proxy.sock"); err != nil {
+					t.Fatal("socket not private at creation")
+				}
+				if kind == "replaced-during-bind" {
+					if os.Rename(path, filepath.Join(root, "retained-socket")) != nil || os.WriteFile(path, []byte("foreign"), 0600) != nil || os.Chmod(path, 0640) != nil || statAt(store.fd, "app-proxy.sock", &before, atSymlinkNoFollow) != nil {
+						t.Fatal("socket replacement fixture")
+					}
+				}
+				return listener, nil
+			})
+			if err != nil || binds != 1 {
+				t.Fatal("private bind not reached")
+			}
+			_, err = store.socket("app-proxy.sock")
+			if kind == "unchanged" {
+				if err != nil || listener.Close() != nil {
+					t.Fatal("private socket refused")
+				}
+			} else {
+				if err == nil || listener.Close() != nil || statAt(store.fd, "app-proxy.sock", &after, atSymlinkNoFollow) != nil || stamp(before) != stamp(after) || after.Mode&07777 != 0640 {
+					t.Fatal("replacement admitted, changed or unlinked")
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || string(got) != "foreign" {
+					t.Fatal("replacement contents changed")
+				}
+			}
+		})
 	}
 }
 
@@ -1322,6 +1451,10 @@ func TestFailedPublicationRevokesOnlyItsCreatedRecord(t *testing.T) {
 				if err != nil || !bytes.Equal(got, foreign) || statAt(reopened.fd, name, &after, atSymlinkNoFollow) != nil || stamp(after) != stamp(replacement) {
 					t.Fatal("foreign replacement was invalidated")
 				}
+				retained, err := os.ReadFile(filepath.Join(root, "retained-created"))
+				if err != nil || len(retained) != 0 {
+					t.Fatal("retained created inode was not revoked")
+				}
 			}
 		})
 	}
@@ -1427,7 +1560,7 @@ func TestConnectionSharedCutoffPrecedesNativeForward(t *testing.T) {
 			clock := s.sharedLast
 			s.sharedClock = func() (int64, error) { return clock, nil }
 			calls, idleCalls := 0, 0
-			forward := s.connectionForward(cutoff, func(context.Context, native.Request, *native.Request) (native.Response, error) {
+			forward := s.connectionForward(cutoff, func() error { return nil }, func(context.Context, native.Request, *native.Request) (native.Response, error) {
 				calls++
 				return response, nil
 			})

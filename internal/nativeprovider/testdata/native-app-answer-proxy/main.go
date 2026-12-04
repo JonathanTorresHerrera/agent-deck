@@ -554,16 +554,16 @@ func (s *store) publicationState(f *os.File, prior fileStamp, raw []byte, links 
 // Revoke only the still-retained inode created by this publication. A replaced
 // pathname never grants write authority. The parent independently requires a
 // successful process exit: arbitrary storage failures can prevent rollback.
-func (s *store) revokePublication(f *os.File, name string, created unix.Stat_t) error {
+func (s *store) revokePublication(f *os.File, created unix.Stat_t) error {
 	if s.checkRoot() != nil {
 		return refused
 	}
-	var held, named unix.Stat_t
-	if unix.Fstat(int(f.Fd()), &held) != nil || held.Dev != created.Dev || held.Ino != created.Ino || held.Uid != created.Uid || held.Gid != created.Gid || held.Mode != created.Mode || held.Mode&unix.S_IFMT != unix.S_IFREG || statAt(s.fd, name, &named, atSymlinkNoFollow) != nil || stamp(named) != stamp(held) || s.checkRoot() != nil {
+	var held unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &held) != nil || held.Dev != created.Dev || held.Ino != created.Ino || held.Uid != created.Uid || held.Gid != created.Gid || held.Mode != created.Mode || held.Mode&unix.S_IFMT != unix.S_IFREG || s.checkRoot() != nil {
 		return refused
 	}
-	// The descriptor, rather than the checked pathname, selects the write even
-	// if the pathname is replaced after the identity check.
+	// The retained descriptor selects only our created inode, including when
+	// its final name was replaced. No replacement pathname grants authority.
 	if f.Truncate(0) != nil || f.Sync() != nil {
 		return refused
 	}
@@ -619,7 +619,7 @@ func (s *store) publishWith(name string, value any, end time.Time, ops publicati
 			err = refused
 		}
 		if err != nil && createdOwned {
-			_ = s.revokePublication(f, name, created)
+			_ = s.revokePublication(f, created)
 		}
 		closeErr := closeFile(f)
 		if err == nil && (closeErr != nil || !time.Now().Before(end)) {
@@ -763,9 +763,9 @@ func encode(response native.Response, request native.Request, source native.Sour
 
 // Preserve the connection's original shared cutoff across request decoding and
 // receipt-idle admission; exchange's own five-second budget cannot renew it.
-func (s *scenario) connectionForward(cutoff int64, forward exchangeFunc) exchangeFunc {
+func (s *scenario) connectionForward(cutoff int64, revalidate func() error, forward exchangeFunc) exchangeFunc {
 	return func(ctx context.Context, request native.Request, original *native.Request) (native.Response, error) {
-		if forward == nil || cutoff <= 0 || cutoff > s.sharedEnd || s.fence(ctx) != nil || s.sharedLast >= cutoff {
+		if forward == nil || revalidate == nil || cutoff <= 0 || cutoff > s.sharedEnd || revalidate() != nil || s.fence(ctx) != nil || s.sharedLast >= cutoff {
 			return native.Response{}, refused
 		}
 		return forward(ctx, request, original)
@@ -932,6 +932,31 @@ func peer(conn *net.UnixConn, uid uint32) error {
 	return nil
 }
 
+// The standalone qualifier binds once before serving any connections. Set the
+// creation mask for this bind instead of chmod through a replaceable pathname.
+// No caller runs this process-wide mask change concurrently with another bind.
+func listenPrivateUnix(path string) (*net.UnixListener, error) {
+	return listenPrivateUnixWith(path, net.ListenUnix)
+}
+
+// The controlled binder is private to tests, never selected by a CLI or record.
+func listenPrivateUnixWith(path string, bind func(string, *net.UnixAddr) (*net.UnixListener, error)) (*net.UnixListener, error) {
+	if bind == nil {
+		return nil, refused
+	}
+	prior := unix.Umask(0177)
+	defer unix.Umask(prior)
+	listener, err := bind("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	if listener == nil {
+		return nil, refused
+	}
+	listener.SetUnlinkOnClose(false)
+	return listener, nil
+}
+
 func run() (err error) {
 	if len(os.Args) != 1 {
 		return refused
@@ -976,7 +1001,7 @@ func run() (err error) {
 	if err != nil || store.revalidate() != nil || !store.absent("app-proxy.sock") {
 		return refused
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: directory + "/app-proxy.sock", Net: "unix"})
+	listener, err := listenPrivateUnix(directory + "/app-proxy.sock")
 	if err != nil {
 		return refused
 	}
@@ -989,7 +1014,7 @@ func run() (err error) {
 			}
 		}
 	}()
-	if os.Chmod(directory+"/app-proxy.sock", 0600) != nil || listener.SetDeadline(end) != nil {
+	if listener.SetDeadline(end) != nil {
 		return refused
 	}
 	local, err := store.socket("app-proxy.sock")
@@ -1048,7 +1073,7 @@ func run() (err error) {
 			if e != nil {
 				return false, refused
 			}
-			out, done, e := s.exchange(active, body, s.connectionForward(connectionSharedEnd, proxy.Exchange), func(digest string) error { return s.idle(store, digest) })
+			out, done, e := s.exchange(active, body, s.connectionForward(connectionSharedEnd, store.revalidate, proxy.Exchange), func(digest string) error { return s.idle(store, digest) })
 			if e != nil {
 				return false, e
 			}

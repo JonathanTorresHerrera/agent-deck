@@ -445,7 +445,6 @@ func TestCodexProcessKindFromPSPreservesPackageDaemons(t *testing.T) {
 		{"ordinary launcher TUI under app-server path", "/usr/bin/node", "/usr/bin/node /opt/app-server/tools/codex.js resume 01b0", true, false},
 		{"ordinary TUI under managed-daemon path", "/opt/--managed-daemon/bin/codex", "/opt/--managed-daemon/bin/codex resume 01b0", true, false},
 		{"ordinary TUI with spaced home", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex resume", true, false},
-		{"ordinary launcher TUI with spaced script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js resume", true, false},
 		{"daemon executable recovered by comm", "/Users/First Middle Last/tools/codex", "/Users/First Middle Last/tools/codex app-server", true, true},
 		{"launcher script path with spaces", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/.codex/packages/app-server-daemon/bin/server.js"`, true, true},
 		{"launcher with custom non-codex home", "/usr/bin/node", "/usr/bin/node /srv/Agent Home/packages/app-server-daemon/bin/server.js --listen unix://", true, true},
@@ -465,6 +464,7 @@ func TestCodexProcessKindFromPSRefusesAmbiguousLauncher(t *testing.T) {
 	for _, tc := range []struct {
 		name, comm, args string
 	}{
+		{"ordinary spaced script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js resume"},
 		{"unquoted script", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js app-server"},
 		{"quoted script", "/usr/bin/node", `/usr/bin/node "/Users/First Middle Last/tools/codex.js" app-server`},
 		{"managed daemon flag", "/usr/bin/node", "/usr/bin/node /Users/First Middle Last/tools/codex.js --managed-daemon"},
@@ -670,4 +670,108 @@ func TestCodexSharedDaemon_UnresolvedIntactLauncherCannotAdoptRider(t *testing.T
 	require.Empty(t, id)
 	require.Zero(t, fileReads, "an incomplete intact-argv probe must not read process files")
 	require.Equal(t, host, f.inst.CodexSessionID)
+}
+
+// CI-only: this package also contains process fixtures; do not run it on the host.
+func TestCodexProcessArgvKindRequiresExecutableIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		argv          []string
+		codex, shared bool
+	}{
+		{"tail rollout", []string{"tail", "-f", "/home/u/.codex/sessions/rollout.jsonl"}, false, false},
+		{"cat codex basename", []string{"cat", "/tmp/codex.js"}, false, false},
+		{"grep codex argument", []string{"grep", "codex", "/tmp/output"}, false, false},
+		{"print codex argument", []string{"printf", "codex"}, false, false},
+		{"shell codex text", []string{"sh", "-c", "tail -f /home/u/.codex/rollout.jsonl"}, false, false},
+		{"unrelated script argument", []string{"node", "/opt/helper.js", "codex"}, false, false},
+		{"codex directory only", []string{"/home/u/.codex/tools/tail", "file"}, false, false},
+		{"codex-like tool name", []string{"codex-log-reader", "file"}, false, false},
+		{"empty", nil, false, false},
+		{"native executable", []string{"/opt/bin/codex", "resume"}, true, false},
+		{"native executable with spaces", []string{"/Users/First Last/bin/codex", "resume"}, true, false},
+		{"Windows executable", []string{"codex.exe", "resume"}, true, false},
+		{"Node script", []string{"node", "/opt/codex.js", "resume"}, true, false},
+		{"Node script with spaces", []string{"node", "/Users/First Last/tools/codex.js", "resume"}, true, false},
+		{"NodeJS script", []string{"nodejs", "/opt/codex.js", "resume"}, true, false},
+		{"recognized Node option", []string{"node", "--enable-source-maps", "/opt/codex.js", "resume"}, true, false},
+		{"shared daemon", []string{"/srv/packages/app-server-daemon/bin/server", "--listen", "unix://"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared := codexProcessArgvKind(tc.argv)
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+		})
+	}
+}
+
+func TestCodexSharedDaemon_ToolOpenedRolloutCannotOverrideHost(t *testing.T) {
+	for _, probe := range []string{"intact", "ps"} {
+		t.Run(probe, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				argv []string
+				own  bool
+			}{
+				{"tail", []string{"tail", "-f"}, false},
+				{"cat", []string{"cat"}, false},
+				{"grep", []string{"grep", "codex"}, false},
+				{"shell", []string{"sh", "-c", "cat"}, false},
+				{"actual Codex", []string{"/opt/bin/codex", "resume"}, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newSharedDaemonFixture(t)
+					host, rider := uniqueSID(t), uniqueSID(t)
+					f.inst.CodexSessionID = host
+					hostFiles := []string{f.rollout(t, host), f.lock(host)}
+					riderFiles := []string{f.rollout(t, rider), f.lock(rider)}
+					argv := append(append([]string(nil), tc.argv...), riderFiles[0])
+					stubCodexPaneProcesses(t, nil, map[int][]string{100: riderFiles, 101: hostFiles})
+					codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+						var codex, shared bool
+						var err error
+						if probe == "intact" {
+							codex, shared, err = codexProcessIntactArgvKind(argv)
+						} else {
+							codex, shared, err = codexProcessPSKind(argv[0], strings.Join(argv, " "))
+						}
+						if err != nil {
+							return nil, err
+						}
+						procs := []codexPaneProcess{{pid: 101, shared: true}}
+						if codex {
+							procs = append(procs, codexPaneProcess{pid: 100, shared: shared})
+						}
+						return procs, nil
+					}
+					toolReads := 0
+					codexProcessOpenFiles = func(pid int) ([]string, error) {
+						if pid == 100 {
+							toolReads++
+							return riderFiles, nil
+						}
+						require.Equal(t, 101, pid)
+						return hostFiles, nil
+					}
+					want, wantFiles := host, hostFiles
+					if tc.own {
+						want, wantFiles = rider, riderFiles
+					}
+					paths, err := f.inst.openCodexProcessPaths()
+					require.NoError(t, err)
+					require.Equal(t, wantFiles, paths)
+					require.Equal(t, want, f.inst.LiveCodexThreadID())
+					id, err := resolveCurrentCodexIdentity(f.inst, nil)
+					require.NoError(t, err)
+					require.Equal(t, want, id)
+					require.Equal(t, host, f.inst.CodexSessionID, "observation must not mutate the stored binding")
+					if tc.own {
+						require.Positive(t, toolReads, "the positive control must actually consult owned descriptors")
+					} else {
+						require.Zero(t, toolReads, "tool descriptors must never enter the ownership set")
+					}
+				})
+			}
+		})
+	}
 }

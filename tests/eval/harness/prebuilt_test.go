@@ -118,8 +118,8 @@ func TestEvalWorkflowPreparesOutsideTestsAndOwnsCleanup(t *testing.T) {
 
 func TestReleaseEvalWorkflowPreparesOutsideTestsAndOwnsCleanup(t *testing.T) {
 	testEvalWorkflowFixture(t, "release.yml", "Run eval harness (full tier)", "release",
-		"test -tags eval_smoke eval_full -race -count=1 -timeout 6m ./tests/eval/...",
-		"test -tags eval_smoke eval_full -race -count=1 -timeout 6m -run ^TestEval_ ./internal/ui/...")
+		"test -v -tags eval_smoke eval_full -race -count=1 -timeout 6m ./tests/eval/...",
+		"test -v -tags eval_smoke eval_full -race -count=1 -timeout 6m -run ^TestEval_ ./internal/ui/...")
 }
 
 // Exercise only the extracted preparation/test script with synthetic transports,

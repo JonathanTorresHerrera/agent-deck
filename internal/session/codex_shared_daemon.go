@@ -98,10 +98,45 @@ func openFilesOfProcess(pid int) ([]string, error) {
 	return procfdOpenVnodePaths(pid)
 }
 
+// Pane ownership requires the executable itself, or a recognized Node launcher
+// script. A tool reading a rollout under .codex must never acquire ownership
+// from its arguments. Daemon classification remains conservative: it only
+// withholds ownership and does not authorize a pane's files.
+func codexPaneExecutableArgvIndex(argv []string) int {
+	if len(argv) == 0 {
+		return -1
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
+	case "codex", "codex.exe":
+		return 0
+	case "node", "nodejs":
+		k := 1
+		for k < len(argv) && argv[k] == "--enable-source-maps" {
+			k++
+		}
+		if k < len(argv) && strings.EqualFold(filepath.Base(argv[k]), "codex.js") {
+			return k
+		}
+	}
+	return -1
+}
+
+// Unrecognized launcher layouts remain uncertain, not proof that Codex is absent.
+func codexUnresolvedNodeLauncher(argv []string) bool {
+	if len(argv) == 0 || codexPaneExecutableArgvIndex(argv) >= 0 {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
+	case "node", "nodejs":
+		return strings.Contains(strings.ToLower(strings.Join(argv[1:], " ")), "codex")
+	}
+	return false
+}
+
 // Package daemons need not contain "codex" in either their home or binary name.
 func codexProcessArgvKind(argv []string) (codex, shared bool) {
 	shared = IsCodexAppServerArgv(argv)
-	return shared || strings.Contains(strings.ToLower(strings.Join(argv, " ")), "codex"), shared
+	return shared || codexPaneExecutableArgvIndex(argv) >= 0, shared
 }
 
 // Intact argv can still name a launcher layout the executable-position rule
@@ -109,12 +144,16 @@ func codexProcessArgvKind(argv []string) (codex, shared bool) {
 // do not admit its files as a pane's, or invent a confirmed daemon identity.
 func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 	codex, shared = codexProcessArgvKind(argv)
-	if codex && !shared && codexExecutableArgvIndex(argv) < 0 {
+	if !shared && codexExecutableArgvIndex(argv) < 0 &&
+		strings.Contains(strings.ToLower(strings.Join(argv, " ")), "codex") {
 		for _, arg := range argv {
 			if arg == "app-server" || arg == "--managed-daemon" || strings.HasPrefix(arg, "--managed-daemon=") {
 				return false, false, errors.New("codex process probe: incomplete argv launcher identity")
 			}
 		}
+	}
+	if !shared && codexUnresolvedNodeLauncher(argv) {
+		return false, false, errors.New("codex process probe: incomplete argv launcher identity")
 	}
 	return codex, shared, nil
 }
@@ -131,8 +170,10 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	}
 	argv := ArgvFromPS(comm, args)
 	codex, shared = codexProcessArgvKind(argv)
-	if codex && !shared && codexExecutableArgvIndex(argv) < 0 &&
-		(strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon")) {
+	if !shared && ((codexExecutableArgvIndex(argv) < 0 &&
+		strings.Contains(strings.ToLower(args), "codex") &&
+		(strings.Contains(args, "app-server") || strings.Contains(args, "--managed-daemon"))) ||
+		codexUnresolvedNodeLauncher(argv)) {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
 	return codex, shared, nil
