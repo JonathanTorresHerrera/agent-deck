@@ -504,6 +504,49 @@ func TestProcessAccountPreview_ResultOfAProbeFromBeforeARestartIsDropped(t *test
 	}
 }
 
+// The edit dialog saves its fields into the session's record without a
+// restart when they apply live, and the probe resolves what the process is
+// held to from that record: a "conductor-<name>" title, for one, selects that
+// conductor's config dir. The process keeps the dir it was started with, so
+// the result kept from before the edit and a probe dispatched before it both
+// answer for the old record. The save drops the one and disowns the other.
+func TestProcessAccountPreview_EditDialogSaveDropsTheResult(t *testing.T) {
+	inst := paInstance(t, "conductor-ops")
+	paStub(t, map[string]session.ProcessAccountVerdict{inst.ID: paMatch})
+	h := paHome(t, inst)
+	paStore(t, h, inst)
+	stored := time.Now()
+	// The kept result has expired, so the tick probes again. That probe is
+	// still running when the edit is saved.
+	_, cmd := h.Update(tickMsg(stored.Add(processAccountCacheTTL + time.Second)))
+	running, ok := runTickBatch[processAccountFetchedMsg](t, h, cmd)
+	if line := paLine(h); !ok || line != paMatchLine {
+		t.Fatalf("before the edit: probe running %v, the preview shows %q, want %q", ok, line, paMatchLine)
+	}
+
+	h.editSessionDialog.SetSize(h.width, h.height)
+	h.editSessionDialog.Show(inst)
+	for i := range h.editSessionDialog.fields {
+		if h.editSessionDialog.fields[i].key == session.FieldTitle {
+			h.editSessionDialog.fields[i].input.SetValue("ops")
+		}
+	}
+	_, cmd = h.handleEditSessionDialogKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if title := inst.GetTitleThreadSafe(); title != "ops" || cmd != nil {
+		t.Fatalf("the edit was not saved as a live change: title %q, command returned %v", title, cmd != nil)
+	}
+	paSelect(t, h, inst.ID)
+	if line := paLine(h); paCached(h, inst.ID) || line != "" {
+		t.Errorf("after the edit the result from before it is kept (%v) and the preview shows %q",
+			paCached(h, inst.ID), line)
+	}
+	h.Update(running)
+	if line := paLine(h); paCached(h, inst.ID) || line != "" {
+		t.Errorf("the probe dispatched before the edit was stored (%v) and the preview shows %q",
+			paCached(h, inst.ID), line)
+	}
+}
+
 // A result the line hides is kept like any other, so the tick does not probe
 // the selected session again until that result expires.
 func TestProcessAccountPreview_HiddenResultIsNotProbedAgainBeforeItExpires(t *testing.T) {
