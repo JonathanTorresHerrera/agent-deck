@@ -5180,12 +5180,14 @@ func (i *Instance) Start() error {
 }
 
 // startUnderSwitchLock is Start for a caller that already holds the session's
-// switch source lock: the switch executors and their rollbacks. It neither
-// takes that lock nor re-checks the stored record, because during a switch
-// the in-memory record is deliberately ahead of the stored one.
+// switch source lock: the switch executors, their rollbacks and RestartFresh.
+// It neither takes that lock nor re-checks the stored record, because during
+// a switch the in-memory record is deliberately ahead of the stored one. Like
+// Start, it checks the account of the process it spawns and keeps the
+// verdict (see process_account_spawn.go).
 func (i *Instance) startUnderSwitchLock() error {
 	before := spawnGenerationSnapshot(i.ID)
-	return i.startSpawnLocked(before)
+	return i.checkProcessAccountIfSpawned(func() error { return i.startSpawnLocked(before) })
 }
 
 // startSpawnLocked is Start's body. before is the spawn generation the caller
@@ -5617,10 +5619,12 @@ func (i *Instance) StartWithMessage(message string) error {
 
 // startWithMessageUnderSwitchLock is StartWithMessage for a caller that
 // already holds the session's switch source lock (see startUnderSwitchLock).
-// It does not check the process account (see process_account_spawn.go).
+// It checks the account of the process it spawns once the body is done, so
+// the verdict is kept but never stops the message: what a switch reports is
+// decided by its own checks (see process_account_spawn.go).
 func (i *Instance) startWithMessageUnderSwitchLock(message string) error {
 	before := spawnGenerationSnapshot(i.ID)
-	return i.startWithMessageSpawnLocked(message, before, false)
+	return i.checkProcessAccountIfSpawned(func() error { return i.startWithMessageSpawnLocked(message, before, false) })
 }
 
 // startWithMessageSpawnLocked is StartWithMessage's body. before is the spawn
@@ -5976,10 +5980,11 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64, ch
 	}
 
 	// Check which account the new Claude process runs on before anything is
-	// typed into it. A cross-harness target start belongs to a switch, and a
-	// switch does not run this check. A message already passed on the command
-	// line was delivered, so only the stored verdict reports the mismatch.
-	if checkAccount && i.crossHarnessLaunch == nil {
+	// typed into it. A cross-harness target start is checked only when its
+	// plan names the account it launches with (crossHarnessPlanNamesAccount).
+	// A message already passed on the command line was delivered, so only the
+	// stored verdict reports the mismatch.
+	if checkAccount && (i.crossHarnessLaunch == nil || crossHarnessPlanNamesAccount(i.crossHarnessLaunch)) {
 		if err := i.checkProcessAccountAfterSpawn(); err != nil && message != "" && !promptEmbeddedInCommand {
 			return err
 		}
@@ -11077,9 +11082,9 @@ func (i *Instance) RestartFresh() error {
 
 	// The switch lock is already held, so start through the lock-held
 	// variant: Start would wait for this call's own lock. It snapshots the
-	// spawn generation now, as Start did here before. Unlike a switch, this
-	// start checks the account of the process it spawns.
-	if err := i.checkProcessAccountIfSpawned(i.startUnderSwitchLock); err != nil {
+	// spawn generation now, as Start did here before, and checks the account
+	// of the process it spawns.
+	if err := i.startUnderSwitchLock(); err != nil {
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart session fresh: %w", err)
 	}

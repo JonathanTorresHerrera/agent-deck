@@ -404,6 +404,10 @@ func handleSessionStart(profile string, args []string) {
 		os.Exit(1)
 	}
 
+	// Start returned nil, or StartWithMessage held its message, but the new
+	// Claude process runs on another account: the session is running and
+	// saved, and nothing is undone.
+	exitProcessAccountMismatch(out, profile, "start", inst, nil, messageErr)
 	if messageErr != nil {
 		tmuxName := ""
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
@@ -411,12 +415,6 @@ func handleSessionStart(profile string, args []string) {
 		}
 		exitMessageNotSent(out, profile, inst.ID, inst.Title,
 			startMessageNotSentJSON(inst.ID, inst.Title, tmuxName, inst.ClaudeSessionID, messageErr), messageErr)
-	}
-	// Start returned nil, but its Claude process runs on another account: the
-	// session is running and saved, and nothing is undone.
-	if mismatch := inst.ProcessAccountMismatch(); mismatch != nil {
-		reportProcessAccountMismatch(out, "start", inst, mismatch)
-		os.Exit(1)
 	}
 
 	// --attach: drop the user into the freshly started session's pane. This
@@ -950,8 +948,7 @@ func handleSessionRestart(profile string, args []string) {
 
 	// The restart succeeded, but its Claude process runs on another account:
 	// the session is running and saved, and nothing is undone.
-	if mismatch := inst.ProcessAccountMismatch(); mismatch != nil {
-		reportProcessAccountMismatch(out, "restart", inst, mismatch)
+	if reportProcessAccountMismatch(out, "restart", inst, nil, nil) {
 		session.RecordSessionEvent(profile, inst.ID, health.KindRestart, nil)
 		os.Exit(1)
 	}

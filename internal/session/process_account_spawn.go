@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -17,8 +18,11 @@ import (
 //
 // The check runs under the caller's switch lock, so no switch can replace the
 // process while it is checked. The switch executors and their rollbacks start
-// sessions themselves (startUnderSwitchLock, startWithMessageUnderSwitchLock)
-// and do not check: what a switch reports is decided by its own checks.
+// sessions themselves (startUnderSwitchLock, startWithMessageUnderSwitchLock).
+// They check the process they spawn too, but only keep the verdict: what a
+// switch reports is decided by its own checks, and a mismatch never fails it.
+// A cross-harness target start is checked when its plan launches it with an
+// account's config dir (crossHarnessPlanNamesAccount).
 
 // processAccountSpawnWait is how long the check after a spawn waits for the
 // new Claude process to show up in the pane.
@@ -29,18 +33,88 @@ const processAccountSpawnWait = 3 * time.Second
 // running.
 var ErrProcessAccountMismatch = errors.New("process account mismatch")
 
-// ProcessAccountMismatchError is ErrProcessAccountMismatch for one session,
-// with the verdict that found it.
+// ProcessAccountMismatchError is ErrProcessAccountMismatch for one session:
+// its id, title and the account its record names ("" for none), and the
+// verdict that found it. Report says what to do about it.
 type ProcessAccountMismatchError struct {
 	SessionID string
+	Title     string
+	Account   string
 	Verdict   ProcessAccountVerdict
 }
 
 func (e *ProcessAccountMismatchError) Error() string {
-	return fmt.Sprintf("%v: session %s: %s; the process was left running", ErrProcessAccountMismatch, e.SessionID, e.Verdict.Summary())
+	return fmt.Sprintf("%v: %s", ErrProcessAccountMismatch, e.Report("", false))
 }
 
 func (e *ProcessAccountMismatchError) Unwrap() error { return ErrProcessAccountMismatch }
+
+// Report says that the session is running, on which config dir, what its
+// record says, and both ways out: stop it and start it again, or switch it.
+// verb, when set, says what spawned the process ("started", "restarted").
+// messageHeld adds that the session's message was not sent.
+func (e *ProcessAccountMismatchError) Report(verb string, messageHeld bool) string {
+	var b strings.Builder
+	b.WriteString("session " + e.SessionID)
+	if e.Title != "" {
+		fmt.Fprintf(&b, " (%q)", e.Title)
+	}
+	b.WriteString(" ")
+	if verb != "" {
+		b.WriteString(verb + " and ")
+	}
+	b.WriteString("is running on " + e.Verdict.effectiveSeat() + ", but " + e.record())
+	if messageHeld {
+		b.WriteString(", so its message was not sent")
+	}
+	fmt.Fprintf(&b, ": stop it and start it again (agent-deck session stop %[1]s, then agent-deck session start %[1]s), or switch it %[2]s",
+		e.SessionID, e.switchHint())
+	return b.String()
+}
+
+// effectiveSeat names the config dir the process runs on, for Report.
+func (v ProcessAccountVerdict) effectiveSeat() string {
+	switch {
+	case v.EffectiveSource == ProcessAccountEffectiveWindowsDefault || v.EffectiveConfigDir == "":
+		return "the Windows default seat (no CLAUDE_CONFIG_DIR reached it)"
+	case v.EffectiveSource == ProcessAccountEffectiveDefault:
+		return fmt.Sprintf("the default seat %s (no CLAUDE_CONFIG_DIR; %s)", v.EffectiveConfigDir, accountsLabel(v.EffectiveAccounts))
+	}
+	return fmt.Sprintf("%s (%s)", v.EffectiveConfigDir, accountsLabel(v.EffectiveAccounts))
+}
+
+// record says which account the session's record names, and the dir
+// agent-deck launched the process with, for Report.
+func (e *ProcessAccountMismatchError) record() string {
+	expected := e.Verdict.ExpectedConfigDir
+	switch {
+	case e.Account != "" && expected != "":
+		return fmt.Sprintf("its record says account %s (agent-deck launched it with %s)", e.Account, expected)
+	case e.Account != "":
+		return "its record says account " + e.Account
+	case expected != "":
+		return fmt.Sprintf("its record names no account and agent-deck launched it with %s (%s)", expected, accountsLabel(e.Verdict.ExpectedAccounts))
+	}
+	return "its record names no account"
+}
+
+// switchHint is Report's second way out. It names the account the process
+// runs on when that dir is exactly one configured account's, and not the one
+// the record already names.
+func (e *ProcessAccountMismatchError) switchHint() string {
+	if accounts := e.Verdict.EffectiveAccounts; len(accounts) == 1 && accounts[0] != e.Account {
+		return fmt.Sprintf("to the account it runs on (agent-deck session switch-account %s %s)", e.SessionID, accounts[0])
+	}
+	return fmt.Sprintf("to another account (agent-deck session switch-account %s <account>)", e.SessionID)
+}
+
+// crossHarnessPlanNamesAccount reports whether a cross-harness target plan
+// launches its process with an account's config dir. Such a plan is bound to
+// that account's configured dir (crossHarnessPlanMatchesConfig), the dir the
+// check expects. A plan with no account exports no dir to hold the process to.
+func crossHarnessPlanNamesAccount(plan *FreshTargetLaunchPlan) bool {
+	return plan != nil && plan.Target.Account != "" && plan.TargetHome != ""
+}
 
 // ProcessAccount returns the verdict of the account check after the last spawn
 // this Instance made through Start, StartWithMessage or a restart, or nil when
@@ -58,7 +132,7 @@ func (i *Instance) ProcessAccountMismatch() error {
 	if v == nil || !v.Mismatch() {
 		return nil
 	}
-	return &ProcessAccountMismatchError{SessionID: i.ID, Verdict: *v}
+	return &ProcessAccountMismatchError{SessionID: i.ID, Title: i.Title, Account: i.Account, Verdict: *v}
 }
 
 // checkProcessAccountIfSpawned runs body, a start or restart body, and checks
