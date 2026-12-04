@@ -180,7 +180,8 @@ _PATH_PATTERNS = (
 )
 
 # Placeholders and service accounts, compared whole and case-insensitively:
-# "alice" passes, "alice2" does not.
+# "alice" passes, "alice2" does not. One-letter names such as "u" are
+# treated as placeholders too, as test fixtures use them.
 _PLACEHOLDER_NAMES = frozenset((
     "runner runneradmin user username you me example alice bob carol dave "
     "test tester testuser demo foo bar baz name yourname your-name your_name "
@@ -192,7 +193,11 @@ _PLACEHOLDER_NAMES = frozenset((
 
 def _placeholder(name: str) -> bool:
     """True for a template, a dot-directory or a placeholder user name."""
-    return name[0] in "$%<{." or name.lower() in _PLACEHOLDER_NAMES
+    return (
+        len(name) == 1
+        or name[0] in "$%<{."
+        or name.lower() in _PLACEHOLDER_NAMES
+    )
 
 
 # ---------------------------------------------------------------------- IPv4
@@ -230,15 +235,18 @@ _NOREPLY_LOCAL = re.compile(
     r"(?:no[-_]?reply|do[-_]?not[-_]?reply)(?:[+._-].*)?", re.IGNORECASE
 )
 _EXAMPLE_DOMAINS = ("example.com", "example.org", "example.net")
+# Fixed public addresses that bots write into commit trailers.
+_BOT_ADDRESSES = frozenset({"support@github.com"})  # Dependabot sign-off
 _RETINA_ASSET = re.compile(r"\d+(?:\.\d+)?x\.")  # image names with @2x
 
 
 def _allowed_email(local: str, domain: str) -> bool:
-    """True for noreply addresses, example domains and SSH remotes."""
+    """True for noreply and bot addresses, example domains and SSH remotes."""
     local, domain = local.lower(), domain.lower()
     labels = domain.split(".")
     return (
         local == "git"  # an SSH remote of the form git@host:owner/repo
+        or f"{local}@{domain}" in _BOT_ADDRESSES
         or bool(_NOREPLY_LOCAL.fullmatch(local))
         or "noreply" in labels
         or "no-reply" in labels

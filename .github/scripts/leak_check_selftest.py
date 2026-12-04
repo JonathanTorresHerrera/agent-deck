@@ -63,6 +63,7 @@ MUST_HIT = {
         "/mnt/c/Users/" + "alice2" + "/x",
         "/c/Users/" + "alice2" + "/x",
         "\\\\wsl$\\Ubuntu\\home\\" + "alice2",
+        "/home/" + "ab" + "/x",  # two letters are a name, one is a placeholder
     ],
     lc.CAT_IP: [
         ip(192, 168, 1, 7),
@@ -79,6 +80,7 @@ MUST_HIT = {
         email("bob", "corp.test"),
         "<" + email("first.last+tag", "sub.corp.test") + ">",
         "mailto:" + email("ops", "corp.invalid"),
+        email("someone", "github.com"),  # only the exact bot address is allowed
     ],
     lc.CAT_NAME: [
         "zq-fixture-seat",
@@ -111,6 +113,10 @@ MUST_PASS = [
     "/home/alice/",
     "/home/linuxbrew/.linuxbrew",
     "/home/ubuntu/x",
+    "/home/u/.claude",
+    "C:\\Users\\u\\AppData",
+    "/mnt/c/Users/u/x",
+    "/Users/u/x",
     "/api/users/42/",
     "/var/www/home/page",
     "$HOME/.config",
@@ -136,6 +142,7 @@ MUST_PASS = [
     # Allowed e-mail forms, and look-alikes that are not addresses.
     "Co-Authored-By: Claude <noreply@anthropic.com>",
     "12345+someone@users.noreply.github.com",
+    "Signed-off-by: dependabot[bot] <support@github.com>",
     "no-reply@corp.test",
     "alice@example.com",
     "x@mail.example.org",
