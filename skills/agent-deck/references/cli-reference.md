@@ -719,7 +719,7 @@ It opens the registry read-only, lists transcript dirs without reading any
 transcript, and only looks at running processes (tmux, `/proc`). It lists the
 flagged sessions, or every session with `--all`. It exits 0 whether or not it
 flags anything, and 1 when the registry can't be read, `config.toml` can't be
-parsed or the `--log` file can't be written.
+parsed, or the `--log` file can't be written or made 0600.
 
 | Issue | Meaning |
 |-------|---------|
@@ -796,8 +796,13 @@ when set, `account_config_dir`, `claude_session_id`, `ambient_config_dir`,
 `ambient_source`, `transcript`, `found_under` and `detail`).
 
 `--log <path>` appends one JSON line per audited session, flagged or not, to
-`<path>`, which is created with mode 0600 if missing. Each line is a single
-write, so runs that share the file never interleave inside a line:
+`<path>`, which is created with mode 0600 if missing. The lines name each
+session's account and config dirs, so an existing regular file whose mode is
+broader than 0600 is made 0600 before anything is appended, and a note on
+stderr says so. If that fails, the command exits 1 and appends nothing. A path
+that is not a regular file, such as a pipe, a terminal or `/dev/stdout`, keeps
+its mode. Each line is a single write, so runs that share the file never
+interleave inside a line:
 
 ```json
 {"time":"2026-12-03T22:45:00.123456789Z","session_id":"s-0001","account":"work","expected_config_dir":"/srv/claude/work","effective_config_dir":"/srv/claude/personal","effective_source":"env","verdict":"mismatch","reason":""}
