@@ -82,6 +82,72 @@ func TestIssue2394_BootstrapScanDoesNotAdoptForeignRolloutOnProbeError(t *testin
 	}
 }
 
+func TestIssue2394_EmptyProbeErrorDoesNotPermitDiskBootstrap(t *testing.T) {
+	for _, caller := range []struct {
+		name    string
+		resolve func(*Instance) string
+	}{
+		{"status", func(inst *Instance) string {
+			inst.UpdateCodexSession(map[string]bool{})
+			return inst.CodexSessionID
+		}},
+		{"startup", func(inst *Instance) string {
+			return inst.resolveCodexDetectionCandidate("", nil)
+		}},
+	} {
+		t.Run(caller.name, func(t *testing.T) {
+			for _, probe := range []struct {
+				name string
+				err  error
+			}{
+				{"incomplete", errors.New("codex process probe: incomplete argv launcher identity")},
+				{"complete-empty", nil},
+			} {
+				t.Run(probe.name, func(t *testing.T) {
+					inst, codexHome := newUnboundCodexForBootstrap(t)
+					foreign := uniqueSID(t)
+					seedProjectRollout(t, codexHome, foreign, inst.ProjectPath)
+
+					calls := 0
+					restore := codexPaneProcessPIDs
+					t.Cleanup(func() { codexPaneProcessPIDs = restore })
+					codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+						calls++
+						return nil, probe.err
+					}
+					restorePaths := codexPaneOpenPaths
+					t.Cleanup(func() { codexPaneOpenPaths = restorePaths })
+					pathCalls := 0
+					codexPaneOpenPaths = func(*Instance) ([]string, error) {
+						if calls != 0 {
+							t.Fatal("empty process probe must not inspect thread files after probing")
+						}
+						pathCalls++
+						return nil, nil
+					}
+
+					want := ""
+					if probe.err == nil {
+						want = foreign
+					}
+					if got := caller.resolve(inst); got != want {
+						t.Fatalf("bootstrap candidate = %q, want %q", got, want)
+					}
+					if calls != 1 {
+						t.Fatalf("process probe calls = %d, want 1", calls)
+					}
+					if caller.name == "startup" && pathCalls != 0 {
+						t.Fatalf("startup descriptor reads = %d, want 0", pathCalls)
+					}
+					if caller.name == "status" && pathCalls == 0 {
+						t.Fatal("status must check current identity before its process probe")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestIssue2394_BootstrapBindsTheThreadTheLiveProcessOwns(t *testing.T) {
 	inst, codexHome := newUnboundCodexForBootstrap(t)
 	foreign, own := uniqueSID(t), uniqueSID(t)

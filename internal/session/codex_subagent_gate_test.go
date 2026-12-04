@@ -306,6 +306,8 @@ func seedCodexRolloutCwd(t *testing.T, codexHome, sid, threadSource, cwd string)
 
 func TestResolveCodexDetectionCandidateRejectsSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
+	// This control permits disk bootstrap only after a complete empty probe.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	userSID := uniqueSID(t)
 	subSID := uniqueSID(t)
 	seedCodexRolloutCwd(t, codexHome, userSID, "user", inst.ProjectPath)
@@ -354,6 +356,7 @@ func TestRejectedSubagentProbePreservesIncompleteResult(t *testing.T) {
 func TestUpdateCodexSession_DiskScan_PrefersUserOverSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	inst.lastCodexProbeAt = time.Now().Add(time.Hour) // This test isolates disk selection.
+	stubCodexPaneProcessPIDs(t, nil, nil) // Complete absence permits the disk branch.
 	if err := os.MkdirAll(inst.ProjectPath, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
 	}
@@ -379,6 +382,7 @@ func TestUpdateCodexSession_DiskScan_PrefersUserOverSubagent(t *testing.T) {
 func TestUpdateCodexSession_DiskScan_RejectsLoneSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	inst.lastCodexProbeAt = time.Now().Add(time.Hour) // This test isolates disk selection.
+	stubCodexPaneProcessPIDs(t, nil, nil) // Reach disk filtering rather than probe refusal.
 	if err := os.MkdirAll(inst.ProjectPath, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
 	}

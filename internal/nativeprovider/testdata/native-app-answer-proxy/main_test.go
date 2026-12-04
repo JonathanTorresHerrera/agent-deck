@@ -31,7 +31,7 @@ const deliveryID = "99999999-9999-4999-8999-999999999999"
 
 func fixture(t *testing.T) (*scenario, native.Request, native.Response) {
 	t.Helper()
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	binding := native.Binding{PersonID: owner, MachineID: machine, DeckSessionID: session}
 	source := native.Source{NativeRevision: revision, NativePatchSHA256: strings.Repeat("a", 64)}
 	options := []native.QuestionOption{{Label: "First", Description: "One"}, {Label: "Second", Description: "Two"}}
@@ -70,7 +70,7 @@ func answerFor(s *scenario, observe native.Request) native.Request {
 	r.Operation = "answer"
 	r.CommandID = commandID
 	r.DeliveryID = deliveryID
-	now := s.now()
+	now := s.now().UTC()
 	format := "2006-01-02T15:04:05.000Z"
 	r.Authority = &native.Authority{Epoch: epoch, VerifiedAt: now.Add(-time.Second).Format(format),
 		ExpiresAt: now.Add(time.Second).Format(format), CommandCreatedAt: now.Format(format), CommandExpiresAt: now.Add(time.Minute).Format(format)}
@@ -78,6 +78,36 @@ func answerFor(s *scenario, observe native.Request) native.Request {
 	ordinal := 2
 	r.OptionOrdinal = &ordinal
 	return r
+}
+
+func TestAnswerAuthorityUsesUTCForNonUTCFrozenClock(t *testing.T) {
+	for _, offset := range []int{-7 * 60 * 60, 5*60*60 + 30*60} {
+		t.Run(strconv.Itoa(offset), func(t *testing.T) {
+			s, observe, response := fixture(t)
+			s.prompt = response.Prompt
+			now := time.Date(2026, 12, 1, 12, 0, 0, 123000000, time.FixedZone("synthetic-local", offset))
+			s.now = func() time.Time { return now }
+			a := answerFor(s, observe)
+			for _, stamp := range []struct {
+				got  string
+				want time.Time
+			}{
+				{a.Authority.VerifiedAt, now.Add(-time.Second)},
+				{a.Authority.ExpiresAt, now.Add(time.Second)},
+				{a.Authority.CommandCreatedAt, now},
+				{a.Authority.CommandExpiresAt, now.Add(time.Minute)},
+			} {
+				parsed, err := time.Parse("2006-01-02T15:04:05.000Z", stamp.got)
+				if err != nil || !parsed.Equal(stamp.want) {
+					t.Fatal("authority timestamp changed instant")
+				}
+			}
+			if !native.AuthorityCurrent(*a.Authority, now) || native.AuthorityCurrent(*a.Authority, now.Add(2*time.Second)) {
+				t.Fatal("authority interval")
+			}
+			requestBytes(t, a)
+		})
+	}
 }
 
 func prepared(t *testing.T) (*scenario, native.Request, native.Request, native.Response) {
@@ -133,6 +163,9 @@ func TestOriginalReceiptRecoversAfterAuthorityExpiryWithoutAnotherAnswer(t *test
 		if !ok || deadline.After(s.end) {
 			t.Fatal("deadline widened")
 		}
+		if ctx.Err() != nil {
+			t.Fatal("forwarded recovery context expired")
+		}
 		return response, nil
 	}, func(digest string) error {
 		idle++
@@ -159,13 +192,29 @@ func TestForbiddenOrRepeatedActionsNeverReachNative(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			s, a, r, _ := prepared(t)
 			raw := requestBytes(t, a)
-			if operation != "answer" {
+			if operation == "stop" {
+				r = a
+				r.Operation = "stop"
+				r.OptionOrdinal = nil
+				r.Expected = &native.Expected{NativeThreadID: thread, LifecycleGeneration: generation}
+				confirmed := true
+				r.Confirmed = &confirmed
+				raw = requestBytes(t, r)
+				decoded, err := native.DecodeRequest(raw)
+				if err != nil || decoded.Operation != "stop" || decoded.Confirmed == nil || !*decoded.Confirmed || decoded.Expected == nil || *decoded.Expected != *r.Expected || decoded.Authority == nil || !native.AuthorityCurrent(*decoded.Authority, s.now()) {
+					t.Fatal("valid stop fixture")
+				}
+				if decoded.Binding != s.ready.Binding || decoded.Incarnation != s.ready.Incarnation || decoded.Epoch != s.ready.Epoch || s.fence(context.Background()) != nil {
+					t.Fatal("stop fixture parent join")
+				}
+			} else if operation != "answer" {
 				r.Operation = operation
 				r.CommandID = ""
 				r.DeliveryID = ""
 				r.RequestSHA256 = ""
 				raw, _ = json.Marshal(r)
 			}
+			beforeCounts, beforeConnections := s.counts, s.connections
 			called := false
 			_, _, err := s.exchange(context.Background(), raw, func(context.Context, native.Request, *native.Request) (native.Response, error) {
 				called = true
@@ -173,6 +222,9 @@ func TestForbiddenOrRepeatedActionsNeverReachNative(t *testing.T) {
 			}, nil)
 			if err == nil || called {
 				t.Fatal("forbidden dispatch")
+			}
+			if operation == "stop" && (!errors.Is(err, refused) || !s.failed || s.counts != beforeCounts || s.connections != beforeConnections+1) {
+				t.Fatal("valid stop did not reach scenario refusal")
 			}
 		})
 	}
@@ -352,6 +404,22 @@ func TestMetadataRejectsDuplicateUnknownMissingAndInvalidUnicode(t *testing.T) {
 			t.Fatal("malformed metadata accepted")
 		}
 	}
+	var namespace namespaceIdentity
+	if decodeMetadata([]byte(`{"device":"4","inode":"4026531834"}`), &namespace) != nil || namespace != (namespaceIdentity{"4", "4026531834"}) {
+		t.Fatal("valid string metadata")
+	}
+	for _, raw := range [][]byte{[]byte(`{"device":"\ud800","inode":"4026531834"}`), []byte(`{"device":"\udc00","inode":"4026531834"}`)} {
+		var typed namespaceIdentity
+		if json.Unmarshal(raw, &typed) != nil || typed.Device != "\ufffd" {
+			t.Fatal("invalid unicode must reach a typed string")
+		}
+		if _, err := native.Frame(raw); err == nil {
+			t.Fatal("invalid unicode framing accepted")
+		}
+		if decodeMetadata(raw, &namespace) == nil {
+			t.Fatal("invalid unicode string metadata accepted")
+		}
+	}
 }
 
 func TestPrivateRecordReadbackDetectsReplacementAndPending(t *testing.T) {
@@ -429,16 +497,28 @@ func TestSharedDeadlineCannotResetOrUseFloatParsing(t *testing.T) {
 func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	// This is a local synthetic native peer, not a Rust handler witness. The
 	// fixture nevertheless calls the real New/Exchange/socket/codec paths.
-	root := t.TempDir()
+	root, err := os.MkdirTemp("/tmp", "nap-")
+	if err != nil {
+		t.Fatal("short private socket directory")
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Error("synthetic socket directory cleanup")
+		}
+	})
 	if os.Chmod(root, 0700) != nil {
 		t.Fatal("root")
 	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(root, "app-native.sock"), Net: "unix"})
+	socketPath := filepath.Join(root, "app-native.sock")
+	if len(socketPath) > 107 {
+		t.Fatal("socket path bound")
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
 	if err != nil {
 		t.Fatal("listener")
 	}
 	defer listener.Close()
-	if os.Chmod(filepath.Join(root, "app-native.sock"), 0600) != nil {
+	if os.Chmod(socketPath, 0600) != nil {
 		t.Fatal("socket mode")
 	}
 	store, err := openStore(root)
@@ -447,14 +527,15 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	}
 	defer store.close(nil)
 	s, o, observed := fixture(t)
-	s.now = time.Now
+	zone := time.FixedZone("synthetic-local", 5*60*60+30*60)
+	s.now = func() time.Time { return time.Now().In(zone) }
 	s.end = time.Now().Add(5 * time.Second)
 	s.ready.PID = int32(os.Getpid())
 	identity, err := store.socket("app-native.sock")
 	if err != nil {
 		t.Fatal("socket identity")
 	}
-	proxy, err := native.New(native.Options{SocketPath: filepath.Join(root, "app-native.sock"), Directory: store.root, Socket: identity,
+	proxy, err := native.New(native.Options{SocketPath: socketPath, Directory: store.root, Socket: identity,
 		PeerPID: int32(os.Getpid()), PeerUID: uint32(os.Geteuid()), Binding: s.ready.Binding, Incarnation: instance, Epoch: epoch, Source: s.ready.Source, Timeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal("actual New")
@@ -544,7 +625,7 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 		}
 	}
 	a := answerFor(s, o)
-	a.Authority.ExpiresAt = s.now().Add(30 * time.Second).Format("2006-01-02T15:04:05.000Z")
+	a.Authority.ExpiresAt = s.now().Add(30 * time.Second).UTC().Format("2006-01-02T15:04:05.000Z")
 	frame, done, err := s.exchange(ctx, requestBytes(t, a), proxy.Exchange, nil)
 	if err != nil || done || frame != nil || !s.uncertain {
 		t.Fatal("actual lost acknowledgement")
@@ -588,6 +669,8 @@ func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
 	for _, field := range []string{"pid", "pairing", "source", "hash", "end", "limits", "namespace", "namespace-format"} {
 		t.Run(field, func(t *testing.T) {
 			changed := r
+			bindingRaw, admissionRaw := braw, araw
+			ownNamespace := namespace
 			switch field {
 			case "pid":
 				changed.PID++
@@ -604,10 +687,36 @@ func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
 			case "namespace":
 				changed.TimeNamespace.Inode = "4026531835"
 			case "namespace-format":
-				changed.TimeNamespace.Device = "04"
+				ownNamespace.Device = "04"
+				changedBinding, changedAdmission := b, a
+				changedBinding.TimeNamespace = ownNamespace
+				changedAdmission.TimeNamespace = ownNamespace
+				changed.TimeNamespace = ownNamespace
+				var err error
+				bindingRaw, err = json.Marshal(changedBinding)
+				if err != nil {
+					t.Fatal("namespace binding fixture")
+				}
+				changedAdmission.BindingSHA256 = digest(bindingRaw)
+				changed.BindingSHA256 = changedAdmission.BindingSHA256
+				admissionRaw, err = json.Marshal(changedAdmission)
+				if err != nil {
+					t.Fatal("namespace admission fixture")
+				}
+				if ownNamespace.valid() || changedBinding.TimeNamespace != ownNamespace || changedAdmission.TimeNamespace != ownNamespace || changed.TimeNamespace != ownNamespace || changedAdmission.BindingSHA256 != digest(bindingRaw) || changed.BindingSHA256 != digest(bindingRaw) {
+					t.Fatal("namespace format fixture must retain parent joins")
+				}
 			}
 			raw, _ := json.Marshal(changed)
-			if _, _, e := admit(braw, araw, raw, uint32(os.Geteuid()), now, shared, namespace); e == nil {
+			if field == "namespace-format" {
+				var typedBinding bindingRecord
+				var typedAdmission admission
+				var typedReady readiness
+				if decodeMetadata(bindingRaw, &typedBinding) != nil || decodeMetadata(admissionRaw, &typedAdmission) != nil || decodeMetadata(raw, &typedReady) != nil {
+					t.Fatal("namespace format fixture must reach admission")
+				}
+			}
+			if _, _, e := admit(bindingRaw, admissionRaw, raw, uint32(os.Geteuid()), now, shared, ownNamespace); e == nil {
 				t.Fatal("changed parent join admitted")
 			}
 		})
