@@ -14827,6 +14827,10 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		for _, fn := range postCommits {
 			fn()
 		}
+		// The Process line's result, and a probe still running, were taken
+		// against the record these edits changed (a title can select a
+		// conductor's config dir): drop both so the session is probed again.
+		h.invalidateProcessAccount(sessionID)
 
 		// Mirror the rename-path #697 race fix: queue title so a watcher
 		// reload can re-apply it after the load swap.
