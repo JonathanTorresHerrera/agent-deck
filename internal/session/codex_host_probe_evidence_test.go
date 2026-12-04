@@ -90,7 +90,7 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name, own, want                     string
 		listingError, ownError, daemonError bool
-		bound                              bool
+		bound                               bool
 	}{
 		{"daemon failure keeps own", "one", "own", false, false, true, false},
 		{"daemon failure with no own cannot bootstrap", "none", "none", false, false, true, false},
