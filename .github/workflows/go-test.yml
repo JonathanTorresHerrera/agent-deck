@@ -133,6 +133,16 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check edited regression formatting
+        if: matrix.shard.name == 'rest'
+        timeout-minutes: 1
+        run: |
+          unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
       - name: Build reviewed CLI artifact
         if: matrix.shard.name == 'cmd-a'
         run: |

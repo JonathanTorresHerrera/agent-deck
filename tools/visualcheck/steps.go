@@ -662,6 +662,12 @@ func stepFork(w *widthRun) error {
 // forkPreviewSettled keeps the existing size-specific client readiness checks
 // together with the displayed remote name captured by the fork golden.
 func forkPreviewSettled(pane string, width int) bool {
+	// The client can be waiting before the remote-name probe's early empty
+	// cache settles. Require the same exact name already in the golden,
+	// within stepFork's existing 30-second wait; never normalize it away.
+	if !strings.Contains(pane, "Name:    claude-waiting (fork)") {
+		return false
+	}
 	if width == 80 {
 		// The 24-line preview has no room to show the client's output.
 		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
