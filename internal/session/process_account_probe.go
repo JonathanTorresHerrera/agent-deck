@@ -59,6 +59,11 @@ const (
 	// backslashes). Claude on Linux reads it as a relative path, and which dir
 	// a Windows process makes of it cannot be told from here.
 	ProcessAccountWindowsFormConfigDir = "windows_form_config_dir"
+	// ProcessAccountNoExpectedDir: the dir agent-deck launches the session
+	// with, or the account dir behind its worker scratch, cleans to nothing
+	// (a config dir of only blanks), so there is no dir to hold the process
+	// to.
+	ProcessAccountNoExpectedDir = "no_expected_dir"
 	// ProcessAccountExpectedFromEnv (observers only, ObservedProcessAccount):
 	// the expected dir came from the observing process's own CLAUDE_CONFIG_DIR,
 	// directly or as the account dir behind a worker scratch, which says
@@ -387,7 +392,9 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 }
 
 // judge compares the config dir Claude really got with the expected one, for
-// the session with this id.
+// the session with this id. An empty expected account dir names no dir, so it
+// never proves a mismatch: the verdict is then unknown, unless the process
+// runs on exactly the dir agent-deck launched it with.
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
 	// trims nothing, so neither does this. It is only cleaned below.
@@ -413,11 +420,14 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		v.EffectiveConfigDir, v.EffectiveSource = filepath.Clean(value), ProcessAccountEffectiveFromEnv
 	case windows:
 		v.EffectiveConfigDir, v.EffectiveSource = "", ProcessAccountEffectiveWindowsDefault
-		if windowsDefaultClaudeDir.MatchString(filepath.ToSlash(expectedAccountDir)) {
+		switch {
+		case expectedAccountDir == "":
+			v.Reason = ProcessAccountNoExpectedDir
+		case windowsDefaultClaudeDir.MatchString(filepath.ToSlash(expectedAccountDir)):
 			v.Reason = ProcessAccountWindowsDefault
-			return
+		default:
+			v.Known = true
 		}
-		v.Known = true
 		return
 	default:
 		// Claude's own default. The home is this process's: the deck and the
@@ -437,9 +447,11 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
+	case expectedAccountDir == "":
+		v.Reason = ProcessAccountNoExpectedDir
 	default:
 		v.Known = true
-		v.Match = expectedAccountDir != "" && sameConfigDir(effectiveAccountDir, expectedAccountDir)
+		v.Match = sameConfigDir(effectiveAccountDir, expectedAccountDir)
 	}
 }
 

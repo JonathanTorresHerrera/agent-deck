@@ -123,7 +123,7 @@ var everyProcessAccountReason = []string{
 	ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
 	ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
 	ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
-	ProcessAccountWindowsFormConfigDir, ProcessAccountExpectedFromEnv,
+	ProcessAccountWindowsFormConfigDir, ProcessAccountNoExpectedDir, ProcessAccountExpectedFromEnv,
 }
 
 // unverifiedProcessAccountReasons are the reasons an observer flags: the
