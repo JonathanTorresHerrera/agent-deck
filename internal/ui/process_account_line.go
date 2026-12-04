@@ -62,20 +62,16 @@ const (
 
 // processAccountLine is the text and tone of the Process line for a verdict,
 // as session.ObservedProcessAccount leaves it; ok is false when the preview
-// shows no line for it. An unknown verdict shows only for the reasons that
-// concern the running process itself. The others (not running, not Claude,
-// nothing exported, no /proc, an expectation from the TUI's env, ...) mean
-// there was nothing to check.
+// shows no line for it. An unknown verdict shows only when
+// session.ProcessAccountUnverified says the running process could not be
+// verified, the sessions the account audit flags too. Any other unknown (not
+// running, not Claude, nothing exported, no /proc, an expectation from the
+// TUI's env, ...) means there was nothing to check.
 func processAccountLine(v session.ProcessAccountVerdict) (text string, tone processAccountTone, ok bool) {
 	v = session.ObservedProcessAccount(v)
 	if !v.Known {
-		switch v.Reason {
-		case session.ProcessAccountNoPane:
-			return "not verified (pane not readable)", processAccountToneDim, true
-		case session.ProcessAccountNoClaudeProcess:
-			return "not verified (no Claude process found)", processAccountToneDim, true
-		case session.ProcessAccountEnvironUnreadable:
-			return "not verified (process environment unreadable)", processAccountToneDim, true
+		if session.ProcessAccountUnverified(v) {
+			return processAccountUnverifiedText(v.Reason), processAccountToneDim, true
 		}
 		return "", processAccountToneNormal, false
 	}
@@ -94,9 +90,26 @@ func processAccountLine(v session.ProcessAccountVerdict) (text string, tone proc
 }
 
 // processAccountUnverifiedText is the Process line for a process the probe
-// could not verify. A stub for now.
+// could not verify, by the verdict's reason. A reason with no wording here
+// shows as itself, so one that session.ProcessAccountUnverified gains later
+// still shows.
 func processAccountUnverifiedText(reason string) string {
-	return ""
+	why := reason
+	switch reason {
+	case session.ProcessAccountNoPane:
+		why = "pane not readable"
+	case session.ProcessAccountNoClaudeProcess:
+		why = "no Claude process found"
+	case session.ProcessAccountEnvironUnreadable:
+		why = "process environment unreadable"
+	case session.ProcessAccountScratchSourceUnknown:
+		why = "worker scratch's account unknown"
+	case session.ProcessAccountWSLENVUntranslated:
+		why = "config dir passed to Windows untranslated"
+	case session.ProcessAccountWindowsFormConfigDir:
+		why = "config dir written the Windows way"
+	}
+	return "not verified (" + why + ")"
 }
 
 // processAccountName names one side of a verdict: its configured accounts, or
