@@ -5,11 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // The account check after a spawn with the real probe: a real tmux pane, its
@@ -20,6 +22,28 @@ import (
 // is claude, as Claude's own is, and it got the dir the wrapper set. The copy
 // shows Claude's input box and logs every key it is sent.
 
+// copyShellAsClaude copies the shell binary to dir/claude and returns its path.
+// It skips the test where there is no shell to copy or dir runs no binary.
+func copyShellAsClaude(t *testing.T, dir string) string {
+	t.Helper()
+	shell, err := filepath.EvalSymlinks("/bin/sh")
+	if err != nil {
+		t.Skipf("no shell binary to copy: %v", err)
+	}
+	data, err := os.ReadFile(shell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeBin := filepath.Join(dir, "claude")
+	if err := os.WriteFile(claudeBin, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command(claudeBin, "-c", "exit 0").Run(); err != nil {
+		t.Skipf("cannot run a binary from %s: %v", dir, err)
+	}
+	return claudeBin
+}
+
 // realProbeFixture installs that stand-in for an unstarted session on the work
 // account (processAccountSpawnFixture). It returns the session, both dirs, the
 // copy and its key log.
@@ -28,23 +52,9 @@ func realProbeFixture(t *testing.T) (inst *Instance, work, personal, claudeBin, 
 	if !procFSReadable() {
 		t.Skip("the probe reads /proc")
 	}
-	shell, err := filepath.EvalSymlinks("/bin/sh")
-	if err != nil {
-		t.Skipf("no shell binary to copy: %v", err)
-	}
 	inst, work, personal = processAccountSpawnFixture(t, "")
-	data, err := os.ReadFile(shell)
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	claudeBin = filepath.Join(dir, "claude")
-	if err := os.WriteFile(claudeBin, data, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := exec.Command(claudeBin, "-c", "exit 0").Run(); err != nil {
-		t.Skipf("cannot run a binary from %s: %v", dir, err)
-	}
+	claudeBin = copyShellAsClaude(t, dir)
 	var lines string
 	lines, keyLog = inputBoxKeyLog(t, dir)
 	screen := filepath.Join(dir, "screen.sh")
@@ -116,4 +126,52 @@ func TestProcessAccountRealProbe_StartWithMessageTypesNothing(t *testing.T) {
 		t.Fatalf("SendKeysAndEnter: %v", err)
 	}
 	assertKeysArrive(t, func() string { data, _ := os.ReadFile(keyLog); return string(data) }, "control\r")
+}
+
+// The probe reads the session's Claude pane alone: the first pane of its first
+// window, the pane agent-deck types into. A Claude that a person starts in
+// another window of the session, here on another account, is not the
+// session's, even where it is nearer the top of the session's process tree.
+func TestProcessAccountRealProbe_ReadsOnlyTheSessionsClaudePane(t *testing.T) {
+	if !procFSReadable() {
+		t.Skip("the probe reads /proc")
+	}
+	claudeBin := copyShellAsClaude(t, t.TempDir())
+	// The session's own Claude runs one level down in its pane, on the dir
+	// agent-deck launched it with.
+	inst, work, personal := processAccountSpawnFixture(t, "#!/bin/sh\n"+shellQuoteForTest(claudeBin)+" -c 'sleep 60; :'\nexit 0\n")
+	if err := inst.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if v := inst.ProcessAccount(); v == nil || !v.Known || !v.Match || v.EffectiveConfigDir != work {
+		t.Fatalf("ProcessAccount() = %+v; want a match on %s", v, work)
+	}
+
+	// Another Claude, on personal, is a second window's own process.
+	out, err := tmux.Exec(inst.TmuxSocketName, "new-window", "-d", "-P", "-F", "#{pane_pid}", "-t", inst.GetTmuxSession().Name+":",
+		"env", "CLAUDE_CONFIG_DIR="+personal, claudeBin, "-c", "sleep 60; :").Output()
+	if err != nil {
+		t.Fatalf("tmux new-window: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("tmux new-window printed %q: %v", out, err)
+	}
+	want, err := filepath.EvalSymlinks(claudeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if exe == want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the second window's process %d runs %q, not the copy", pid, exe)
+		}
+	}
+
+	if v := ProbeProcessAccount(inst, processAccountSpawnWait); !v.Known || !v.Match || v.EffectiveConfigDir != work {
+		t.Fatalf("ProbeProcessAccount() = %+v; want the session's own Claude, a match on %s, not the one on %s", v, work, personal)
+	}
 }
