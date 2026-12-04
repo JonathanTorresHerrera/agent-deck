@@ -38,9 +38,28 @@ func TestPatch53_CodexPIDCheckFromProc(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = codex.Process.Kill(); _, _ = codex.Process.Wait() }()
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(codex.Process.Pid) + "/cmdline")
-	if err != nil || !bytes.Equal(raw, []byte("codex\x0030\x00")) {
-		t.Fatal("controlled executable argv missing from owned child /proc record")
+	// Start is not the exact procfs witness required below. Bound readiness
+	// for an empty command record only; a read
+	// error or any nonempty wrong argv is an immediate failure. The actual
+	// classifier and its exact executable-identity assertion remain unchanged.
+	cmdline := "/proc/" + strconv.Itoa(codex.Process.Pid) + "/cmdline"
+	readyBy := time.Now().Add(time.Second)
+	emptyReads := 0
+	for {
+		raw, err := os.ReadFile(cmdline)
+		observedAt := time.Now() // The checked deadline does not interrupt a kernel read.
+		if err == nil && bytes.Equal(raw, []byte("codex\x0030\x00")) && observedAt.Before(readyBy) {
+			if emptyReads != 0 {
+				t.Logf("controlled argv readiness: empty observations=%d", emptyReads)
+			}
+			break
+		}
+		if err != nil || len(raw) != 0 || !observedAt.Before(readyBy) {
+			// Return finite diagnostic shape only, never arbitrary process argv.
+			t.Fatalf("controlled executable argv missing from owned child /proc record: readError=%t bytes=%d emptyObservations=%d", err != nil, len(raw), emptyReads)
+		}
+		emptyReads++
+		time.Sleep(10 * time.Millisecond)
 	}
 	if ok, err := isLikelyCodexProcessPID(codex.Process.Pid); err != nil || !ok {
 		t.Fatalf("executable-position Codex child: ok=%v err=%v", ok, err)
