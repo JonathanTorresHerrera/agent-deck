@@ -111,7 +111,7 @@ func TestProcessAccountRealProbe_StartWithMessageTypesNothing(t *testing.T) {
 
 	err := inst.StartWithMessage(marker)
 
-	if typed := readKeyLog(t, keyLog); strings.Contains(typed, marker) {
+	if typed := readKeyLog(t, inst, keyLog); strings.Contains(typed, marker) {
 		t.Errorf("the message was typed into the session: %q", typed)
 	}
 	requireProcessAccountMismatch(t, err, inst, work, personal)
