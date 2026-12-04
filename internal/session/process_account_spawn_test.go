@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -48,17 +49,7 @@ func processAccountSpawnFixture(t *testing.T, standIn string) (inst *Instance, w
 	skipIfNoTmuxBinary(t)
 	home, work, personal := probeAccountsFixture(t, "")
 	t.Setenv("AGENTDECK_ACCOUNT", "")
-	var keep []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.HasPrefix(dir, home) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "claude")); err == nil {
-			continue
-		}
-		keep = append(keep, dir)
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	testutil.SetPathWithoutClaude(t, home)
 	localBin := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(localBin, 0o755); err != nil {
 		t.Fatal(err)

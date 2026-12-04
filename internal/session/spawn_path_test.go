@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -463,17 +464,7 @@ func TestSpawnPath_FakeClaudeOnlyInLocalBin(t *testing.T) {
 	// PATH keeps only what tmux/bash/sh need: ~/.local/bin is deliberately
 	// not on it, and neither is any host directory that happens to hold a
 	// real claude.
-	var keep []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.HasPrefix(dir, home) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "claude")); err == nil {
-			continue
-		}
-		keep = append(keep, dir)
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	testutil.SetPathWithoutClaude(t, home)
 	t.Setenv("AGENTDECK_ACCOUNT", "")
 
 	localBin := filepath.Join(home, ".local", "bin")

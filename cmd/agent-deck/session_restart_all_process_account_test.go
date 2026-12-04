@@ -15,6 +15,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 )
 
 // The restart helper process of runRestartAllHelper reads which handler to
@@ -74,17 +75,7 @@ func restartAllAccountFixture(t *testing.T) string {
 	}
 	session.ClearUserConfigCache()
 	t.Cleanup(session.ClearUserConfigCache)
-	var keep []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.HasPrefix(dir, home) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "claude")); err == nil {
-			continue
-		}
-		keep = append(keep, dir)
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	testutil.SetPathWithoutClaude(t, home)
 	// In ~/.local/bin, which the spawn adds to PATH.
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatal(err)
