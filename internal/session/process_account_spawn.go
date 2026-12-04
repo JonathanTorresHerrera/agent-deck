@@ -167,7 +167,7 @@ func (i *Instance) checkProcessAccountAfterSpawn() error {
 	sessionLog.Warn("process_account_mismatch", slog.String("instance_id", i.ID), slog.String("detail", detail))
 	_ = WriteSessionIDLifecycleEvent(SessionIDLifecycleEvent{
 		InstanceID: i.ID,
-		Tool:       i.Tool,
+		Tool:       i.GetToolThreadSafe(),
 		Action:     "process_account_mismatch",
 		Source:     "process_account_probe",
 		Reason:     detail,

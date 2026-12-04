@@ -86,14 +86,15 @@ func TestProcessAccountProbe_ReadsTheSessionOnlyWhereItMay(t *testing.T) {
 	requireLiveMatch(t, ProbeProcessAccount(inst, 5*time.Second), work)
 	title, command := inst.Title, inst.Command
 
-	// The TUI's shape: its UI goroutine owns the session and edits it while
-	// the probe looks at the process on another goroutine. SetField writes the
-	// tool and the command without the session's lock; the account and the
-	// title are written under it.
+	// The TUI's shape: its UI goroutine owns the session. It prepares the
+	// probe, then edits the session while Observe looks at the process on
+	// another goroutine. SetField writes the tool and the command without the
+	// session's lock; the account and the title are written under it.
 	t.Run("observe_while_the_owner_edits", func(t *testing.T) {
 		for round := 0; round < 3; round++ {
 			observed := make(chan ProcessAccountVerdict, 1)
-			go func() { observed <- ProbeProcessAccount(inst, 0) }()
+			p := PrepareProcessAccountProbe(inst)
+			go func() { observed <- p.Observe(0) }()
 			var v ProcessAccountVerdict
 			for waiting := true; waiting; {
 				for _, edit := range [][2]string{{FieldTool, "claude"}, {FieldCommand, command}} {

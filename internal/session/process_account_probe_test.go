@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // ProbeProcessAccount answers one question: which Claude config dir did the
@@ -46,8 +48,8 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
 	})
 	processAccountProcFS = func() bool { return true }
-	processAccountSessionAlive = func(*Instance) bool { return ft.alive }
-	processAccountPaneTree = func(*Instance) ([]int, error) {
+	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
+	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")
