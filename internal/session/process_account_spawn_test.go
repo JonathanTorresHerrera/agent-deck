@@ -78,6 +78,43 @@ func processAccountSpawnFixture(t *testing.T, standIn string) (inst *Instance, w
 
 const standInThatStaysUp = "#!/bin/sh\nexec sleep 60\n"
 
+// inputBoxKeyLog writes Claude's input box to dir and returns shell lines that
+// show it and then log every byte the pane is sent to keyLog. It is the screen
+// agent-deck waits for before it types a message, so a message it types
+// reaches the log. The last line keeps the shell from exec'ing the logger.
+func inputBoxKeyLog(t *testing.T, dir string) (lines, keyLog string) {
+	t.Helper()
+	screen := filepath.Join(dir, "screen")
+	keyLog = filepath.Join(dir, "keys")
+	if err := os.WriteFile(screen, []byte(claudeInputBoxText()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines = "printf '\\033[H\\033[2J'\ncat " + shellQuoteForTest(screen) + "\nstty raw -echo\ncat > " + shellQuoteForTest(keyLog) + "\nexit 0\n"
+	return lines, keyLog
+}
+
+// readKeyLog waits for the stand-in to start logging keys, then returns what
+// the pane was sent.
+func readKeyLog(t *testing.T, keyLog string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(keyLog); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in never started logging keys")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // for bytes sent just before the call
+	data, err := os.ReadFile(keyLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
 // processAccountEvents returns the lifecycle events that record a process
 // account mismatch for the session id.
 func processAccountEvents(t *testing.T, id string) []SessionIDLifecycleEvent {
@@ -167,7 +204,9 @@ func TestProcessAccountSpawn_AnUnknownVerdictIsNotAMismatch(t *testing.T) {
 
 // StartWithMessage probes before it types: on a mismatch it returns the error
 // and types nothing, and the process keeps running. With no message there is
-// nothing to hold back, so it succeeds and only records the mismatch.
+// nothing to hold back, so it succeeds and only records the mismatch. The
+// stand-in shows Claude's input box, so without the check the message would
+// be typed into it.
 func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(t *testing.T) {
 	const marker = "pm-probe-message-7f3a"
 	for _, tc := range []struct {
@@ -178,12 +217,15 @@ func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(
 		{"without a message", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			typed := filepath.Join(t.TempDir(), "typed")
-			inst, work, personal := processAccountSpawnFixture(t, "#!/bin/sh\nexec cat > '"+typed+"'\n")
+			lines, keyLog := inputBoxKeyLog(t, t.TempDir())
+			inst, work, personal := processAccountSpawnFixture(t, "#!/bin/sh\n"+lines)
 			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
 
 			err := inst.StartWithMessage(tc.message)
 
+			if typed := readKeyLog(t, keyLog); strings.Contains(typed, marker) {
+				t.Errorf("the message was typed into the session: %q", typed)
+			}
 			if tc.message == "" {
 				if err != nil {
 					t.Fatalf("StartWithMessage(\"\") = %v; with no message a mismatch is only recorded", err)
@@ -199,9 +241,6 @@ func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(
 				t.Fatalf("lifecycle events = %d; want 1", n)
 			}
 			requireStableLivePane(t, inst, time.Second)
-			if data, _ := os.ReadFile(typed); strings.Contains(string(data), marker) {
-				t.Fatalf("the message was typed into the session: %q", data)
-			}
 		})
 	}
 }
