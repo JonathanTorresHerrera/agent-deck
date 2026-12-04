@@ -60,12 +60,25 @@ const (
 	processAccountToneDim
 )
 
-// processAccountLine is the text and tone of the Process line for a verdict;
-// ok is false when the preview shows no line for it. An unknown verdict shows
-// only for the reasons that concern the running process itself. The others
-// (not running, not Claude, nothing exported, no /proc, ...) mean there was
+// processAccountDowngrade turns a comparison whose expectation came from
+// CLAUDE_CONFIG_DIR in the TUI's own environment into an unknown verdict, as
+// the account audit does: that variable says nothing about what the process
+// that started the session exported. Any other verdict is returned unchanged.
+func processAccountDowngrade(v session.ProcessAccountVerdict) session.ProcessAccountVerdict {
+	if v.Known && v.ExpectedSource == "env" {
+		v.Known, v.Match, v.Reason = false, false, session.ProcessAccountExpectedFromEnv
+	}
+	return v
+}
+
+// processAccountLine is the text and tone of the Process line for a verdict,
+// after processAccountDowngrade; ok is false when the preview shows no line
+// for it. An unknown verdict shows only for the reasons that concern the
+// running process itself. The others (not running, not Claude, nothing
+// exported, no /proc, an expectation from the TUI's env, ...) mean there was
 // nothing to check.
 func processAccountLine(v session.ProcessAccountVerdict) (text string, tone processAccountTone, ok bool) {
+	v = processAccountDowngrade(v)
 	if !v.Known {
 		switch v.Reason {
 		case session.ProcessAccountNoPane:
@@ -81,19 +94,24 @@ func processAccountLine(v session.ProcessAccountVerdict) (text string, tone proc
 	if v.Match {
 		return effective + " · verified", processAccountToneNormal, true
 	}
-	return "runs on " + effective + ", recorded " + processAccountName(v.ExpectedAccounts, v.ExpectedConfigDir),
+	runs := "runs on " + effective
+	if v.EffectiveConfigDir == "" {
+		// No config dir reached the process. What it uses instead, such as
+		// a value from the Windows side, is not seen: say only what was.
+		runs = "runs with no config dir passed"
+	}
+	return runs + ", recorded " + processAccountName(v.ExpectedAccounts, v.ExpectedConfigDir),
 		processAccountToneWarn, true
 }
 
 // processAccountName names one side of a verdict: its configured accounts, or
-// else the base name of its config dir. An empty dir is the Windows default a
-// Windows Claude falls back to when no CLAUDE_CONFIG_DIR reached it.
+// else the base name of its config dir.
 func processAccountName(accounts []string, dir string) string {
 	switch {
 	case len(accounts) > 0:
 		return strings.Join(accounts, ", ")
 	case dir == "":
-		return "Windows default"
+		return "no config dir"
 	}
 	return filepath.Base(dir)
 }
