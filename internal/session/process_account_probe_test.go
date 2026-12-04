@@ -681,6 +681,22 @@ func TestClassifyClaudeProcess(t *testing.T) {
 		{[]string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, "/usr/bin/node", true, false},
 		{[]string{"node", "--max-old-space-size=8192", "/home/u/.local/bin/claude"}, "", true, false},
 		{[]string{"node", "/srv/app/server.js"}, "", false, false},
+		// The value of a node or bun option that takes one is never the
+		// script, however it is named.
+		{[]string{"node", "--require", "/opt/bin/claude", "/opt/wrapper.js"}, "", false, false},
+		{[]string{"node", "-r", "/home/u/.local/bin/claude", "/srv/app/server.js"}, "", false, false},
+		{[]string{"node", "--import", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"node", "--loader", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"node", "--experimental-loader", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"bun", "--preload", "/home/u/.bun/bin/claude", "/srv/app/main.ts"}, "", false, false},
+		{[]string{"bun", "--cwd", "/home/u/src/claude", "run", "x.ts"}, "", false, false},
+		// So the script after such an option is the one that counts.
+		{[]string{"node", "-r", "/opt/hook.js", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, "", true, false},
+		{[]string{"node", "--require", "/opt/hook.js", "/home/u/.local/bin/claude"}, "", true, false},
+		{[]string{"bun", "--cwd", "/home/u/src", "/home/u/.bun/bin/claude"}, "", true, false},
+		// An option written with = carries its own value.
+		{[]string{"node", "--require=/opt/hook.js", "/home/u/.local/bin/claude"}, "", true, false},
+		{[]string{"node", "--require=/opt/bin/claude", "/opt/wrapper.js"}, "", false, false},
 		{[]string{"claude-dbx"}, "", false, false},
 		{nil, "", false, false},
 	}
