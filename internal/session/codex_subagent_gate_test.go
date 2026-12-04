@@ -356,7 +356,8 @@ func TestRejectedSubagentProbePreservesIncompleteResult(t *testing.T) {
 func TestUpdateCodexSession_DiskScan_PrefersUserOverSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	inst.lastCodexProbeAt = time.Now().Add(time.Hour) // This test isolates disk selection.
-	stubCodexPaneProcessPIDs(t, nil, nil) // Complete absence permits the disk branch.
+	// Complete absence permits the disk branch.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	if err := os.MkdirAll(inst.ProjectPath, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
 	}
@@ -382,7 +383,8 @@ func TestUpdateCodexSession_DiskScan_PrefersUserOverSubagent(t *testing.T) {
 func TestUpdateCodexSession_DiskScan_RejectsLoneSubagent(t *testing.T) {
 	inst, codexHome := newCodexGateInstance(t)
 	inst.lastCodexProbeAt = time.Now().Add(time.Hour) // This test isolates disk selection.
-	stubCodexPaneProcessPIDs(t, nil, nil) // Reach disk filtering rather than probe refusal.
+	// Reach disk filtering rather than probe refusal.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	if err := os.MkdirAll(inst.ProjectPath, 0o755); err != nil {
 		t.Fatalf("mkdir project: %v", err)
 	}
