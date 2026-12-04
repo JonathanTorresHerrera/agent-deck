@@ -84,6 +84,13 @@ func envWith(configDir string) *processClaudeEnv {
 	return &processClaudeEnv{ConfigDir: configDir, ConfigDirSet: true}
 }
 
+// environOf is what the probe keeps of an environment of these KEY=value
+// entries, read as parseClaudeEnviron reads /proc/<pid>/environ.
+func environOf(entries ...string) *processClaudeEnv {
+	env := parseClaudeEnviron([]byte(strings.Join(entries, "\x00") + "\x00"))
+	return &env
+}
+
 // probeAccountsFixture configures two accounts with their own Claude config
 // dirs, "work" and "personal", followed by any extra config.toml text.
 func probeAccountsFixture(t *testing.T, extra string) (home, work, personal string) {
@@ -145,7 +152,7 @@ func TestProbeProcessAccount_UnsetConfigDirIsTheDefaultHome(t *testing.T) {
 	t.Run("an explicit account elsewhere is a mismatch", func(t *testing.T) {
 		home, _, _ := probeAccountsFixture(t, "")
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-			101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+			101: {argv: []string{"claude"}, env: environOf("HOME=" + home)},
 		}})
 		v := ProbeProcessAccount(probeInstance(home, "work"), 0)
 		if !v.Known || v.Match || v.EffectiveSource != ProcessAccountEffectiveDefault || v.EffectiveConfigDir != filepath.Join(home, ".claude") {
@@ -160,12 +167,70 @@ func TestProbeProcessAccount_UnsetConfigDirIsTheDefaultHome(t *testing.T) {
 		}
 		writeConductorConfig(t, home, fmt.Sprintf("[profiles.work.claude]\nconfig_dir = %q\n", dflt))
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-			101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+			101: {argv: []string{"claude"}, env: environOf("HOME=" + home)},
 		}})
 		if v := ProbeProcessAccount(probeInstance(home, "work"), 0); !v.Known || !v.Match {
 			t.Fatalf("verdict = %+v; want a known match", v)
 		}
 	})
+}
+
+// Claude's default dir is ~/.claude under the HOME in Claude's own
+// environment, which need not be the deck's: a wrapper or another user can
+// start Claude with another one. Without a HOME there, or with a relative one,
+// which dir that is cannot be told from here, and the verdict is unknown.
+func TestProbeProcessAccount_DefaultDirIsUnderClaudesOwnHome(t *testing.T) {
+	home := setupConductorTest(t) // the deck's HOME
+	other := t.TempDir()          // the HOME Claude was started with
+	deckDefault, otherDefault := filepath.Join(home, ".claude"), filepath.Join(other, ".claude")
+	for _, dir := range []string{deckDefault, otherDefault} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConductorConfig(t, home, fmt.Sprintf("[profiles.work.claude]\nconfig_dir = %q\n\n[profiles.alt.claude]\nconfig_dir = %q\n", deckDefault, otherDefault))
+	probe := func(t *testing.T, account string, env *processClaudeEnv) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, env: env},
+		}})
+		return ProbeProcessAccount(probeInstance(home, account), 0)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		account string
+		env     *processClaudeEnv
+		match   bool
+	}{
+		{"another HOME: the default dir under it matches", "alt", environOf("HOME=" + other), true},
+		{"another HOME: the deck's own default dir is a mismatch", "work", environOf("HOME=" + other), false},
+		{"the first of a repeated HOME", "alt", environOf("HOME="+other, "HOME="+home), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := probe(t, tc.account, tc.env)
+			if !v.Known || v.Match != tc.match || v.EffectiveSource != ProcessAccountEffectiveDefault || v.EffectiveConfigDir != otherDefault {
+				t.Fatalf("verdict = %+v; want known, match %v, on %s: the default dir under Claude's own HOME, not the deck's", v, tc.match, otherDefault)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  *processClaudeEnv
+	}{
+		{"no HOME", environOf("PATH=/usr/bin")},
+		{"an empty HOME", environOf("HOME=")},
+		{"a relative HOME", environOf("HOME=u")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The deck's own default dir is the expected one, so only reading the
+			// deck's HOME for Claude's would make this a match.
+			if v := probe(t, "work", tc.env); v.Known || v.Reason != ProcessAccountNoHome {
+				t.Fatalf("verdict = %+v; want unknown (%s): Claude's default dir is under its own HOME, and that names no dir here", v, ProcessAccountNoHome)
+			}
+		})
+	}
 }
 
 // A Windows claude.exe started from WSL sees CLAUDE_CONFIG_DIR only when
@@ -797,14 +862,19 @@ func TestWSLENVPasses(t *testing.T) {
 	}
 }
 
-// The environ reader keeps the two variables the probe needs and nothing else.
+// The environ reader keeps the variables the probe needs, CLAUDE_CONFIG_DIR,
+// WSLENV and HOME (Claude's default dir is under it), and nothing else.
 func TestParseClaudeEnvironKeepsOnlyTheConfigVariables(t *testing.T) {
 	env := parseClaudeEnviron([]byte("HOME=/home/u\x00API_TOKEN=s3cr3t-value\x00CLAUDE_CONFIG_DIR=/cfg/work\x00WSLENV=CLAUDE_CONFIG_DIR/p\x00"))
 	if env.ConfigDir != "/cfg/work" || !env.ConfigDirSet || env.WSLENV != "CLAUDE_CONFIG_DIR/p" {
 		t.Fatalf("parsed = %+v", env)
 	}
-	if s := fmt.Sprintf("%+v", env); strings.Contains(s, "s3cr3t") || strings.Contains(s, "/home/u") {
+	s := fmt.Sprintf("%+v", env)
+	if strings.Contains(s, "s3cr3t") {
 		t.Fatalf("parsed = %s; it kept a variable the probe does not need", s)
+	}
+	if !strings.Contains(s, "/home/u") {
+		t.Fatalf("parsed = %s; it dropped HOME, which Claude's default dir is under", s)
 	}
 	if unset := parseClaudeEnviron([]byte("HOME=/home/u\x00")); unset.ConfigDirSet {
 		t.Fatalf("parsed = %+v; CLAUDE_CONFIG_DIR was not set", unset)
