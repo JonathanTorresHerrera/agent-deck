@@ -126,13 +126,15 @@ func (i *Instance) ProcessAccount() *ProcessAccountVerdict {
 
 // ProcessAccountMismatch returns a *ProcessAccountMismatchError when the check
 // after the last spawn found the process running on another account, and nil
-// otherwise: no check, a match, or a verdict that could not compare.
+// otherwise: no check, a match, or a verdict that could not compare. Any
+// goroutine may call it, but not with the session's lock (mu) held: it reads
+// the title and the account under that lock.
 func (i *Instance) ProcessAccountMismatch() error {
 	v := i.processAccount.Load()
 	if v == nil || !v.Mismatch() {
 		return nil
 	}
-	return &ProcessAccountMismatchError{SessionID: i.ID, Title: i.Title, Account: i.Account, Verdict: *v}
+	return &ProcessAccountMismatchError{SessionID: i.ID, Title: i.GetTitleThreadSafe(), Account: i.GetAccountThreadSafe(), Verdict: *v}
 }
 
 // checkProcessAccountIfSpawned runs body, a start or restart body, and checks
