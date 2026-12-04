@@ -608,6 +608,41 @@ func TestProbeProcessAccount_AnEmptyExpectationIsUnknown(t *testing.T) {
 			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
 		}
 	})
+	// The case a blank config_dir really produces: the spawn exports the blanks
+	// and Claude got exactly them. They name no dir, so they match nothing,
+	// not even the expectation they came from.
+	t.Run("a Claude that got the blanks", func(t *testing.T) {
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith("   ")},
+		}})
+		v := ProbeProcessAccount(probeInstance(home, "blank"), 0)
+		if v.ExpectedConfigDir != "" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
+			t.Fatalf("verdict = %+v; the case needs a process that got CLAUDE_CONFIG_DIR and an expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, neither a match nor a mismatch against no dir", v)
+		}
+	})
+	// "." and "./" clean to ".", the dir Claude was started in. A blank launch
+	// dir names no dir, so they are no match for it, although "" and "."
+	// resolve to the same "." through symlinks.
+	for _, c := range []struct{ name, got string }{
+		{"a Claude that got a dot", "."},
+		{"a Claude that got a dot and a slash", "./"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+				101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(c.got)},
+			}})
+			v := ProbeProcessAccount(probeInstance(home, "blank"), 0)
+			if v.ExpectedSource != "account" || v.ExpectedConfigDir != "" || v.EffectiveSource != ProcessAccountEffectiveFromEnv || v.EffectiveConfigDir != "." {
+				t.Fatalf("verdict = %+v; the case needs a process outside any scratch that got %q, and an expectation that cleans to nothing", v, c.got)
+			}
+			if v.Known || v.Match || v.Reason != ProcessAccountNoExpectedDir {
+				t.Fatalf("verdict = %+v; want unknown with reason %q, never a match against no dir", v, ProcessAccountNoExpectedDir)
+			}
+		})
+	}
 }
 
 func TestClassifyClaudeProcess(t *testing.T) {

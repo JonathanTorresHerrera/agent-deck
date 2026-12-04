@@ -443,7 +443,7 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 	effectiveAccountDir, sourceKnown := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
-	case sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
+	case v.ExpectedConfigDir != "" && sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
