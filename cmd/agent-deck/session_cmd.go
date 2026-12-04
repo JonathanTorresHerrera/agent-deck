@@ -1001,7 +1001,7 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 	// session's restart (same reasoning as handleSessionStop).
 	restarted := make([]string, 0, len(active))
 
-	sweep := session.NewBootSweep()
+	sweep := newRestartAllSweep()
 	sweepResult := sweep.Run(active, func(inst *session.Instance) error {
 		result := map[string]interface{}{
 			"id":    inst.ID,

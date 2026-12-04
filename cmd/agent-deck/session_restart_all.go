@@ -2,6 +2,10 @@ package main
 
 import "github.com/asheshgoplani/agent-deck/internal/session"
 
+// newRestartAllSweep builds the sweep that restartAllSessions runs its
+// restarts through. A var so tests can see which boots the sweep judges.
+var newRestartAllSweep = session.NewBootSweep
+
 func restartAllSessionRecords(results map[string]map[string]interface{}, attempts []session.BootAttempt) []map[string]interface{} {
 	ordered := make([]map[string]interface{}, 0, len(attempts))
 	for _, attempt := range attempts {

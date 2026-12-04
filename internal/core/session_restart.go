@@ -131,6 +131,10 @@ func (deps Deps) sessionRestartOnce(ctx context.Context, in SessionRestartIn) (S
 	return out, nil
 }
 
+// newRestartAllSweep builds the sweep that restart --all runs its restarts
+// through. A var so tests can see which boots the sweep judges.
+var newRestartAllSweep = session.NewBootSweep
+
 // restartAll restarts every active session through session.BootSweep, which
 // paces boots, skips auth-held sessions and trips on repeated auth deaths.
 func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*RestartAllOut, error) {
@@ -146,7 +150,7 @@ func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*Res
 
 	rows := make(map[string]*RestartRow, len(active))
 	restarted := make([]string, 0, len(active))
-	sweep := session.NewBootSweep().Run(active, func(inst *session.Instance) error {
+	sweep := newRestartAllSweep().Run(active, func(inst *session.Instance) error {
 		row := &RestartRow{ID: inst.ID, Title: inst.Title}
 		rows[inst.ID] = row
 		fail := func(msg string, err error) error {
