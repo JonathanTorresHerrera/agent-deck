@@ -40,6 +40,10 @@ func runTestMain(m *testing.M) int {
 			fmt.Fprintf(os.Stderr, "prepare CLI fixture: %v\n", err)
 			return 1
 		}
+		if err := prepareCodexFixtureBinary(); err != nil {
+			fmt.Fprintf(os.Stderr, "prepare native Codex fixture: %v\n", err)
+			return 1
+		}
 		// Isolate HOME+XDG so agent-deck path resolution lands in a temp dir,
 		// never the real ~/.agent-deck (2026-06-04 data-loss incident, S5).
 		// Must run before anything resolves a path. See internal/testutil/homeenv.go.

@@ -54,13 +54,16 @@ jobs:
           go-version-file: go.mod
 
       - name: Run TestPerf_ suite
+        shell: bash
         env:
           PERF_BUDGET_MULTIPLIER: '2.0'
         # ./... so any TestPerf_* added in any package is exercised — the
         # path filter triggers on **/*_perf_test.go and the mandate covers
         # the whole module, so the test invocation must match.
+        # Run one package binary at a time so budget samples do not compete
+        # with other packages. Explicit bash propagates failures through tee.
         run: |
-          go test -run '^TestPerf_' -race -v -count=1 -timeout 120s \
+          go test -p 1 -run '^TestPerf_' -race -v -count=1 -timeout 120s \
             ./... \
             | tee perf-medians.txt
 

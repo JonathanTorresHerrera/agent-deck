@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,17 +150,47 @@ func TestCodexArrivalLoopTakesTurnAdvanceAsSubmission(t *testing.T) {
 	}
 }
 
-// codexFixtureCommand uses an actual native executable under the owned Codex
-// basename. exec -a alone leaves macOS ps comm pointing at the shell. Copying
-// the system sleeper avoids that mismatch without launching Codex, building a
-// helper, or making a shell eligible for production ownership.
+// Prepared before TestMain isolates HOME/XDG. The immutable native bytes are
+// copied into each test's owned bin/codex, retaining its real executable identity.
+var codexFixtureBinary []byte
+
+func prepareCodexFixtureBinary() (err error) {
+	dir, err := os.MkdirTemp("", "agent-deck-codex-fixture-*")
+	if err != nil {
+		return fmt.Errorf("create native fixture directory: %w", err)
+	}
+	defer func() {
+		if cleanupErr := os.RemoveAll(dir); cleanupErr != nil && err == nil {
+			err = fmt.Errorf("remove native fixture directory: %w", cleanupErr)
+		}
+	}()
+	path := filepath.Join(dir, "codex")
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-o", path, "./testdata/codex-owner")
+	build.WaitDelay = 5 * time.Second
+	if out, buildErr := build.CombinedOutput(); buildErr != nil {
+		return fmt.Errorf("build native fixture: %w\n%s", buildErr, out)
+	}
+	codexFixtureBinary, err = os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read native fixture: %w", err)
+	}
+	if len(codexFixtureBinary) == 0 {
+		return fmt.Errorf("native fixture executable is empty")
+	}
+	return nil
+}
+
+// codexFixtureCommand uses a purpose-built native executable under the owned
+// Codex basename. System utilities may dispatch by argv[0] and cannot safely
+// be renamed. This helper neither launches Codex nor grants shell ownership.
 func codexFixtureCommand(t *testing.T, executable, lock, pidFile, rollout string) string {
 	t.Helper()
-	raw, err := os.ReadFile("/bin/sleep")
-	if err != nil {
-		t.Fatalf("read native fixture executable: %v", err)
+	if len(codexFixtureBinary) == 0 {
+		t.Fatal("native Codex fixture was not prepared before HOME isolation")
 	}
-	if err := os.WriteFile(executable, raw, 0o700); err != nil {
+	if err := os.WriteFile(executable, codexFixtureBinary, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	// Open the same owned descriptors before publishing the PID. exec keeps

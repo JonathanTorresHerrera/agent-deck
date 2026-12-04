@@ -154,6 +154,7 @@ jobs:
             internal/session/patch53_codex_probe_test.go \
             internal/tmux/discover_all_sessions_test.go \
             cmd/agent-deck/codex_fresh_composer_send_test.go \
+            cmd/agent-deck/testmain_test.go cmd/agent-deck/testdata/codex-owner/main.go \
             cmd/agent-deck/issue2394_codex_foreign_identity_test.go \
             cmd/agent-deck/issue2396_2400_codex_launch_identity_test.go \
             internal/session/codex_subagent_gate_test.go internal/session/codex_exclusion_cache_test.go \
