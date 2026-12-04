@@ -248,8 +248,9 @@ var processAccountExe = readProcExe
 var processAccountEnviron = readProcClaudeEnviron
 
 // windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
-// from WSL.
-var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.claude$`)
+// from WSL, under any automount root (/mnt/ by default, or a configured one).
+// A wider match can only turn a verdict into unknown.
+var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[^/]+/\.claude$`)
 
 // ProbeProcessAccount reports which Claude config dir the session's running
 // Claude process really got, and whether it is the dir agent-deck launches the
