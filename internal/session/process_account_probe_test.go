@@ -758,3 +758,78 @@ func TestProcReadersOnARealProcess(t *testing.T) {
 		t.Fatalf("readProcClaudeEnviron = %+v; it kept a variable the probe does not need", env)
 	}
 }
+
+// judge holds a process in this session's worker scratch to the account dir
+// the scratch mirrors, also when it runs in exactly the scratch the verdict
+// expects: a scratch path names no account. A direct account dir is its own.
+func TestProcessAccountJudge_ExactScratchMatchIsHeldToItsSource(t *testing.T) {
+	home, work, personal := probeAccountsFixture(t, "")
+	cfg, err := LoadUserConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "judge-exact-scratch"
+	root := WorkerScratchConfigDirFor(id)
+	if !strings.HasPrefix(root, home+string(os.PathSeparator)) {
+		t.Fatalf("scratch root %s is outside the test's temp dir %s", root, home)
+	}
+	layout := func(t *testing.T, dir, source string) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if source != "" {
+			if err := os.WriteFile(filepath.Join(dir, scratchSourceMarker), []byte(source+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	// The expected dir is the dir the process got: the spawner's case.
+	judgeOn := func(expectedSource, expectedAccountDir, dir string) ProcessAccountVerdict {
+		v := ProcessAccountVerdict{ExpectedConfigDir: dir, ExpectedSource: expectedSource}
+		v.judge(id, cfg, expectedAccountDir, false, processClaudeEnv{ConfigDir: dir, ConfigDirSet: true})
+		return v
+	}
+
+	t.Run("a generation that mirrors another account is a mismatch", func(t *testing.T) {
+		gen := layout(t, filepath.Join(root, "generation-m1"), personal)
+		v := judgeOn(ClaudeConfigSourceWorkerScratch, work, gen)
+		if !v.Known || v.Match {
+			t.Fatalf("verdict = %+v; want a known mismatch: the scratch mirrors personal, the record resolves to work", v)
+		}
+		if strings.Join(v.EffectiveAccounts, ",") != "personal" {
+			t.Fatalf("effective accounts = %q; want personal", v.EffectiveAccounts)
+		}
+	})
+	t.Run("a generation whose source cannot be told is unknown", func(t *testing.T) {
+		gen := layout(t, filepath.Join(root, "generation-m2"), "")
+		if v := judgeOn(ClaudeConfigSourceWorkerScratch, work, gen); v.Known || v.Reason != ProcessAccountScratchSourceUnknown {
+			t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountScratchSourceUnknown)
+		}
+	})
+	t.Run("a generation behind an account dir that names no dir is unknown", func(t *testing.T) {
+		gen := layout(t, filepath.Join(root, "generation-m3"), work)
+		if v := judgeOn(ClaudeConfigSourceWorkerScratch, "", gen); v.Known || v.Reason != ProcessAccountNoExpectedDir {
+			t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountNoExpectedDir)
+		}
+	})
+	// A reader that loaded the session from storage expects the session root.
+	t.Run("a scratch at the session root is held to its source", func(t *testing.T) {
+		layout(t, root, personal)
+		if v := judgeOn(ClaudeConfigSourceWorkerScratch, work, root); !v.Known || v.Match {
+			t.Fatalf("verdict = %+v; want a known mismatch", v)
+		}
+	})
+	t.Run("a generation that mirrors the record's account matches", func(t *testing.T) {
+		gen := layout(t, filepath.Join(root, "generation-m4"), work)
+		if v := judgeOn(ClaudeConfigSourceWorkerScratch, work, gen); !v.Known || !v.Match {
+			t.Fatalf("verdict = %+v; want a known match", v)
+		}
+	})
+	t.Run("a direct account dir is its own account", func(t *testing.T) {
+		if v := judgeOn("account", work, work); !v.Known || !v.Match {
+			t.Fatalf("verdict = %+v; want a known match", v)
+		}
+	})
+}
