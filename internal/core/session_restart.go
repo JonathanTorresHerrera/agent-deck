@@ -30,7 +30,10 @@ type SessionRestartOut struct {
 	All     *RestartAllOut `json:"all,omitempty"`
 }
 
-// RestartAllOut summarises restart --all.
+// RestartAllOut summarises restart --all. Failed counts every row that
+// failed, including a restart whose new Claude process runs on another
+// account than the one it was launched with; Restarted counts the rest of the
+// restarts.
 type RestartAllOut struct {
 	Total       int          `json:"total"`
 	Restarted   int          `json:"restarted"`
@@ -46,13 +49,16 @@ type RestartAllOut struct {
 // OK reports whether the sweep succeeded (no failures, circuit not tripped).
 func (r *RestartAllOut) OK() bool { return r.Failed == 0 && !r.AuthTripped }
 
-// RestartRow is one session of restart --all, in sweep order.
+// RestartRow is one session of restart --all, in sweep order. Code is set
+// only for a restart whose new Claude process runs on another account
+// (CodeProcessAccountMismatch): that session runs, but its row fails.
 type RestartRow struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 	// Success is nil for sessions the sweep never reached (abandoned).
 	Success      *bool                       `json:"success,omitempty"`
 	Error        string                      `json:"error,omitempty"`
+	Code         string                      `json:"code,omitempty"`
 	SpawnFailure *session.SpawnFailureRecord `json:"spawn_failure,omitempty"`
 	Warning      string                      `json:"warning,omitempty"`
 	Skipped      bool                        `json:"skipped,omitempty"`
@@ -123,8 +129,17 @@ func (deps Deps) sessionRestartOnce(ctx context.Context, in SessionRestartIn) (S
 	AfterFunc(ctx, func() {
 		session.RecordSessionEvent(in.Profile, inst.ID, health.KindRestart, nil)
 	})
+	// The restart itself succeeded; its new Claude process may still run on
+	// another account (see ProcessAccountFailure).
+	if ce := ProcessAccountFailure("restart", inst, nil); ce != nil {
+		return SessionRestartOut{}, ce
+	}
 	return out, nil
 }
+
+// newRestartAllSweep builds the sweep that restart --all runs its restarts
+// through. A var so tests can see which boots the sweep judges.
+var newRestartAllSweep = session.NewBootSweep
 
 // restartAll restarts every active session through session.BootSweep, which
 // paces boots, skips auth-held sessions and trips on repeated auth deaths.
@@ -141,7 +156,8 @@ func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*Res
 
 	rows := make(map[string]*RestartRow, len(active))
 	restarted := make([]string, 0, len(active))
-	sweep := session.NewBootSweep().Run(active, func(inst *session.Instance) error {
+	mismatched := 0
+	sweep := newRestartAllSweep().Run(active, func(inst *session.Instance) error {
 		row := &RestartRow{ID: inst.ID, Title: inst.Title}
 		rows[inst.ID] = row
 		fail := func(msg string, err error) error {
@@ -171,6 +187,17 @@ func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*Res
 		if session.IsClaudeCompatible(inst.Tool) && inst.ClaudeSessionID == "" {
 			inst.PostStartSync(PostStartSyncWait)
 		}
+		// The restart itself succeeded, but its new Claude process may run on
+		// another account. That row fails with the error a single restart
+		// reports (ProcessAccountFailure), and the session is left running. It
+		// is still a boot of the sweep, judged for auth like any other, so nil
+		// is returned to the sweep.
+		if ce := ProcessAccountFailure("restart", inst, nil); ce != nil {
+			mismatched++
+			row.Code = ce.Code
+			_ = fail(ce.Message, ce)
+			return nil
+		}
 		row.Success = boolPtr(true)
 		row.Warning = warning
 		Emit(ctx, Event{Kind: EventRestartDone, ID: inst.ID, Title: inst.Title})
@@ -179,8 +206,8 @@ func (d *sessionData) restartAll(ctx context.Context, in SessionRestartIn) (*Res
 
 	out := &RestartAllOut{
 		Total:       len(active),
-		Restarted:   sweep.Booted,
-		Failed:      sweep.Failed,
+		Restarted:   sweep.Booted - mismatched,
+		Failed:      sweep.Failed + mismatched,
 		SkippedAuth: sweep.SkippedHeld,
 		AuthDeaths:  sweep.AuthDeaths,
 		Abandoned:   sweep.Abandoned,

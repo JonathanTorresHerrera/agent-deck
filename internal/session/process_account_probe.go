@@ -1,0 +1,495 @@
+package session
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// Reasons a process-account verdict is unknown. An unknown verdict is never a
+// failure: it says the probe could not compare, and why.
+const (
+	// ProcessAccountNotClaude: the session's tool is not Claude-compatible.
+	ProcessAccountNotClaude = "not_claude"
+	// ProcessAccountAmbient: nothing explicit resolves, so agent-deck exports
+	// no config dir and there is nothing to hold the process to.
+	ProcessAccountAmbient = "ambient"
+	// ProcessAccountAliasCommand: a [claude].command alias picks its own config
+	// dir, so agent-deck exports none in front of it (the #1822 F3 gate).
+	ProcessAccountAliasCommand = "alias_command"
+	// ProcessAccountRemote: the process runs on another host (SSH).
+	ProcessAccountRemote = "remote"
+	// ProcessAccountSandboxed: the process runs inside a container.
+	ProcessAccountSandboxed = "sandboxed"
+	// ProcessAccountNoProcFS: process environments cannot be read here.
+	ProcessAccountNoProcFS = "no_procfs"
+	// ProcessAccountNotRunning: the session has no live tmux session.
+	ProcessAccountNotRunning = "not_running"
+	// ProcessAccountNoPane: the pane's process tree could not be read.
+	ProcessAccountNoPane = "no_pane"
+	// ProcessAccountNoClaudeProcess: no process in the pane was Claude itself
+	// within the wait (a shell or a wrapper may still be starting it).
+	ProcessAccountNoClaudeProcess = "no_claude_process"
+	// ProcessAccountEnvironUnreadable: Claude's environment could not be read.
+	ProcessAccountEnvironUnreadable = "environ_unreadable"
+	// ProcessAccountWindowsDefault: a Windows Claude started from WSL got no
+	// config dir and runs on its Windows default, and the expected dir is a
+	// Windows default too; which Windows user's it is cannot be told from here.
+	ProcessAccountWindowsDefault = "windows_default"
+	// ProcessAccountScratchSourceUnknown: the process runs in this session's
+	// worker scratch, but the profile the scratch mirrors cannot be told.
+	ProcessAccountScratchSourceUnknown = "scratch_source_unknown"
+	// ProcessAccountNoHome: Claude runs on its default dir and the home that
+	// default is under cannot be resolved.
+	ProcessAccountNoHome = "no_home"
+	// ProcessAccountExpectedFromEnv (audit only): the expected dir came from
+	// the auditing process's own CLAUDE_CONFIG_DIR, which says nothing about
+	// what the process that started the session exported.
+	ProcessAccountExpectedFromEnv = "expected_from_env"
+)
+
+// Where the effective config dir of a Claude process comes from.
+const (
+	// ProcessAccountEffectiveFromEnv: CLAUDE_CONFIG_DIR in its environment.
+	ProcessAccountEffectiveFromEnv = "env"
+	// ProcessAccountEffectiveDefault: unset, so Claude's default ~/.claude.
+	ProcessAccountEffectiveDefault = "default"
+	// ProcessAccountEffectiveWindowsDefault: a Windows Claude started from WSL
+	// that WSLENV gave no CLAUDE_CONFIG_DIR, so the Windows side's own default.
+	ProcessAccountEffectiveWindowsDefault = "windows-default"
+)
+
+// ProcessAccountVerdict is the answer of ProbeProcessAccount. Known says the
+// two dirs were compared; Match is meaningful only then, and Reason says why
+// not otherwise. ExpectedConfigDir and ExpectedSource are what agent-deck
+// launches the session with (SpawnClaudeConfigDirForInstance), and the
+// accounts are the configured accounts whose config dir each one is (for a
+// worker scratch, the account the scratch mirrors). EffectiveConfigDir is ""
+// when the process runs on its Windows default. No other environment value is
+// ever carried.
+type ProcessAccountVerdict struct {
+	Known              bool     `json:"known"`
+	Match              bool     `json:"match"`
+	Reason             string   `json:"reason,omitempty"`
+	PID                int      `json:"pid,omitempty"`
+	ExpectedConfigDir  string   `json:"expected_config_dir"`
+	ExpectedSource     string   `json:"expected_source"`
+	ExpectedAccounts   []string `json:"expected_accounts,omitempty"`
+	EffectiveConfigDir string   `json:"effective_config_dir"`
+	EffectiveSource    string   `json:"effective_source,omitempty"`
+	EffectiveAccounts  []string `json:"effective_accounts,omitempty"`
+}
+
+// Mismatch reports a definite mismatch: compared, and not the same dir.
+func (v ProcessAccountVerdict) Mismatch() bool {
+	return v.Known && !v.Match
+}
+
+// Summary says in one line what the probe found.
+func (v ProcessAccountVerdict) Summary() string {
+	if !v.Known {
+		return "not compared: " + v.Reason
+	}
+	effective := v.EffectiveConfigDir
+	if effective == "" {
+		effective = "its Windows default (no CLAUDE_CONFIG_DIR reached it)"
+	}
+	if v.Match {
+		return fmt.Sprintf("Claude (pid %d) runs under %s%s, as launched", v.PID, effective, accountsNote(v.EffectiveAccounts))
+	}
+	return fmt.Sprintf("Claude (pid %d) runs under %s%s, but agent-deck launched it with %s%s",
+		v.PID, effective, accountsNote(v.EffectiveAccounts), v.ExpectedConfigDir, accountsNote(v.ExpectedAccounts))
+}
+
+func accountsNote(accounts []string) string {
+	return " (" + accountsLabel(accounts) + ")"
+}
+
+// accountsLabel names the configured accounts whose config dir a dir is.
+func accountsLabel(accounts []string) string {
+	switch len(accounts) {
+	case 0:
+		return "no configured account"
+	case 1:
+		return "account " + accounts[0]
+	}
+	return "accounts " + strings.Join(accounts, ", ")
+}
+
+// processClaudeEnv is all the probe keeps of a process's environment.
+type processClaudeEnv struct {
+	ConfigDir    string
+	ConfigDirSet bool
+	WSLENV       string
+}
+
+// processAccountPollInterval is how often the probe looks for Claude while it
+// waits.
+const processAccountPollInterval = 100 * time.Millisecond
+
+// processAccountProbe is the probe the spawn paths and the audit call. A var so
+// tests can supply verdicts without processes.
+var processAccountProbe = ProbeProcessAccount
+
+// SetProcessAccountProbeForTest replaces the probe for a test in another
+// package and returns the function that restores it.
+func SetProcessAccountProbeForTest(fn func(*Instance, time.Duration) ProcessAccountVerdict) func() {
+	prev := processAccountProbe
+	processAccountProbe = fn
+	return func() { processAccountProbe = prev }
+}
+
+// The probe's view of the system. Vars so tests can describe processes
+// without starting any.
+
+// processAccountProcFS reports whether process environments can be read.
+var processAccountProcFS = procFSReadable
+
+// processAccountSessionAlive reports whether the session's tmux session exists.
+var processAccountSessionAlive = tmuxSessionExists
+
+// processAccountPaneTree lists the pane's processes, shallowest first.
+var processAccountPaneTree = func(inst *Instance) ([]int, error) {
+	return inst.collectTmuxPaneProcessTreePIDs()
+}
+
+// processAccountArgv, processAccountExe and processAccountEnviron read one
+// process's argv, executable and config variables.
+var processAccountArgv = readProcArgv
+
+var processAccountExe = readProcExe
+
+var processAccountEnviron = readProcClaudeEnviron
+
+// windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
+// from WSL.
+var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.claude$`)
+
+// ProbeProcessAccount reports which Claude config dir the session's running
+// Claude process really got, and whether it is the dir agent-deck launches the
+// session with (SpawnClaudeConfigDirForInstance). Claude reads
+// CLAUDE_CONFIG_DIR and falls back to ~/.claude; a wrapper between agent-deck
+// and Claude can change or drop the variable, and nothing else notices.
+//
+// The process is found in the pane's process tree: the outermost process that
+// is Claude itself (classifyClaudeProcess), never a wrapper, because
+// /proc/<pid>/environ is the environment a process was exec'd with and a
+// wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
+// WSLENV are read.
+//
+// The verdict is unknown, never a failure, when there is nothing to compare or
+// no way to look (see the ProcessAccount* reasons). wait bounds the time spent
+// polling for the Claude process, every processAccountPollInterval; 0 looks
+// once. It reads tmux and /proc and changes nothing.
+func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdict {
+	switch {
+	case inst == nil:
+		return ProcessAccountVerdict{Reason: ProcessAccountNotRunning}
+	case !IsClaudeCompatible(inst.Tool):
+		return ProcessAccountVerdict{Reason: ProcessAccountNotClaude}
+	case inst.IsSSH():
+		return ProcessAccountVerdict{Reason: ProcessAccountRemote}
+	case inst.IsSandboxed():
+		return ProcessAccountVerdict{Reason: ProcessAccountSandboxed}
+	}
+	expected, source := SpawnClaudeConfigDirForInstance(inst)
+	v := ProcessAccountVerdict{ExpectedConfigDir: cleanConfigDir(expected), ExpectedSource: source}
+	switch {
+	case !processAccountSessionAlive(inst):
+		v.Reason = ProcessAccountNotRunning
+		return v
+	case source == ClaudeConfigSourceAmbient:
+		v.Reason = ProcessAccountAmbient
+		return v
+	case claudeConfigDirExportSkipped(inst):
+		v.Reason = ProcessAccountAliasCommand
+		return v
+	case !processAccountProcFS():
+		v.Reason = ProcessAccountNoProcFS
+		return v
+	}
+
+	// A worker scratch is a mirror of an account's profile: what matters is
+	// the account it mirrors, which is the dir the resolver lands on.
+	expectedAccountDir := v.ExpectedConfigDir
+	if source == ClaudeConfigSourceWorkerScratch {
+		resolved, _ := GetClaudeConfigDirSourceForInstance(inst)
+		expectedAccountDir = cleanConfigDir(resolved)
+	}
+	cfg, _ := LoadUserConfig()
+	v.ExpectedAccounts = claudeAccountsWithConfigDir(cfg, expectedAccountDir)
+
+	deadline := time.Now().Add(wait)
+	for {
+		pid, windows, env, reason, final := findClaudeProcess(inst)
+		v.PID = pid
+		if reason == "" {
+			v.judge(inst, cfg, expectedAccountDir, windows, env)
+			return v
+		}
+		if final || !time.Now().Before(deadline) {
+			v.Reason = reason
+			return v
+		}
+		pause := processAccountPollInterval
+		if left := time.Until(deadline); left < pause {
+			pause = left
+		}
+		time.Sleep(pause)
+	}
+}
+
+// judge compares the config dir Claude really got with the expected one.
+func (v *ProcessAccountVerdict) judge(inst *Instance, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
+	value := ""
+	if env.ConfigDirSet {
+		value = strings.TrimSpace(env.ConfigDir)
+	}
+	if windows && !wslenvPasses(env.WSLENV, "CLAUDE_CONFIG_DIR") {
+		// WSL hands a Windows process only the variables WSLENV lists.
+		value = ""
+	}
+	switch {
+	case value != "":
+		v.EffectiveConfigDir, v.EffectiveSource = cleanConfigDir(value), ProcessAccountEffectiveFromEnv
+	case windows:
+		v.EffectiveConfigDir, v.EffectiveSource = "", ProcessAccountEffectiveWindowsDefault
+		if windowsDefaultClaudeDir.MatchString(filepath.ToSlash(expectedAccountDir)) {
+			v.Reason = ProcessAccountWindowsDefault
+			return
+		}
+		v.Known = true
+		return
+	default:
+		// Claude's own default. The home is this process's: the deck and the
+		// panes it starts run as the same user.
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			v.Reason = ProcessAccountNoHome
+			return
+		}
+		v.EffectiveConfigDir, v.EffectiveSource = filepath.Join(home, ".claude"), ProcessAccountEffectiveDefault
+	}
+
+	effectiveAccountDir, sourceKnown := scratchAccountDir(inst, v.EffectiveConfigDir)
+	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
+	switch {
+	case sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
+		v.Known, v.Match = true, true
+	case !sourceKnown:
+		v.Reason = ProcessAccountScratchSourceUnknown
+	default:
+		v.Known = true
+		v.Match = expectedAccountDir != "" && sameConfigDir(effectiveAccountDir, expectedAccountDir)
+	}
+}
+
+// scratchAccountDir maps a config dir inside this session's own worker scratch
+// to the profile that scratch generation mirrors (its source marker, else the
+// target of a mirror link). Any other dir is its own account dir. A scratch of
+// another session is not mapped: a process running there runs in the wrong
+// place whatever it mirrors. sourceKnown is false for a scratch whose source
+// cannot be told.
+func scratchAccountDir(inst *Instance, dir string) (accountDir string, sourceKnown bool) {
+	if !dirWithin(dir, WorkerScratchConfigDirFor(inst.ID)) {
+		return dir, true
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, scratchSourceMarker)); err == nil {
+		if source := strings.TrimSpace(string(data)); source != "" {
+			return cleanConfigDir(source), true
+		}
+	}
+	if source := inferScratchSource(dir); source != "" {
+		return cleanConfigDir(source), true
+	}
+	return dir, false
+}
+
+// dirWithin reports whether p is root or inside it, through symlinks.
+func dirWithin(p, root string) bool {
+	if p == "" || root == "" {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	root, p = filepath.Clean(root), filepath.Clean(p)
+	return p == root || strings.HasPrefix(p, root+string(os.PathSeparator))
+}
+
+// claudeConfigDirExportSkipped mirrors the #1822 F3 gate of the spawn
+// builders: agent-deck exports no CLAUDE_CONFIG_DIR in front of a
+// [claude].command alias, which picks its own dir. The resume builder's
+// predicate is used: it skips the export in every case the fresh builder does,
+// and also for a stored fork command, so a skipped export is never compared.
+func claudeConfigDirExportSkipped(inst *Instance) bool {
+	customCommand := inst.Command != "" && inst.Command != "claude" &&
+		!commandHasToken(inst.Command, "--fork-session") &&
+		!commandHasToken(inst.Command, "--session-id")
+	return !customCommand && GetClaudeCommandForInstance(inst) != "claude"
+}
+
+// findClaudeProcess reads the pane's process tree once and returns the
+// outermost Claude process with the config variables of its environment. A
+// non-empty reason says what is missing; final says waiting cannot help.
+func findClaudeProcess(inst *Instance) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
+	pids, _ := processAccountPaneTree(inst)
+	if len(pids) == 0 {
+		return 0, false, env, ProcessAccountNoPane, true
+	}
+	for _, p := range pids {
+		argv, err := processAccountArgv(p)
+		if err != nil {
+			continue // gone since the tree was read
+		}
+		exe, _ := processAccountExe(p)
+		claude, win := classifyClaudeProcess(argv, exe)
+		if !claude {
+			continue
+		}
+		procEnv, err := processAccountEnviron(p)
+		if err != nil {
+			return p, win, processClaudeEnv{}, ProcessAccountEnvironUnreadable, false
+		}
+		return p, win, procEnv, "", false
+	}
+	return 0, false, env, ProcessAccountNoClaudeProcess, false
+}
+
+// classifyClaudeProcess tells from a process's argv and executable whether it
+// is Claude itself, and whether it is a Windows program started from WSL.
+//
+//   - WSL runs a Windows program through the interop proxy: the executable is
+//     /init and argv is /init, the program's path, then its own argv.
+//   - A Windows program is Claude only as claude.exe, any case.
+//   - Otherwise argv[0] is claude (the native binary, or Node's process
+//     title), or node or bun runs a claude script or the claude-code package.
+//
+// A shell script named claude is not Claude: its argv[0] is the shell.
+func classifyClaudeProcess(argv []string, exe string) (claude, windows bool) {
+	if len(argv) == 0 {
+		return false, false
+	}
+	name, windows := argv[0], exe == "/init"
+	if name == "/init" {
+		if len(argv) < 2 {
+			return false, true
+		}
+		name, windows = argv[1], true
+	}
+	base := pathBase(name)
+	if strings.HasSuffix(strings.ToLower(base), ".exe") {
+		return strings.EqualFold(base, "claude.exe"), true
+	}
+	if base == "claude" {
+		return true, windows
+	}
+	if windows {
+		return false, true
+	}
+	switch base {
+	case "node", "nodejs", "bun":
+		for _, arg := range argv[1:] {
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			return pathBase(arg) == "claude" || strings.Contains(arg, "/@anthropic-ai/claude-code/"), false
+		}
+	}
+	return false, false
+}
+
+// pathBase is the last element of a path written with / or \.
+func pathBase(p string) string {
+	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// wslenvPasses reports whether WSLENV hands variable name to a Windows process
+// started from WSL. Entries are NAME/flags; /u alone means the other way only
+// (Windows into WSL), /w restores this direction.
+func wslenvPasses(wslenv, name string) bool {
+	for _, entry := range strings.Split(wslenv, ":") {
+		key, flags, _ := strings.Cut(entry, "/")
+		if key == name && (!strings.Contains(flags, "u") || strings.Contains(flags, "w")) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseClaudeEnviron keeps CLAUDE_CONFIG_DIR and WSLENV from a NUL-separated
+// environment and drops everything else. The first of a repeated variable
+// wins, as for getenv.
+func parseClaudeEnviron(data []byte) processClaudeEnv {
+	var env processClaudeEnv
+	seenWSLENV := false
+	for _, kv := range bytes.Split(data, []byte{0}) {
+		key, value, ok := bytes.Cut(kv, []byte("="))
+		if !ok {
+			continue
+		}
+		switch string(key) {
+		case "CLAUDE_CONFIG_DIR":
+			if !env.ConfigDirSet {
+				env.ConfigDir, env.ConfigDirSet = string(value), true
+			}
+		case "WSLENV":
+			if !seenWSLENV {
+				env.WSLENV, seenWSLENV = string(value), true
+			}
+		}
+	}
+	return env
+}
+
+func procFSReadable() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := os.Stat("/proc/self/environ")
+	return err == nil
+}
+
+func tmuxSessionExists(inst *Instance) bool {
+	ts := inst.GetTmuxSession()
+	return ts != nil && ts.Exists()
+}
+
+// readProcArgv reads /proc/<pid>/cmdline. A process that rewrote its title
+// pads the rest with NULs, so trailing empty arguments are dropped.
+func readProcArgv(pid int) ([]string, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return nil, err
+	}
+	data = bytes.TrimRight(data, "\x00")
+	if len(data) == 0 {
+		return nil, nil
+	}
+	return strings.Split(string(data), "\x00"), nil
+}
+
+func readProcExe(pid int) (string, error) {
+	return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+}
+
+// readProcClaudeEnviron reads the environment a process was exec'd with and
+// keeps only the config variables (parseClaudeEnviron).
+func readProcClaudeEnviron(pid int) (processClaudeEnv, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return processClaudeEnv{}, err
+	}
+	return parseClaudeEnviron(data), nil
+}

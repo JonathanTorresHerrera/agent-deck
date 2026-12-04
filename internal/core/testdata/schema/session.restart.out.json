@@ -80,6 +80,9 @@
         "auth_death": {
           "type": "boolean"
         },
+        "code": {
+          "type": "string"
+        },
         "error": {
           "type": "string"
         },

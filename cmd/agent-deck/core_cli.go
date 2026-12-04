@@ -147,6 +147,8 @@ func legacyErrorCode(code string) (string, int) {
 		return ErrCodeDeliveryFailed, 1
 	case core.CodeSwitchInProgress:
 		return ErrCodeSwitchInProgress, 75 // EX_TEMPFAIL: try again later
+	case core.CodeProcessAccountMismatch:
+		return ErrCodeProcessAccountMismatch, 1
 	default:
 		return ErrCodeInvalidOperation, 1
 	}
@@ -165,6 +167,13 @@ func exitCoreError(out *CLIOutput, mode *jsonModeFlag, res *core.Result, usage f
 	}
 	if ns, ok := ce.Data.(*core.MessageNotSent); ok && ce.Code == core.CodeMessageNotSent {
 		out.ErrorWithData(ce.Message, legacy, startMessageNotSentJSON(ns.ID, ns.Title, ns.Tmux, ns.ClaudeSessionID, ce.Cause))
+		res.Finish()
+		os.Exit(exit)
+	}
+	// The session is running and saved, so the work deferred to Finish (the
+	// restart's journal entry) still runs.
+	if pm, ok := ce.Data.(*core.ProcessAccountMismatch); ok && ce.Code == core.CodeProcessAccountMismatch {
+		out.ErrorWithData(ce.Message, legacy, processAccountMismatchJSON(nil, pm, ce.Cause))
 		res.Finish()
 		os.Exit(exit)
 	}

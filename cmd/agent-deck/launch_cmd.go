@@ -1045,7 +1045,12 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// per window + single retry + stderr warning on persistent no-op.
 	if initialMessage != "" && *noWait && !promptRidesArgv {
 		tmuxSess := newInstance.GetTmuxSession()
-		if tmuxSess != nil {
+		if mismatch := newInstance.ProcessAccountMismatch(); mismatch != nil {
+			// Its Claude process runs on another account: nothing is typed,
+			// and the session is kept, as for any stopped message.
+			messageErr = mismatch
+			launchMessageStopped(storage, newInstance.ID, launchKey)
+		} else if tmuxSess != nil {
 			// A stopped message leaves the session as it is, unless its pane
 			// is gone (below).
 			err := sendLaunchMessage(tmuxSess, newInstance.Tool, initialMessage)
@@ -1140,7 +1145,13 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 
 	if messageErr != nil {
 		jsonData["message_pending"] = false
-		// launchMessageStopped already recorded it for a keyed retry.
+	}
+	// Start returned nil, or the message was held, but the session's Claude
+	// process runs on another account. The session is running and saved;
+	// nothing is undone. launchMessageStopped already recorded a held message
+	// for a keyed retry.
+	exitProcessAccountMismatch(out, storage.Profile(), "start", newInstance, jsonData, messageErr)
+	if messageErr != nil {
 		exitMessageNotSent(out, storage.Profile(), newInstance.ID, newInstance.Title,
 			messageNotSentJSON(jsonData, messageErr), messageErr)
 	}
