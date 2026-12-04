@@ -137,7 +137,7 @@ jobs:
         if: matrix.shard.name == 'rest'
         timeout-minutes: 1
         run: |
-          unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
+          unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/capture.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \

@@ -651,17 +651,33 @@ func stepFork(w *widthRun) error {
 		if err != nil {
 			return false, err
 		}
-		return forkPreviewSettled(pane, w.spec.width), nil
+		return w.captureForkPreview(pane), nil
 	}, 30*time.Second); err != nil {
 		return fmt.Errorf("forked client did not settle: %w", err)
 	}
-	w.capture("14-fork")
 	return nil
+}
+
+// captureForkPreview records the exact pane accepted by the readiness check.
+// A second read could observe another intermediate tree/preview combination.
+func (w *widthRun) captureForkPreview(pane string) bool {
+	if !forkPreviewSettled(pane, w.spec.width) {
+		return false
+	}
+	w.recordFrame("14-fork", pane)
+	return true
 }
 
 // forkPreviewSettled keeps the existing size-specific client readiness checks
 // together with the displayed remote name captured by the fork golden.
 func forkPreviewSettled(pane string, width int) bool {
+	// Tree rows/counts use a published status snapshot, while the preview can
+	// already show the live waiting status. Admit both in the same frame.
+	// The alpha row also retains capture's running-count condition; require
+	// its reloading condition here rather than rereading an accepted pane.
+	if !forkTreeSettled(pane, width) || strings.Contains(pane, "⟳ Reloading...") {
+		return false
+	}
 	// The client can be waiting before the remote-name probe's early empty
 	// cache settles. Require the same exact name already in the golden,
 	// within stepFork's existing 30-second wait; never normalize it away.
@@ -676,6 +692,42 @@ func forkPreviewSettled(pane string, width int) bool {
 	return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
 		strings.Contains(pane, "Claude Code synthetic fixture") &&
 		!strings.Contains(pane, "Starting Claude session...")
+}
+
+func forkTreeSettled(pane string, width int) bool {
+	var title string
+	switch width {
+	case 80:
+		title = "claude-wait…"
+	case 120:
+		title = "claude-waiting…"
+	case 200:
+		title = "claude-waiting (fork)"
+	default:
+		return false
+	}
+	inAlpha, foundAlpha, foundFork := false, false, false
+	for _, line := range listBodyLines(pane) {
+		col := strings.TrimSpace(stripANSI(sessionsColumn(line)))
+		if strings.ContainsAny(col, "▾▸") {
+			inAlpha = col == "1·▾ alpha (8) ● 1 ◐ 2"
+			if inAlpha {
+				if foundAlpha {
+					return false
+				}
+				foundAlpha = true
+			}
+		}
+		if strings.HasPrefix(col, "▶") {
+			// Match the selected child, including the title boundary, only in
+			// alpha's own rows. Preview text or a parent row cannot supply it.
+			if foundFork || !inAlpha || !strings.HasPrefix(col, "▶└─ ◐ "+title+" [") {
+				return false
+			}
+			foundFork = true
+		}
+	}
+	return foundAlpha && foundFork
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }

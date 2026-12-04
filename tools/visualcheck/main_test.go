@@ -330,7 +330,11 @@ func TestForkPreviewSettled(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := forkPreviewSettled(c.pane, c.width); got != c.want {
+			// Keep each original preview control independent of the new tree
+			// gate by supplying a settled left tree for the same fixed width.
+			titles := map[int]string{80: "claude-wait…", 120: "claude-waiting…", 200: "claude-waiting (fork)"}
+			pane := "SESSIONS │ PREVIEW\n1·▾ alpha (8) ● 1 ◐ 2 │\n  ▶└─ ◐ " + titles[c.width] + " [fork] │\n" + c.pane
+			if got := forkPreviewSettled(pane, c.width); got != c.want {
 				t.Fatalf("forkPreviewSettled = %v, want %v", got, c.want)
 			}
 		})
@@ -358,6 +362,115 @@ func TestForkPreviewSettled(t *testing.T) {
 			early := strings.Replace(pane, name, "Name:    auto petname — \"claude-waiting (fork)\" after restart", 1)
 			if forkPreviewSettled(early, c.width) {
 				t.Fatal("the observed early-name frame must not satisfy readiness")
+			}
+			// Change only the selected left row or alpha's own count. The
+			// right preview's waiting status/name/output stay valid throughout.
+			lines := strings.Split(pane, "\n")
+			alpha, fork := -1, -1
+			for i, line := range lines {
+				col := strings.TrimSpace(sessionsColumn(line))
+				if col == "1·▾ alpha (8) ● 1 ◐ 2" {
+					if alpha != -1 {
+						t.Fatal("golden contains duplicate alpha rows")
+					}
+					alpha = i
+				}
+				if strings.HasPrefix(col, "▶└─ ◐ ") {
+					if fork != -1 {
+						t.Fatal("golden contains duplicate selected fork rows")
+					}
+					fork = i
+				}
+			}
+			if alpha < 0 || fork <= alpha {
+				t.Fatal("golden must contain alpha followed by its selected fork")
+			}
+			leftChanged := func(index int, old, replacement string) string {
+				changed := append([]string(nil), lines...)
+				col := sessionsColumn(changed[index])
+				if strings.Count(col, old) != 1 {
+					t.Fatalf("mutation must match one left-column field: %q", old)
+				}
+				changed[index] = strings.Replace(col, old, replacement, 1) + changed[index][len(col):]
+				return strings.Join(changed, "\n")
+			}
+			rightOnly := func(index int) string {
+				changed := append([]string(nil), lines...)
+				col := sessionsColumn(changed[index])
+				if len(col) == len(changed[index]) {
+					t.Fatal("golden row must have a preview boundary")
+				}
+				changed[index] = strings.Repeat(" ", len([]rune(col))) + changed[index][len(col):] + " " + strings.TrimSpace(col)
+				return strings.Join(changed, "\n")
+			}
+			belowOtherGroup := append([]string(nil), lines...)
+			belowOtherGroup[fork] = "2·▾ beta (4) ◐ 2 │\n" + belowOtherGroup[fork]
+			duplicate := append([]string(nil), lines...)
+			duplicate[fork] += "\n" + duplicate[fork]
+			observed := leftChanged(fork, "◐", "○")
+			observed = strings.Replace(observed, "1·▾ alpha (8) ● 1 ◐ 2", "1·▾ alpha (8) ● 1 ◐ 1", 1)
+			for _, bad := range []struct {
+				name, pane string
+			}{
+				{"selected fork idle", leftChanged(fork, "◐", "○")},
+				{"alpha waiting one", leftChanged(alpha, "◐ 2", "◐ 1")},
+				{"observed tree idle preview waiting", observed},
+				{"alpha waiting twenty", leftChanged(alpha, "◐ 2", "◐ 20")},
+				{"fork unselected", leftChanged(fork, "▶", " ")},
+				{"selected parent", leftChanged(fork, "└─", "├─")},
+				{"fork title boundary", leftChanged(fork, " [", "-other [")},
+				{"fork only in preview", rightOnly(fork)},
+				{"alpha only in preview", rightOnly(alpha)},
+				{"other group waiting two", leftChanged(alpha, "alpha", "beta")},
+				{"fork below another group", strings.Join(belowOtherGroup, "\n")},
+				{"duplicate selected fork", strings.Join(duplicate, "\n")},
+				{"running count unsettled", leftChanged(alpha, "● 1", "● 0")},
+				{"reload in progress", pane + "\n⟳ Reloading..."},
+			} {
+				t.Run(bad.name, func(t *testing.T) {
+					if forkPreviewSettled(bad.pane, c.width) {
+						t.Fatal("unsettled or wrongly scoped tree must not satisfy readiness")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCaptureForkPreviewRecordsAcceptedPane(t *testing.T) {
+	for _, spec := range widthSpecs {
+		t.Run(spec.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "golden", "14-fork_"+spec.name+".golden"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Give the accepted observation real volatile bytes, so storing a
+			// normalized or different observation fails raw as well as scrub.
+			golden := string(data)
+			if strings.Count(golden, "<version>") != 1 {
+				t.Fatal("golden must contain one version placeholder")
+			}
+			accepted := strings.Replace(golden, "<version>", "v1.2.3", 1)
+			unsettled := strings.Replace(accepted, "1·▾ alpha (8) ● 1 ◐ 2", "1·▾ alpha (8) ● 1 ◐ 1", 1)
+			// No suite/transport exists: recapturing would panic. This is the
+			// same admission-and-record method called by stepFork's poll.
+			prior := frameCapture{step: "prior", raw: "prior", scrub: "prior"}
+			w := &widthRun{spec: spec, frames: []frameCapture{prior}}
+			if w.captureForkPreview(unsettled) || len(w.frames) != 1 {
+				t.Fatal("rejected observation must not append a frame")
+			}
+			if !w.captureForkPreview(accepted) || len(w.frames) != 2 {
+				t.Fatal("accepted observation must append exactly one frame")
+			}
+			got := w.frames[1]
+			if got.step != "14-fork" || got.width != spec.name || got.raw != accepted || got.scrub != scrubFrame(accepted) || got.advisory != "" {
+				t.Fatal("stored frame must contain the exact accepted raw pane and its scrubbed bytes")
+			}
+			if got.raw == got.scrub {
+				t.Fatal("control must distinguish raw bytes from scrubbed bytes")
+			}
+			if w.captureForkPreview(unsettled) || len(w.frames) != 2 || w.frames[0] != prior || w.frames[1] != got {
+				t.Fatal("a later rejected observation must not replace the accepted frame or prior history")
 			}
 		})
 	}
