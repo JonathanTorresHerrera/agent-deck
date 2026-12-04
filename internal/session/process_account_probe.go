@@ -248,8 +248,9 @@ var processAccountExe = readProcExe
 var processAccountEnviron = readProcClaudeEnviron
 
 // windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
-// from WSL.
-var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.claude$`)
+// from WSL, under any automount root (/mnt/ by default, or a configured one).
+// A wider match can only turn a verdict into unknown.
+var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[^/]+/\.claude$`)
 
 // ProbeProcessAccount reports which Claude config dir the session's running
 // Claude process really got, and whether it is the dir agent-deck launches the
@@ -392,9 +393,12 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 }
 
 // judge compares the config dir Claude really got with the expected one, for
-// the session with this id. An empty expected account dir names no dir, so it
-// never proves a mismatch: the verdict is then unknown, unless the process
-// runs on exactly the dir agent-deck launched it with.
+// the session with this id. A process in this session's worker scratch is held
+// to the account dir that scratch mirrors, also when it runs in exactly the
+// scratch it was launched with: a scratch path names no account, and the
+// record can resolve elsewhere after the scratch was built. Any other dir is
+// its own account dir. An empty expected account dir names no dir, so it never
+// proves a match or a mismatch: the verdict is then unknown.
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
 	// trims nothing, so neither does this. It is only cleaned below.
@@ -440,10 +444,10 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		v.EffectiveConfigDir, v.EffectiveSource = filepath.Join(home, ".claude"), ProcessAccountEffectiveDefault
 	}
 
-	effectiveAccountDir, sourceKnown := scratchAccountDir(id, v.EffectiveConfigDir)
+	effectiveAccountDir, sourceKnown, inScratch := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
-	case v.ExpectedConfigDir != "" && sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
+	case !inScratch && v.ExpectedConfigDir != "" && sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
@@ -460,20 +464,21 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 // marker, else the target of a mirror link). Any other dir is its own account
 // dir. A scratch of another session is not mapped: a process running there
 // runs in the wrong place whatever it mirrors. sourceKnown is false for a
-// scratch whose source cannot be told.
-func scratchAccountDir(id, dir string) (accountDir string, sourceKnown bool) {
+// scratch whose source cannot be told. inScratch reports that dir is in this
+// session's scratch, where only the source can prove an account.
+func scratchAccountDir(id, dir string) (accountDir string, sourceKnown, inScratch bool) {
 	if !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
-		return dir, true
+		return dir, true, false
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, scratchSourceMarker)); err == nil {
 		if source := strings.TrimSpace(string(data)); source != "" {
-			return cleanConfigDir(source), true
+			return cleanConfigDir(source), true, true
 		}
 	}
 	if source := inferScratchSource(dir); source != "" {
-		return cleanConfigDir(source), true
+		return cleanConfigDir(source), true, true
 	}
-	return dir, false
+	return dir, false, true
 }
 
 // dirWithin reports whether p is root or inside it, through symlinks.
