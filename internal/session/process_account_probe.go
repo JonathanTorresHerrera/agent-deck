@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,6 +50,15 @@ const (
 	// ProcessAccountNoHome: Claude runs on its default dir and the home that
 	// default is under cannot be resolved.
 	ProcessAccountNoHome = "no_home"
+	// ProcessAccountWSLENVUntranslated: WSLENV hands a Windows Claude started
+	// from WSL CLAUDE_CONFIG_DIR without /p or /l, so it gets the Linux path
+	// itself, which Windows does not read as that dir.
+	ProcessAccountWSLENVUntranslated = "wslenv_untranslated"
+	// ProcessAccountWindowsFormConfigDir: CLAUDE_CONFIG_DIR in the process's
+	// WSL-side environment is written the Windows way (a drive letter or
+	// backslashes). Claude on Linux reads it as a relative path, and which dir
+	// a Windows process makes of it cannot be told from here.
+	ProcessAccountWindowsFormConfigDir = "windows_form_config_dir"
 	// ProcessAccountExpectedFromEnv (observers only, ObservedProcessAccount):
 	// the expected dir came from the observing process's own CLAUDE_CONFIG_DIR,
 	// directly or as the account dir behind a worker scratch, which says
@@ -114,20 +124,63 @@ func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
 	return v
 }
 
+// ProcessAccountUnverified reports a running session whose Claude process's
+// config dir could not be verified. Either the probe could not read the pane,
+// the Claude process or that process's environment, or the process got a dir
+// the probe cannot hold it to from here: a worker scratch whose account cannot
+// be told, a dir handed to a Windows Claude untranslated, or one written the
+// Windows way. Every other unknown is by design (nothing to compare, or no way
+// to compare from here), and a compared verdict is never unverified. Observers
+// pass the verdict they may state (ObservedProcessAccount), so the account
+// audit and the TUI flag the same sessions.
+func ProcessAccountUnverified(v ProcessAccountVerdict) bool {
+	if v.Known {
+		return false
+	}
+	switch v.Reason {
+	case ProcessAccountNoPane, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
+		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir:
+		return true
+	}
+	return false
+}
+
 // Summary says in one line what the probe found.
 func (v ProcessAccountVerdict) Summary() string {
 	if !v.Known {
 		return "not compared: " + v.Reason
 	}
-	effective := v.EffectiveConfigDir
-	if effective == "" {
-		effective = "its Windows default (no CLAUDE_CONFIG_DIR reached it)"
-	}
 	if v.Match {
-		return fmt.Sprintf("Claude (pid %d) runs under %s%s, as launched", v.PID, effective, accountsNote(v.EffectiveAccounts))
+		return fmt.Sprintf("Claude (pid %d) runs %s, as launched", v.PID, v.runsOn())
 	}
-	return fmt.Sprintf("Claude (pid %d) runs under %s%s, but agent-deck launched it with %s%s",
-		v.PID, effective, accountsNote(v.EffectiveAccounts), v.ExpectedConfigDir, accountsNote(v.ExpectedAccounts))
+	return fmt.Sprintf("Claude (pid %d) runs %s, but agent-deck launched it with %s%s",
+		v.PID, v.runsOn(), v.ExpectedConfigDir, accountsNote(v.ExpectedAccounts))
+}
+
+// runsOn says where a compared process runs, for Summary and the mismatch
+// error: "on <dir> (<accounts>)". A process with no CLAUDE_CONFIG_DIR runs on
+// Claude's default for its home, which is named with why. A Windows process
+// that got none is named no dir: it may use a Windows-side setting that cannot
+// be seen from here.
+func (v ProcessAccountVerdict) runsOn() string {
+	switch {
+	case v.EffectiveSource == ProcessAccountEffectiveWindowsDefault || v.EffectiveConfigDir == "":
+		return "with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting)"
+	case v.EffectiveSource == ProcessAccountEffectiveDefault:
+		return fmt.Sprintf("on %s, Claude's default for its home (no CLAUDE_CONFIG_DIR, and %s)", v.EffectiveConfigDir, dirUsers(v.EffectiveAccounts))
+	}
+	return fmt.Sprintf("on %s%s", v.EffectiveConfigDir, accountsNote(v.EffectiveAccounts))
+}
+
+// dirUsers says which configured accounts use a dir, for runsOn.
+func dirUsers(accounts []string) string {
+	switch len(accounts) {
+	case 0:
+		return "no configured account uses that dir"
+	case 1:
+		return "account " + accounts[0] + " uses that dir"
+	}
+	return "accounts " + strings.Join(accounts, ", ") + " use that dir"
 }
 
 func accountsNote(accounts []string) string {
@@ -177,9 +230,9 @@ var processAccountProcFS = procFSReadable
 // processAccountSessionAlive reports whether the session's tmux session exists.
 var processAccountSessionAlive = tmuxSessionExists
 
-// processAccountPaneTree lists the processes of a tmux session's panes on the
-// server at a socket, shallowest first.
-var processAccountPaneTree = tmuxPaneProcessTreePIDs
+// processAccountPaneTree lists the processes of a tmux session's Claude pane
+// on the server at a socket, shallowest first (claudePaneProcessTreePIDs).
+var processAccountPaneTree = claudePaneProcessTreePIDs
 
 // processAccountArgv, processAccountExe and processAccountEnviron read one
 // process's argv, executable and config variables.
@@ -199,10 +252,11 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.
 // CLAUDE_CONFIG_DIR and falls back to ~/.claude; a wrapper between agent-deck
 // and Claude can change or drop the variable, and nothing else notices.
 //
-// The process is found in the pane's process tree: the outermost process that
-// is Claude itself (classifyClaudeProcess), never a wrapper, because
-// /proc/<pid>/environ is the environment a process was exec'd with and a
-// wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
+// The process is found in the process tree of the session's Claude pane, the
+// first pane of its first window (claudePaneProcessTreePIDs): the outermost
+// process that is Claude itself (classifyClaudeProcess), never a wrapper,
+// because /proc/<pid>/environ is the environment a process was exec'd with and
+// a wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
 // WSLENV are read.
 //
 // The verdict is unknown, never a failure, when there is nothing to compare or
@@ -332,17 +386,28 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 // judge compares the config dir Claude really got with the expected one, for
 // the session with this id.
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
+	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
+	// trims nothing, so neither does this. It is only cleaned below.
 	value := ""
 	if env.ConfigDirSet {
-		value = strings.TrimSpace(env.ConfigDir)
+		value = env.ConfigDir
 	}
 	if windows && !wslenvPasses(env.WSLENV, "CLAUDE_CONFIG_DIR") {
 		// WSL hands a Windows process only the variables WSLENV lists.
 		value = ""
 	}
 	switch {
+	case value != "" && windowsFormPath(value):
+		// Neither a Linux dir nor one WSL translates: not compared.
+		v.Reason = ProcessAccountWindowsFormConfigDir
+		return
+	case value != "" && windows && !wslenvTranslatesPath(env.WSLENV, "CLAUDE_CONFIG_DIR"):
+		// The same string as the expected dir would name another dir on
+		// Windows: not compared.
+		v.Reason = ProcessAccountWSLENVUntranslated
+		return
 	case value != "":
-		v.EffectiveConfigDir, v.EffectiveSource = cleanConfigDir(value), ProcessAccountEffectiveFromEnv
+		v.EffectiveConfigDir, v.EffectiveSource = filepath.Clean(value), ProcessAccountEffectiveFromEnv
 	case windows:
 		v.EffectiveConfigDir, v.EffectiveSource = "", ProcessAccountEffectiveWindowsDefault
 		if windowsDefaultClaudeDir.MatchString(filepath.ToSlash(expectedAccountDir)) {
@@ -424,10 +489,10 @@ func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
 	return !customCommand && claudeCommandForSession(title, groupPath) != "claude"
 }
 
-// findClaudeProcess reads the process tree of the panes of the tmux session ts
-// on the server at socket once, and returns the outermost Claude process with
-// the config variables of its environment. A non-empty reason says what is
-// missing; final says waiting cannot help.
+// findClaudeProcess reads the process tree of the Claude pane of the tmux
+// session ts on the server at socket once, and returns the outermost Claude
+// process with the config variables of its environment. A non-empty reason says
+// what is missing; final says waiting cannot help.
 func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
 	pids, _ := processAccountPaneTree(ts, socket)
 	if len(pids) == 0 {
@@ -504,16 +569,44 @@ func pathBase(p string) string {
 }
 
 // wslenvPasses reports whether WSLENV hands variable name to a Windows process
-// started from WSL. Entries are NAME/flags; /u alone means the other way only
-// (Windows into WSL), /w restores this direction.
+// started from WSL.
 func wslenvPasses(wslenv, name string) bool {
+	_, ok := wslenvEntry(wslenv, name)
+	return ok
+}
+
+// wslenvTranslatesPath reports whether WSLENV hands variable name to a Windows
+// process started from WSL as a path (/p) or a list of paths (/l), translated
+// to a Windows path. Without either, the process gets the Linux value itself.
+func wslenvTranslatesPath(wslenv, name string) bool {
+	flags, ok := wslenvEntry(wslenv, name)
+	return ok && strings.ContainsAny(flags, "pl")
+}
+
+// wslenvEntry returns the flags of the first WSLENV entry that hands variable
+// name to a Windows process started from WSL. Entries are NAME/flags; /u alone
+// means the other way only (Windows into WSL), /w restores this direction.
+func wslenvEntry(wslenv, name string) (flags string, ok bool) {
 	for _, entry := range strings.Split(wslenv, ":") {
 		key, flags, _ := strings.Cut(entry, "/")
 		if key == name && (!strings.Contains(flags, "u") || strings.Contains(flags, "w")) {
-			return true
+			return flags, true
 		}
 	}
-	return false
+	return "", false
+}
+
+// windowsFormPath reports whether a config dir value is written the Windows
+// way: a drive letter and a colon, or any backslash.
+func windowsFormPath(value string) bool {
+	if strings.Contains(value, `\`) {
+		return true
+	}
+	if len(value) < 2 || value[1] != ':' {
+		return false
+	}
+	c := value[0] | 0x20 // lower case, for a letter
+	return c >= 'a' && c <= 'z'
 }
 
 // parseClaudeEnviron keeps CLAUDE_CONFIG_DIR and WSLENV from a NUL-separated
@@ -551,6 +644,30 @@ func procFSReadable() bool {
 
 func tmuxSessionExists(ts *tmux.Session) bool {
 	return ts != nil && ts.Exists()
+}
+
+// claudePaneProcessTreePIDs lists the process tree of the Claude pane of the
+// tmux session ts on the server at socket: the first pane of its first window,
+// the pane a send to Claude types into (tmux.Session.PinForSend). A shell or
+// another Claude that a person runs in another window or pane of the session
+// is not the session's process.
+func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
+	if !tmuxSessionExists(ts) {
+		return nil, errors.New("process account probe: tmux session is unavailable")
+	}
+	// Bounded: see tmux.OutputBounded. The = matches the session name exactly,
+	// as tmux.Session.ProbePaneDead does, so a session that has just ended is
+	// never read as another one whose name starts with it.
+	out, err := tmux.OutputBounded(socket, "list-panes", "-t", "="+ts.Name+":^", "-F", "#{pane_pid}")
+	if err != nil {
+		return nil, fmt.Errorf("process account probe: list the Claude pane: %w", err)
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	panePIDs, paneErr := parsePositivePIDs([]byte(first), "tmux pane")
+	if len(panePIDs) == 0 {
+		return nil, paneErr
+	}
+	return paneProcessTreePIDs(panePIDs, paneErr)
 }
 
 // readProcArgv reads /proc/<pid>/cmdline. A process that rewrote its title

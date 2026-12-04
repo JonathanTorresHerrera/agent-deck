@@ -96,6 +96,7 @@ agent-deck launch -g book-keeper -c claude   # no path: lands on the group's def
 Notes:
 - `[path]` omitted: resolves the target group's `default_path`, then the global `default_path` config key, then cwd — the same chain as `add` (#1303). An explicit `.` always means the current directory.
 - If Claude's folder-trust prompt stops the `-m` message, the session stays started and saved, even with `--startup-query`. `launch` exits 1 with "started, message not sent". The `--json` error keeps the usual launch fields and adds `code: DELIVERY_FAILED`, `started: true`, `message_sent: false` and the `delivery` that `session send` would report. `dialog_blocked` means that nothing was typed. After a person has answered the prompt, check the session, then use `session send`. The same happens, with `composer_blocked` and `reason_code: agent_pane_unconfirmed`, when agent-deck can't confirm Claude's pane (see `session send`).
+- If the new Claude process runs on another account than the one it was launched with, `launch` exits 1 with `code: PROCESS_ACCOUNT_MISMATCH`, but the session is started, running and saved, so don't launch or start it again. The `-m` message is not sent. See [Process account mismatch](#process-account-mismatch).
 - `--account <name>` selects a named slot from `[profiles.<name>.claude].config_dir` for this session, matching `add --account`.
 - `--model <id>` and `--effort <level>` are the per-session overrides behind the TUI's Model ID and Reasoning effort rows (also on `add`). Effort levels: claude `low|medium|high|xhigh|max`, codex `minimal|low|medium|high|xhigh|max|ultra` plus any level the installed Codex advertises; other tools refuse the flag. When the installed Codex describes the chosen `--model`, only that model's levels are accepted. Both are echoed in `--json` output (`model`, `effort`) and by `session show --json`.
 - `--model` accepts any ID: the model lists are suggestions, not an allowlist, and an ID the list lacks is passed to the tool as is.
@@ -244,6 +245,7 @@ agent-deck session start <id|title> [-m "message"] [--attach] [--json] [-q]
 ```
 
 `-m` sends initial message after agent is ready. If Claude's folder-trust prompt stops it, or agent-deck can't confirm Claude's pane, the session stays started and saved, but is not attached. The command exits 1 with "started, message not sent", and `--json` adds the same fields as `launch`. With `--json=envelope`, the error code is `MESSAGE_NOT_SENT`, and those fields are in `error.data`.
+If the started Claude process runs on another account than the one the session was started with, the command exits 1 with `PROCESS_ACCOUNT_MISMATCH` while the session runs, and the `-m` message is not sent. See [Process account mismatch](#process-account-mismatch).
 `--attach` drops you into the session's pane after it starts (requires an interactive terminal; refused under `--json`). On a clean detach you return to the shell; without a TTY it exits non-zero, leaving the session started.
 Flags can be placed before or after the session identifier.
 
@@ -274,6 +276,72 @@ Supplying `--env` forces the requested restart past the recent-session guard.
 Use `--all --env KEY=VALUE` to inject the variable into every active session.
 Claude's existing protection that removes `TELEGRAM_*` variables from sessions
 that do not own a Telegram channel remains in effect.
+
+If the new Claude process runs on another account than the one the session was
+restarted with, the command exits 1 with `PROCESS_ACCOUNT_MISMATCH`, and the
+session is running. See [Process account mismatch](#process-account-mismatch).
+
+### Process account mismatch
+
+After `launch`, `session start` or `session restart` starts a Claude process,
+agent-deck compares the config dir that process really got with the one it
+launched it with (for a session on an account, that account's dir). It reads
+the environment the process started with (`/proc/<pid>/environ`, on Linux and
+WSL): `CLAUDE_CONFIG_DIR`, or Claude's default `~/.claude` when that is unset.
+A wrapper between agent-deck and Claude, such as a `claude` wrapper script on
+`PATH` that sets or drops `CLAUDE_CONFIG_DIR`, can make the two differ. The
+process is looked for in the session's Claude pane, the first pane of its
+first window, for up to 3 seconds.
+
+On a definite mismatch the command fails, and nothing is undone:
+
+- It exits 1 with error code `PROCESS_ACCOUNT_MISMATCH`.
+- The session is started, running and saved. Don't start it again.
+- With `-m`, the message is not sent. Nothing is typed into a session that
+  runs on another account.
+
+The error says where the process runs, what the session's record says, and the
+two ways out, for example:
+
+```text
+session s-0001 ("api") started and is running on /srv/claude/personal (account personal), but its record says account work (agent-deck launched it with /srv/claude/work): stop it and start it again (agent-deck session stop s-0001, then agent-deck session start s-0001), or switch it to the account it runs on (agent-deck session switch-account s-0001 personal)
+```
+
+- **Stop it and start it again**, once whatever changed the dir is gone. A
+  start through the same wrapper runs on the same dir again.
+- **Switch it** with `session switch-account` to the account the process really
+  runs on. The error names that account when the dir is exactly one configured
+  account's; otherwise it says `<account>`.
+
+`--json` adds these fields to the error (`success: false`, `error`, `code`):
+
+- `id` and `session_id` (the same value), `title`, and `tmux`,
+  `claude_session_id` and `account` when they are set;
+- `started: true` and `running: true`;
+- `process_account`, the verdict:
+  - `known` (the two dirs were compared), `match`, and `reason` (why not, when
+    `known` is false);
+  - `pid` of the Claude process;
+  - `expected_config_dir`, `expected_source` and `expected_accounts` (what
+    agent-deck launched it with);
+  - `effective_config_dir`, `effective_source` (`env`, `default` or
+    `windows-default`) and `effective_accounts` (what it really got);
+  - `expected_account_source`, for a worker scratch dir only;
+- with `-m`, the message fields: `message_sent: false`,
+  `delivery: "composer_blocked"`, `reason_code: "process_account_mismatch"`,
+  `submitted: false` and `confirmation: "failed"`.
+
+`launch` keeps its usual fields as well. With `--json=envelope` (`session start`,
+`session restart`), the code is the same and `error.data` holds `id`, `title`,
+`verb`, `started`, `running` and `process_account`; `tmux`, `claude_session_id`
+and `account` when they are set; and, with `-m`, `message_sent`, `delivery` and
+`reason_code`.
+
+A verdict that could not compare never fails a command. That covers no Claude
+process within the 3 seconds, no `/proc` (macOS), a remote or sandboxed
+session, a `[claude].command` alias, and a session with no config dir for
+agent-deck to export. `session audit-accounts` checks running sessions at any
+time.
 
 ### session fork (Claude, OpenCode, Pi, Codex, Oh My Pi)
 
@@ -639,6 +707,68 @@ agent-deck session switch-account "My Project" work
 ```
 
 Accounts are the profiles named in `config.toml` (`[profiles.<name>.claude].config_dir`).
+
+### session audit-accounts
+
+```bash
+agent-deck session audit-accounts [--json] [--all] [--log <path>]
+```
+
+A read-only audit of every live (non-archived) Claude session in the profile.
+It opens the registry read-only, lists transcript dirs without reading any
+transcript, and only looks at running processes (tmux, `/proc`). It lists the
+flagged sessions, or every session with `--all`. It exits 0 whether or not it
+flags anything, and 1 when the registry can't be read, `config.toml` can't be
+parsed or the `--log` file can't be written.
+
+| Issue | Meaning |
+|-------|---------|
+| `blank_account` | The record names no account, so every reader resolves the account from its own environment. |
+| `account_unconfigured` | The recorded account has no Claude `config_dir`. |
+| `transcript_in_other_account` | The exact transcript is under another account, not the recorded one. |
+| `transcript_keyed_elsewhere` | The transcript is in the recorded account, but under another working dir's key (a moved session). |
+| `transcript_ambiguous` | The recorded account holds two real copies of the exact transcript. |
+| `transcript_missing` | No configured account holds the exact transcript. |
+| `transcript_unreadable` | The recorded account could not be read, so whether it holds the transcript is unknown. |
+| `transcript_scan_incomplete` | Not found in any account the audit could read, but some account's project dirs could not be read. |
+| `process_account_mismatch` | The running Claude process got another config dir than the one agent-deck launches the session with. |
+| `process_account_unknown` | The session runs, but its pane, its Claude process or that process's environment could not be read (reason `no_pane`, `no_claude_process` or `environ_unreadable`). |
+
+Every row carries `process_account`, the verdict for the session's running
+Claude process. Its fields are listed under
+[Process account mismatch](#process-account-mismatch).
+
+- The audit does not wait for a process, so a Claude that is still starting
+  reads as `no_claude_process`.
+- The audit runs in a process of its own. Where the dir it expects comes from
+  its own `CLAUDE_CONFIG_DIR`, that says nothing about what the session was
+  started with, so the verdict is unknown with reason `expected_from_env`.
+- A stopped session has reason `not_running`, unless it is remote or
+  sandboxed (reason `remote` or `sandboxed`).
+- Only the three reasons in the table above are flagged. Every other unknown
+  reason (such as `expected_from_env`, `not_running`, `ambient`,
+  `alias_command`, `remote` or `sandboxed`) is reported in
+  `process_account.reason` and adds no issue.
+
+In the text output, each listed session gets a `process:` line with the verdict
+in one line, unless its reason is `not_running`. `--json` prints `profile`,
+`checked` (the sessions audited), `flagged` and `sessions` (the rows listed:
+`id`, `title`, `group`, `path`, `account`, `issues`, `process_account`, and,
+when set, `account_config_dir`, `claude_session_id`, `ambient_config_dir`,
+`ambient_source`, `transcript`, `found_under` and `detail`).
+
+`--log <path>` appends one JSON line per audited session, flagged or not, to
+`<path>`, which is created with mode 0600 if missing. Each line is a single
+write, so runs that share the file never interleave inside a line:
+
+```json
+{"time":"2026-12-03T22:45:00.123456789Z","session_id":"s-0001","account":"work","expected_config_dir":"/srv/claude/work","effective_config_dir":"/srv/claude/personal","effective_source":"env","verdict":"mismatch","reason":""}
+```
+
+- `time` is UTC, RFC 3339 with nanoseconds.
+- `account` is the recorded account (empty for none).
+- `verdict` is `match`, `mismatch` or `unknown`.
+- `reason` says why a verdict is unknown, and is empty otherwise.
 
 ## Fleet Recovery Commands
 
@@ -1185,3 +1315,6 @@ Commands accept:
 | 0 | Success |
 | 1 | Error |
 | 2 | Not found |
+
+`PROCESS_ACCOUNT_MISMATCH` exits 1, but the session started and is running.
+See [Process account mismatch](#process-account-mismatch).

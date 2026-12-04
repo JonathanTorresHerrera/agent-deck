@@ -40,7 +40,7 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		fmt.Println("  account_unconfigured          the recorded account has no Claude config_dir")
 		fmt.Println("  transcript_missing            no configured account holds the exact transcript")
 		fmt.Println("  process_account_mismatch      the running Claude process got another config dir than agent-deck launches it with")
-		fmt.Println("  process_account_unknown       the running Claude process could not be compared; the reason is given")
+		fmt.Println("  process_account_unknown       the session runs, but the config dir its Claude process got could not be verified")
 		fmt.Println()
 		fmt.Println("Nothing is written to the registry or to any session: the registry is opened read-only, transcripts")
 		fmt.Println("are only listed and running processes are only looked at. --log appends to its own file.")

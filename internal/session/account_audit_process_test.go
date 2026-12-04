@@ -97,7 +97,8 @@ func TestAuditClaudeSessionAccounts_ReportsTheProcessAccount(t *testing.T) {
 
 // The audit runs in a process of its own. An expectation that comes from ITS
 // CLAUDE_CONFIG_DIR says nothing about what the process that started the
-// session exported, so it cannot prove a mismatch.
+// session exported, so it cannot prove a mismatch. The verdict is unknown, and
+// it is not flagged: the audit saw nothing wrong with the session.
 func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(t *testing.T) {
 	home, work, personal := probeAccountsFixture(t, "")
 	t.Setenv("CLAUDE_CONFIG_DIR", work)
@@ -109,9 +110,59 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || !hasIssue(rows[0].Issues, AuditProcessAccountUnknown) || hasIssue(rows[0].Issues, AuditProcessAccountMismatch) ||
+	if len(rows) != 1 || hasIssue(rows[0].Issues, AuditProcessAccountUnknown) || hasIssue(rows[0].Issues, AuditProcessAccountMismatch) ||
 		rows[0].ProcessAccount == nil || rows[0].ProcessAccount.Known || rows[0].ProcessAccount.Reason != ProcessAccountExpectedFromEnv {
-		t.Fatalf("rows = %+v; want %s (%s), not a mismatch", rows, AuditProcessAccountUnknown, ProcessAccountExpectedFromEnv)
+		t.Fatalf("rows = %+v; want process_account unknown (%s), flagged neither %s nor %s",
+			rows, ProcessAccountExpectedFromEnv, AuditProcessAccountUnknown, AuditProcessAccountMismatch)
+	}
+}
+
+// everyProcessAccountReason lists every reason a verdict can be unknown for.
+var everyProcessAccountReason = []string{
+	ProcessAccountNotClaude, ProcessAccountAmbient, ProcessAccountAliasCommand, ProcessAccountRemote,
+	ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
+	ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
+	ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
+	ProcessAccountWindowsFormConfigDir, ProcessAccountExpectedFromEnv,
+}
+
+// unverifiedProcessAccountReasons are the reasons an observer flags: the
+// session runs, but which config dir its Claude process got could not be
+// verified.
+var unverifiedProcessAccountReasons = map[string]bool{
+	ProcessAccountNoPane: true, ProcessAccountNoClaudeProcess: true, ProcessAccountEnvironUnreadable: true,
+	ProcessAccountScratchSourceUnknown: true, ProcessAccountWSLENVUntranslated: true, ProcessAccountWindowsFormConfigDir: true,
+}
+
+// The audit flags an unknown verdict only where the session runs and which
+// config dir its Claude process got could not be verified: the probe could not
+// read its pane, its Claude process or that process's environment, or what the
+// process got cannot be held to a dir from here (a worker scratch whose account
+// cannot be told, a dir handed to a Windows Claude untranslated, or one written
+// the Windows way). Every other reason is by design, with nothing to compare or
+// no way to compare from here, and adds no issue. Either way the row's
+// process_account keeps the verdict.
+func TestAuditClaudeSessionAccounts_FlagsOnlyAnUnverifiedProcessAccount(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	for _, reason := range everyProcessAccountReason {
+		t.Run(reason, func(t *testing.T) {
+			verdict := ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: work, ExpectedSource: "account"}
+			stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return verdict })
+			rows, err := AuditClaudeSessionAccounts([]*Instance{probeInstance(home, "work")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].ProcessAccount == nil || !reflect.DeepEqual(*rows[0].ProcessAccount, verdict) {
+				t.Fatalf("rows = %+v; want one row whose process_account is the probe's verdict %+v", rows, verdict)
+			}
+			want := unverifiedProcessAccountReasons[reason]
+			if got := hasIssue(rows[0].Issues, AuditProcessAccountUnknown); got != want {
+				t.Errorf("issues %v: %s flagged = %v; want %v", rows[0].Issues, AuditProcessAccountUnknown, got, want)
+			}
+			if hasIssue(rows[0].Issues, AuditProcessAccountMismatch) {
+				t.Errorf("issues %v: an unknown verdict is never a mismatch", rows[0].Issues)
+			}
+		})
 	}
 }
 
@@ -152,6 +203,28 @@ func TestObservedProcessAccount(t *testing.T) {
 				t.Fatalf("ObservedProcessAccount(%+v) = %+v; want %+v", tc.in, got, want)
 			}
 		})
+	}
+}
+
+// Observers flag the same sessions through one predicate: an unknown verdict
+// with one of the six reasons that leave a running session's process account
+// unverified. A compared verdict is never unverified, whatever its reason.
+func TestProcessAccountUnverified(t *testing.T) {
+	for _, reason := range everyProcessAccountReason {
+		v := ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: "/srv/claude/work", ExpectedSource: "account"}
+		if got, want := ProcessAccountUnverified(v), unverifiedProcessAccountReasons[reason]; got != want {
+			t.Errorf("ProcessAccountUnverified(unknown, %s) = %v; want %v", reason, got, want)
+		}
+	}
+	for _, v := range []ProcessAccountVerdict{
+		{},
+		{Known: true, Match: true, PID: 41},
+		{Known: true, PID: 41},
+		{Known: true, Reason: ProcessAccountNoPane},
+	} {
+		if ProcessAccountUnverified(v) {
+			t.Errorf("ProcessAccountUnverified(%+v) = true; want false", v)
+		}
 	}
 }
 

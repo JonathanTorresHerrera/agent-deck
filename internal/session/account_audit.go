@@ -40,8 +40,11 @@ const (
 	// AuditProcessAccountMismatch: the session's running Claude process got
 	// another config dir than the one agent-deck launches it with.
 	AuditProcessAccountMismatch = "process_account_mismatch"
-	// AuditProcessAccountUnknown: the session is running, but its process's
-	// config dir could not be compared; the row's process_account says why.
+	// AuditProcessAccountUnknown: the session is running, but which config dir
+	// its Claude process got could not be verified (ProcessAccountUnverified):
+	// its pane, its Claude process or that process's environment could not be
+	// read, or the process got a dir the audit cannot hold it to. The row's
+	// process_account says why.
 	AuditProcessAccountUnknown = "process_account_unknown"
 )
 
@@ -142,15 +145,17 @@ func AuditClaudeSessionAccounts(instances []*Instance) ([]AccountAuditRow, error
 // auditProcessAccount asks the session's running process which config dir it
 // really got, without waiting for one to appear. The audit did not start the
 // session, so the verdict is the one an observer may state
-// (ObservedProcessAccount). A session that is not running has no process to
-// ask and adds no issue.
+// (ObservedProcessAccount). A mismatch is always flagged. An unknown verdict
+// is flagged only where the session runs and its process account could not be
+// verified (ProcessAccountUnverified). Any other reason is by design and adds
+// no issue. The row's process_account keeps the verdict either way.
 func auditProcessAccount(row *AccountAuditRow, inst *Instance) {
 	v := ObservedProcessAccount(processAccountProbe(inst, 0))
 	row.ProcessAccount = &v
 	switch {
 	case v.Mismatch():
 		row.Issues = append(row.Issues, AuditProcessAccountMismatch)
-	case !v.Known && v.Reason != ProcessAccountNotRunning:
+	case ProcessAccountUnverified(v):
 		row.Issues = append(row.Issues, AuditProcessAccountUnknown)
 	}
 }

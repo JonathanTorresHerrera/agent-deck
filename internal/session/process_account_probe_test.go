@@ -229,6 +229,82 @@ func TestProbeProcessAccount_WSLExeOnAWindowsHomeExpectationIsUnknown(t *testing
 	}
 }
 
+// Two values the probe cannot read as a dir are unknown, each with its own
+// reason, and never a match or a mismatch:
+//   - WSLENV hands a Windows claude.exe CLAUDE_CONFIG_DIR without /p or /l,
+//     so the process gets the Linux path itself, which Windows does not read
+//     as that dir;
+//   - the value in the WSL-side environment is written the Windows way (a
+//     drive letter, or backslashes): Claude on Linux reads it as a relative
+//     path, and which dir a Windows process makes of it cannot be told here.
+//
+// The reasons are written out, not named, because JSON readers see them.
+func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	windowsExe := func(value, wslenv string) fakeProcess {
+		return fakeProcess{argv: []string{"/init", "/mnt/c/Users/u/.local/bin/claude.exe"}, exe: "/init",
+			env: &processClaudeEnv{ConfigDir: value, ConfigDirSet: true, WSLENV: wslenv}}
+	}
+	native := func(value string) fakeProcess {
+		return fakeProcess{argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)}
+	}
+	for _, tc := range []struct {
+		name   string
+		p      fakeProcess
+		reason string
+	}{
+		{"a Windows process handed the Linux path untranslated", windowsExe(work, "CLAUDE_CONFIG_DIR"), "wslenv_untranslated"},
+		{"a Windows process handed it with the direction flag only", windowsExe(work, "AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/w"), "wslenv_untranslated"},
+		{"a drive letter in a Linux process", native(`C:\Users\u\.claude-work`), "windows_form_config_dir"},
+		{"a drive letter with forward slashes", native("C:/Users/u/.claude-work"), "windows_form_config_dir"},
+		{"backslashes in a Linux process", native(`accounts\work`), "windows_form_config_dir"},
+		{"a Windows-form value handed to a Windows process", windowsExe(`C:\Users\u\.claude-work`, "CLAUDE_CONFIG_DIR/p"), "windows_form_config_dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{101: tc.p}})
+			v := ProbeProcessAccount(probeInstance(home, "work"), 0)
+			if v.Known || v.Match || v.Reason != tc.reason || v.PID != 101 {
+				t.Fatalf("verdict = %+v; want unknown %q for pid 101, neither a match nor a mismatch", v, tc.reason)
+			}
+		})
+	}
+}
+
+// Claude takes CLAUDE_CONFIG_DIR as it got it: it expands no ~ and no $VAR,
+// and trims nothing. The probe compares that value, only cleaned, so a value
+// that names the expected dir once expanded or trimmed names another dir.
+// probeAccountsFixture puts the work account's dir at ~/accounts/work.
+func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	t.Setenv("PROBE_EMPTY", "")
+	probe := func(t *testing.T, value string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)},
+		}})
+		return ProbeProcessAccount(probeInstance(home, "work"), 0)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"a tilde", "~/accounts/work"},
+		{"a variable", "$HOME/accounts/work"},
+		{"a variable set to nothing", work + "${PROBE_EMPTY}"},
+		{"surrounding spaces", " " + work + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := probe(t, tc.value)
+			if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(tc.value) {
+				t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(tc.value), work)
+			}
+		})
+	}
+	t.Run("doubled and trailing slashes name the same dir", func(t *testing.T) {
+		v := probe(t, strings.Replace(work, "/accounts/", "//accounts/", 1)+"/")
+		if !v.Known || !v.Match || v.EffectiveConfigDir != work {
+			t.Fatalf("verdict = %+v; want a known match on %s", v, work)
+		}
+	})
+}
+
 // A shell wrapper named claude is not Claude: its environment is the one it
 // was started with, before it changed anything. Neither is an unrelated
 // Windows program.
@@ -514,21 +590,27 @@ func TestClassifyClaudeProcess(t *testing.T) {
 
 func TestWSLENVPasses(t *testing.T) {
 	for _, tc := range []struct {
-		wslenv string
-		want   bool
+		wslenv     string
+		want       bool
+		translated bool // as a path (/p) or a list of paths (/l)
 	}{
-		{"", false},
-		{"AGENTDECK_INSTANCE_ID", false},
-		{"CLAUDE_CONFIG_DIR", true},
-		{"CLAUDE_CONFIG_DIR/p", true},
-		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true},
-		{"CLAUDE_CONFIG_DIR/up", false},
-		{"CLAUDE_CONFIG_DIR/u", false},
-		{"CLAUDE_CONFIG_DIR/wp", true},
-		{"CLAUDE_CONFIG_DIRX/p", false},
+		{"", false, false},
+		{"AGENTDECK_INSTANCE_ID", false, false},
+		{"CLAUDE_CONFIG_DIR", true, false},
+		{"CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/l", true, true},
+		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/up", false, false},
+		{"CLAUDE_CONFIG_DIR/u", false, false},
+		{"CLAUDE_CONFIG_DIR/w", true, false},
+		{"CLAUDE_CONFIG_DIR/wp", true, true},
+		{"CLAUDE_CONFIG_DIRX/p", false, false},
 	} {
 		if got := wslenvPasses(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.want {
 			t.Errorf("wslenvPasses(%q) = %v; want %v", tc.wslenv, got, tc.want)
+		}
+		if got := wslenvTranslatesPath(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.translated {
+			t.Errorf("wslenvTranslatesPath(%q) = %v; want %v", tc.wslenv, got, tc.translated)
 		}
 	}
 }
