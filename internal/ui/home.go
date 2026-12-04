@@ -18272,6 +18272,9 @@ func (h *Home) attachSession(inst *session.Instance) tea.Cmd {
 			// it keeps tracking Claude's session name across reloads.
 			h.pendingTitleChanges[inst.ID] = pendingTitle{title: newName, locked: inst.TitleLocked}
 			h.invalidatePreviewCache(inst.ID)
+			// A title can select a conductor's config dir, so the Process
+			// line's result, and a probe still running, describe the old one.
+			h.invalidateProcessAccount(inst.ID)
 			h.rebuildFlatItems()
 			h.saveInstances()
 			uiLog.Info("title_reconciled_on_attach",
