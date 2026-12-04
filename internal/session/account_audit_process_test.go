@@ -97,7 +97,8 @@ func TestAuditClaudeSessionAccounts_ReportsTheProcessAccount(t *testing.T) {
 
 // The audit runs in a process of its own. An expectation that comes from ITS
 // CLAUDE_CONFIG_DIR says nothing about what the process that started the
-// session exported, so it cannot prove a mismatch.
+// session exported, so it cannot prove a mismatch. The verdict is unknown, and
+// it is not flagged: the audit saw nothing wrong with the session.
 func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(t *testing.T) {
 	home, work, personal := probeAccountsFixture(t, "")
 	t.Setenv("CLAUDE_CONFIG_DIR", work)
@@ -109,9 +110,48 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || !hasIssue(rows[0].Issues, AuditProcessAccountUnknown) || hasIssue(rows[0].Issues, AuditProcessAccountMismatch) ||
+	if len(rows) != 1 || hasIssue(rows[0].Issues, AuditProcessAccountUnknown) || hasIssue(rows[0].Issues, AuditProcessAccountMismatch) ||
 		rows[0].ProcessAccount == nil || rows[0].ProcessAccount.Known || rows[0].ProcessAccount.Reason != ProcessAccountExpectedFromEnv {
-		t.Fatalf("rows = %+v; want %s (%s), not a mismatch", rows, AuditProcessAccountUnknown, ProcessAccountExpectedFromEnv)
+		t.Fatalf("rows = %+v; want process_account unknown (%s), flagged neither %s nor %s",
+			rows, ProcessAccountExpectedFromEnv, AuditProcessAccountUnknown, AuditProcessAccountMismatch)
+	}
+}
+
+// The audit flags an unknown verdict only where the session runs but the probe
+// could not see into it: its pane, its Claude process, or that process's
+// environment. Every other reason is by design, with nothing to compare or no
+// way to compare from here, and is not flagged; the row's process_account still
+// gives the reason.
+func TestAuditClaudeSessionAccounts_FlagsAnUnknownVerdictOnlyWhereItCouldNotLook(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	flagged := map[string]bool{
+		ProcessAccountNoPane: true, ProcessAccountNoClaudeProcess: true, ProcessAccountEnvironUnreadable: true,
+	}
+	for _, reason := range []string{
+		ProcessAccountNotClaude, ProcessAccountAmbient, ProcessAccountAliasCommand, ProcessAccountRemote,
+		ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
+		ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
+		ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
+		ProcessAccountWindowsFormConfigDir, ProcessAccountExpectedFromEnv,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict {
+				return ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: work, ExpectedSource: "account"}
+			})
+			rows, err := AuditClaudeSessionAccounts([]*Instance{probeInstance(home, "work")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].ProcessAccount == nil || rows[0].ProcessAccount.Reason != reason {
+				t.Fatalf("rows = %+v; want one row whose process_account gives %s", rows, reason)
+			}
+			if got := hasIssue(rows[0].Issues, AuditProcessAccountUnknown); got != flagged[reason] {
+				t.Errorf("issues %v: %s flagged = %v; want %v", rows[0].Issues, AuditProcessAccountUnknown, got, flagged[reason])
+			}
+			if hasIssue(rows[0].Issues, AuditProcessAccountMismatch) {
+				t.Errorf("issues %v: an unknown verdict is never a mismatch", rows[0].Issues)
+			}
+		})
 	}
 }
 
