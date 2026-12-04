@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 // HarnessSwitchOptions is the common execution input for the CLI and TUI.
@@ -1218,11 +1220,75 @@ func commitNativeSwitchAccount(path string, j *switchJournal, inst *Instance, ac
 	stub.transcriptProof = nativeSwitchCommitProof(j)
 	setNativeSwitchTranscript(stub, j)
 	if err := storage.CommitNativeHarnessSwitch(inst, stub); err != nil {
+		if errors.Is(err, statedb.ErrNativeSwitchSourceConflict) {
+			if stoppedErr := leaveStoppedIfRecordMoved(path, j, inst, storage); stoppedErr != nil {
+				return false, stoppedErr
+			}
+		}
 		cause := fmt.Errorf("persist account to session record: %w", err)
 		_, rollbackErr := switchFailedAfterStop(path, j, inst, wasRunning, cause)
 		return false, rollbackErr
 	}
 	return true, nil
+}
+
+// ErrSwitchRecordChanged is wrapped by the error of a switch whose session
+// record changed, or was removed, after the switch read it: its commit was
+// refused once the session had been stopped. Unlike ErrStaleSessionRecord,
+// which means nothing was stopped, the session was left stopped, because
+// restarting it would run it on an account its record no longer names.
+// Starting it again runs it on the account its record names.
+var ErrSwitchRecordChanged = errors.New("session record changed during the switch")
+
+// leaveStoppedIfRecordMoved handles a commit refused because the session's
+// record no longer matches the switch's source. When the record still names
+// the source's account and tool (another field changed), it returns nil, and
+// the caller restores and restarts the source as for any failed commit.
+// Otherwise it restores the source in memory, starts nothing, fails the
+// journal, and returns an error wrapping ErrSwitchRecordChanged that says what
+// the record names now. A Codex rollout the switch installed stays when the
+// record names the target, whose next start resumes it, and when the record
+// could not be read; it is undone when the record names neither or is gone.
+func leaveStoppedIfRecordMoved(path string, j *switchJournal, inst *Instance, storage *Storage) error {
+	row, readErr := storage.GetDB().LoadInstanceByID(j.Source.InstanceID)
+	if readErr == nil && row != nil && recordNamesIdentity(row, j.Source) {
+		return nil
+	}
+	var cause error
+	switch {
+	case readErr != nil:
+		cause = fmt.Errorf("%w, and reading it again failed: %v; session %s was left stopped. Start it again to run it on the account its record names",
+			ErrSwitchRecordChanged, readErr, j.Source.InstanceID)
+	case row == nil:
+		cause = fmt.Errorf("%w: it was removed; session %s was left stopped, and has no record left to start it from",
+			ErrSwitchRecordChanged, j.Source.InstanceID)
+	default:
+		cause = fmt.Errorf("%w: it now names account %q and tool %q; session %s was left stopped. Start it again to run it on the account its record names",
+			ErrSwitchRecordChanged, strings.TrimSpace(row.Account), strings.TrimSpace(row.Tool), j.Source.InstanceID)
+	}
+	restoreSwitchIdentity(inst, j.Source, j.Source.Command)
+	if j.WasRunning {
+		// The restore puts back the status from before the stop, but the stop
+		// ended the process and nothing here starts it again.
+		inst.Status = StatusStopped
+	}
+	if readErr == nil && (row == nil || !recordNamesIdentity(row, j.Target)) {
+		if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
+			cause = fmt.Errorf("%w; cleanup: %v", cause, cleanupErr)
+		}
+	}
+	j.State, j.Failure, j.UpdatedAt = switchFailed, cause.Error(), time.Now()
+	if err := writeSwitchJournal(path, j); err != nil {
+		cause = fmt.Errorf("%w; failed to persist switch failure: %v", cause, err)
+	}
+	return cause
+}
+
+// recordNamesIdentity reports whether a stored record names id's account and
+// tool, compared as the start guard compares them (checkStoredRecordUnchanged).
+func recordNamesIdentity(row *statedb.InstanceRow, id switchIdentity) bool {
+	return strings.TrimSpace(row.Account) == strings.TrimSpace(id.Account) &&
+		storedToolStillMatches(strings.TrimSpace(row.Tool), strings.TrimSpace(nativeSwitchStorageIdentity(id).Tool))
 }
 
 // revertNativeSwitchStorage undoes an already-acknowledged storage account

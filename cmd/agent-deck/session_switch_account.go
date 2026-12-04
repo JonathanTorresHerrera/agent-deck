@@ -123,7 +123,9 @@ func handleSessionSwitchAccount(profile string, args []string) {
 	}
 
 	if err := session.CommitAccountSwitch(storage, inst, result); err != nil {
-		logged := &session.SwitchAttemptError{AttemptID: result.AttemptID, Cause: fmt.Errorf("failed to save session state: %w", err)}
+		// The switch already wrote its own receipt line; say the save failed.
+		saveErr := fmt.Errorf("failed to save session state: %w", err)
+		logged := &session.SwitchAttemptError{AttemptID: result.AttemptID, Cause: errors.Join(saveErr, session.RecordAccountSwitchSaveFailure(inst, *trigger, result, saveErr))}
 		out.ErrorWithData(logged.Error(), ErrCodeInvalidOperation, map[string]any{
 			"attempt_id": result.AttemptID, "operation_id": result.OperationID,
 			"account_committed": result.AccountCommitted, "record_only": result.RecordOnly, "transcript_installed": result.TranscriptInstalled,

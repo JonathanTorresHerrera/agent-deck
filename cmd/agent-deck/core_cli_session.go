@@ -348,6 +348,9 @@ func restartRowsJSON(rows []core.RestartRow) []map[string]interface{} {
 		if row.Error != "" {
 			m["error"] = row.Error
 		}
+		if row.Code != "" {
+			m["code"], _ = legacyErrorCode(row.Code)
+		}
 		if row.SpawnFailure != nil {
 			m["spawn_failure"] = spawnFailureJSON(row.SpawnFailure)
 		}

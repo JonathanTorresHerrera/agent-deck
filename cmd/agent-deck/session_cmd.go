@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asheshgoplani/agent-deck/internal/clipboard"
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/health"
 	"github.com/asheshgoplani/agent-deck/internal/jujutsu"
@@ -404,6 +405,10 @@ func handleSessionStart(profile string, args []string) {
 		os.Exit(1)
 	}
 
+	// Start returned nil, or StartWithMessage held its message, but the new
+	// Claude process runs on another account: the session is running and
+	// saved, and nothing is undone.
+	exitProcessAccountMismatch(out, profile, "start", inst, nil, messageErr)
 	if messageErr != nil {
 		tmuxName := ""
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
@@ -942,6 +947,13 @@ func handleSessionRestart(profile string, args []string) {
 		os.Exit(1)
 	}
 
+	// The restart succeeded, but its Claude process runs on another account:
+	// the session is running and saved, and nothing is undone.
+	if reportProcessAccountMismatch(out, "restart", inst, nil, nil) {
+		session.RecordSessionEvent(profile, inst.ID, health.KindRestart, nil)
+		os.Exit(1)
+	}
+
 	// Output success
 	data := map[string]interface{}{
 		"success": true,
@@ -986,8 +998,9 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 	// inside the sweep where a slow health volume would delay every remaining
 	// session's restart (same reasoning as handleSessionStop).
 	restarted := make([]string, 0, len(active))
+	mismatched := 0
 
-	sweep := session.NewBootSweep()
+	sweep := newRestartAllSweep()
 	sweepResult := sweep.Run(active, func(inst *session.Instance) error {
 		result := map[string]interface{}{
 			"id":    inst.ID,
@@ -1034,6 +1047,22 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 			inst.PostStartSync(3 * time.Second)
 		}
 
+		// The restart itself succeeded, but its new Claude process may run on
+		// another account. That row fails with the error a single restart
+		// reports (core.ProcessAccountFailure), and the session is left
+		// running. It is still a boot of the sweep, judged for auth like any
+		// other, so nil is returned to the sweep.
+		if ce := core.ProcessAccountFailure("restart", inst, nil); ce != nil {
+			if !out.jsonMode {
+				fmt.Fprintf(os.Stderr, "  Error: %s\n", ce.Message)
+			}
+			result["success"] = false
+			result["error"] = ce.Message
+			result["code"] = ErrCodeProcessAccountMismatch
+			mismatched++
+			return nil
+		}
+
 		result["success"] = true
 		if warning != "" {
 			result["warning"] = warning
@@ -1044,6 +1073,7 @@ func restartAllSessions(profile string, out *CLIOutput, storage *session.Storage
 		}
 		return nil
 	})
+	sweepResult = withProcessAccountMismatches(sweepResult, mismatched)
 
 	ordered := restartAllSessionRecords(results, sweepResult.Attempts)
 	for _, attempt := range sweepResult.Attempts {
@@ -4256,8 +4286,9 @@ const (
 	// typed. The text may have been typed.
 	deliverySendFailed = "send_failed"
 	// deliveryComposerBlocked: no input sent because composer safety was not
-	// established, or (reason agent_pane_unconfirmed) the session's Claude
-	// pane could not be confirmed.
+	// established, (reason agent_pane_unconfirmed) the session's Claude pane
+	// could not be confirmed, or (reason process_account_mismatch) a start's
+	// new Claude process runs on another account than it was launched with.
 	deliveryComposerBlocked = "composer_blocked"
 	// deliveryTargetBusy: no input sent because another send still held the
 	// per-target lock after the bounded wait (messaging audit P2-2, #2104).

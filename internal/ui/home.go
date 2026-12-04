@@ -359,6 +359,14 @@ type Home struct {
 	contextReportMu    sync.RWMutex
 	contextReportCache map[string]contextReportEntry
 
+	// Process-account cache for the preview's Process line (TTL
+	// processAccountCacheTTL). A probe reads tmux and /proc, so it runs in a
+	// tea.Cmd and View only reads this.
+	processAccountMu       sync.Mutex
+	processAccountCache    map[string]processAccountEntry // session ID -> last probe result
+	processAccountInFlight map[string]uint64              // session ID -> gen of the probe still running
+	processAccountGen      uint64                         // last gen handed out
+
 	// State
 	cursor              int                     // Selected item index in flatItems
 	viewOffset          int                     // First visible item index (for scrolling)
@@ -8278,6 +8286,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case sessionDeletedMsg:
+		h.invalidateProcessAccount(msg.deletedID)
 		// CRITICAL FIX: Skip processing during reload to prevent state corruption
 		h.reloadMu.Lock()
 		reloading := h.isReloading
@@ -8358,6 +8367,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, hookCleanupCmd(cleanup, cleanupDone)
 
 	case sessionClosedMsg:
+		h.invalidateProcessAccount(msg.sessionID)
 		// Keep session metadata, just reflect runtime termination state.
 		if msg.killErr != nil {
 			h.setError(fmt.Errorf("failed to close session: %w", msg.killErr))
@@ -8381,6 +8391,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case sessionArchivedMsg:
+		h.invalidateProcessAccount(msg.sessionID)
 		if msg.killErr != nil {
 			h.setError(fmt.Errorf("failed to archive: %w", msg.killErr))
 			return h, nil
@@ -8412,6 +8423,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case sessionRestoredMsg:
+		if msg.instance != nil {
+			h.invalidateProcessAccount(msg.instance.ID)
+		}
 		h.reloadMu.Lock()
 		reloading := h.isReloading
 		h.reloadMu.Unlock()
@@ -8498,6 +8512,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case accountSwitchedMsg:
+		h.invalidateProcessAccount(msg.sessionID)
 		// Completion belongs to exactly the generation and source snapshot that
 		// launched it. An old completion must not clear a newer spinner or force
 		// save a replacement instance loaded by the watcher.
@@ -8545,11 +8560,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// snapshot here can be stale after an independent status sweep and
 			// would either conflict or overwrite unrelated registry changes.
 			if h.storage == nil {
-				msg.err = fmt.Errorf("persist native switch: storage is unavailable")
+				msg.err = h.recordSwitchSaveFailure(current, msg.nativeResult, fmt.Errorf("persist native switch: storage is unavailable"))
 				msg.pending = false
 				msg.summary = "status=failed; recovery_required=true; storage is unavailable"
 			} else if err := h.storage.CommitNativeHarnessSwitch(current, msg.nativeResult); err != nil {
-				msg.err = fmt.Errorf("persist native switch: %w", err)
+				msg.err = h.recordSwitchSaveFailure(current, msg.nativeResult, fmt.Errorf("persist native switch: %w", err))
 				msg.pending = false
 				msg.summary = fmt.Sprintf("status=failed; recovery_required=true; %v", msg.err)
 			} else {
@@ -8639,6 +8654,8 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case sessionRestartedMsg:
+		// Even a failed restart may have stopped the process the result describes.
+		h.invalidateProcessAccount(msg.sessionID)
 		if msg.err != nil {
 			// Restart failed - clear resuming animation immediately so user can retry.
 			delete(h.resumingSessions, msg.sessionID)
@@ -8705,6 +8722,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case mcpRestartedMsg:
+		if msg.session != nil {
+			h.invalidateProcessAccount(msg.session.ID)
+		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to restart session for MCP changes: %w", msg.err))
 			return h, nil
@@ -9583,6 +9603,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, h.fetchPreview(inst, msg.previewKey, msg.windowIndex))
 			}
 
+			// Process line: probe which account the session's Claude process got.
+			if cmd := h.fetchProcessAccount(inst, time.Now()); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+
 			// Analytics fetch (for Claude/Gemini sessions with analytics enabled)
 			// Use TTL cache - only fetch if cache miss/expired and not already fetching
 			tickTool := inst.GetToolThreadSafe()
@@ -9680,6 +9705,10 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.previewCacheMu.Unlock()
 		return h, nil
 
+	case processAccountFetchedMsg:
+		h.storeProcessAccount(msg, time.Now())
+		return h, nil
+
 	case analyticsFetchedMsg:
 		// Async analytics parsing complete - update TTL cache
 		h.analyticsFetchingID = ""
@@ -9742,6 +9771,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case worktreeFinishResultMsg:
+		h.invalidateProcessAccount(msg.sessionID)
 		if msg.err != nil {
 			// Show error in dialog (user can go back or cancel)
 			if h.worktreeFinishDialog.IsVisible() {
@@ -10166,8 +10196,14 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Tell the fleet watch what this TUI runs and why it has not
 		// restarted (update --check --json).
 		h.maybeWriteHeartbeat(now)
+		// Process line: probe the selected session again once its result has
+		// expired or was dropped, but not while the cursor is still moving.
+		var processAccountCmd tea.Cmd
+		if selectedInst != nil && !h.isNavigating {
+			processAccountCmd = h.fetchProcessAccount(selectedInst, now)
+		}
 
-		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd}
+		cmds := []tea.Cmd{h.tick(), previewCmd, remoteFetchCmd, remoteLatencyCmd, h.syncRemotePaneWatch(), updateCheckCmd, binaryProbeCmd, autoRestartCmd, processAccountCmd}
 		if h.fullRepaint {
 			cmds = append(cmds, tea.ClearScreen)
 		}
@@ -14767,6 +14803,13 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		titleChanged := false
 		hadRestartRequired := false
 		var postCommits []func()
+		// Drop the Process line's result, and disown a probe still running,
+		// before the first write: both answer for the record these writes
+		// change (a title can select a conductor's config dir), and a field
+		// that fails stops the save with the fields before it written.
+		// invalidateProcessAccount takes its own lock, so it runs before
+		// instancesMu is held and the two locks never nest.
+		h.invalidateProcessAccount(sessionID)
 		h.instancesMu.Lock()
 		for _, c := range orderedChanges {
 			_, postCommit, err := session.SetField(inst, c.Field, c.Value, nil)
@@ -15210,6 +15253,10 @@ func (h *Home) handleGroupDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					locked := true // SetField(FieldTitle) locks; default for the nil-inst path
 					var postCommit func()
 					var setErr error
+					// A title can select a conductor's config dir, so drop the
+					// Process line's result before the title changes. This takes
+					// its own lock, so it comes before instancesMu.
+					h.invalidateProcessAccount(sessionID)
 					h.instancesMu.Lock()
 					if inst := h.getInstanceByID(sessionID); inst != nil {
 						_, postCommit, setErr = session.SetField(inst, session.FieldTitle, newName, nil)
@@ -17607,6 +17654,13 @@ func nativeHarnessSwitchMessage(msg accountSwitchedMsg, result *session.HarnessS
 		msg.summary += "; record repaired, nothing copied"
 	}
 	return msg
+}
+
+// recordSwitchSaveFailure appends a failed receipt line for a switch whose
+// registry save failed after the executor wrote its own receipt, and returns
+// the error to show: the save error, joined with any failure to write the line.
+func (h *Home) recordSwitchSaveFailure(inst *session.Instance, result *session.HarnessSwitchResult, saveErr error) error {
+	return errors.Join(saveErr, session.RecordSwitchSaveFailure(inst, "tui", result, saveErr))
 }
 
 // switchSourceSnapshot reads route metadata without mutating it. A malformed
@@ -24354,6 +24408,7 @@ func (h *Home) renderPreviewPane(width, height int) string {
 		// Section divider for Claude info
 		agentHdr = h.writePreviewSectionHeader(&b, previewSectionAgent, "Claude"+agentSeat, width-4) // Patch 38
 		renderSeatUsageLines(&b, selected, width-4)                                                  // Patch 54
+		h.renderProcessAccountLine(&b, selected, selectedStatus, width-4)
 
 		labelStyle := lipgloss.NewStyle().Foreground(ColorText)
 		valueStyle := lipgloss.NewStyle().Foreground(ColorText)

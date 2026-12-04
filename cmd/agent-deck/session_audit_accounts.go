@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
@@ -13,17 +15,21 @@ import (
 
 // handleSessionAuditAccounts lists every live Claude session whose record
 // cannot name its seat (blank account) or whose exact transcript is not under
-// its recorded account (WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 item 6).
+// its recorded account, and every running one whose Claude process got another
+// config dir than the one agent-deck launches it with.
 //
 // Strictly read-only: the registry is opened with SQLite mode=ro and
-// query_only (no migrations, no WAL checkpoint), config is only parsed, and
-// transcript homes are only listed — transcript contents are never read.
+// query_only (no migrations, no WAL checkpoint), config is only parsed,
+// transcript homes are only listed — transcript contents are never read — and
+// running processes are only looked at (tmux pane list, /proc). --log appends
+// to its own file.
 func handleSessionAuditAccounts(profile string, args []string) {
 	fs := flag.NewFlagSet("session audit-accounts", flag.ExitOnError)
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	all := fs.Bool("all", false, "Also list sessions with no finding")
+	logPath := fs.String("log", "", "Append one JSON line per checked session to this file")
 	fs.Usage = func() {
-		fmt.Println("Usage: agent-deck session audit-accounts [--json] [--all]")
+		fmt.Println("Usage: agent-deck session audit-accounts [--json] [--all] [--log <path>]")
 		fmt.Println()
 		fmt.Println("Read-only audit of live (non-archived) Claude sessions. Flags:")
 		fmt.Println("  blank_account                 the record names no account; every reader resolves the seat itself")
@@ -32,8 +38,11 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		fmt.Println("  transcript_ambiguous          two real exact-ID copies in the recorded account")
 		fmt.Println("  account_unconfigured          the recorded account has no Claude config_dir")
 		fmt.Println("  transcript_missing            no configured account holds the exact transcript")
+		fmt.Println("  process_account_mismatch      the running Claude process got another config dir than agent-deck launches it with")
+		fmt.Println("  process_account_unknown       the session runs, but the config dir its Claude process got could not be verified")
 		fmt.Println()
-		fmt.Println("Nothing is written: the registry is opened read-only and transcripts are only listed.")
+		fmt.Println("Nothing is written to the registry or to any session: the registry is opened read-only, transcripts")
+		fmt.Println("are only listed and running processes are only looked at. --log appends to its own file.")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -52,6 +61,12 @@ func handleSessionAuditAccounts(profile string, args []string) {
 	if err != nil {
 		out.Error(err.Error(), ErrCodeInvalidOperation)
 		os.Exit(1)
+	}
+	if *logPath != "" {
+		if err := appendProcessAccountLog(*logPath, rows, time.Now()); err != nil {
+			out.Error(err.Error(), ErrCodeInvalidOperation)
+			os.Exit(1)
+		}
 	}
 	flagged := 0
 	shown := make([]session.AccountAuditRow, 0, len(rows))
@@ -92,7 +107,57 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		if r.Detail != "" {
 			fmt.Printf("  detail: %s\n", r.Detail)
 		}
+		if pa := r.ProcessAccount; pa != nil && pa.Reason != session.ProcessAccountNotRunning {
+			fmt.Printf("  process: %s\n", pa.Summary())
+		}
 	}
+}
+
+// processAccountLogLine is one --log line: what one session's running Claude
+// process really got, as the audit saw it.
+type processAccountLogLine struct {
+	Time               string `json:"time"`
+	SessionID          string `json:"session_id"`
+	Account            string `json:"account"`
+	ExpectedConfigDir  string `json:"expected_config_dir"`
+	EffectiveConfigDir string `json:"effective_config_dir"`
+	EffectiveSource    string `json:"effective_source"`
+	Verdict            string `json:"verdict"`
+	Reason             string `json:"reason"`
+}
+
+// appendProcessAccountLog appends one JSON line per audited session to path:
+// verdict match, mismatch or unknown (with the reason). Each line is one write
+// to a file opened for appending, so runs never interleave inside a line.
+func appendProcessAccountLog(path string, rows []session.AccountAuditRow, now time.Time) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("open --log file: %w", err)
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	for _, r := range rows {
+		line := processAccountLogLine{Time: stamp, SessionID: r.ID, Account: r.Account, Verdict: "unknown"}
+		if v := r.ProcessAccount; v != nil {
+			line.ExpectedConfigDir, line.EffectiveConfigDir, line.EffectiveSource = v.ExpectedConfigDir, v.EffectiveConfigDir, v.EffectiveSource
+			line.Reason = v.Reason
+			switch {
+			case v.Mismatch():
+				line.Verdict = "mismatch"
+			case v.Known:
+				line.Verdict = "match"
+			}
+		}
+		data, err := json.Marshal(line)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := f.Write(append(data, '\n')); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("write --log file: %w", err)
+		}
+	}
+	return f.Close()
 }
 
 // loadInstancesReadOnly reads the profile's registry through the read-only

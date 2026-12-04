@@ -7,13 +7,15 @@ import (
 	"testing"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
+	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // A message can be stopped with nothing wrong with its session: Claude's
-// folder-trust prompt stopped it, or the session's Claude pane couldn't be
-// confirmed. session.start then keeps the session and says what stopped the
-// message, with the delivery and reason code that `session send` reports.
+// folder-trust prompt stopped it, the session's Claude pane couldn't be
+// confirmed, or its new Claude process runs on another account than it was
+// launched with. session.start then keeps the session and says what stopped
+// the message, with the delivery and reason code that `session send` reports.
 func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cause            error
@@ -22,6 +24,7 @@ func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 		"trust prompt, nothing typed": {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPrompt), "dialog_blocked", send.CodexDialogTrust},
 		"trust prompt, maybe typed":   {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPromptAfterText), "send_failed", send.CodexDialogTrust},
 		"pane unconfirmed":            {fmt.Errorf("%w: no live first pane", tmux.ErrAgentPaneUnconfirmed), "composer_blocked", send.AgentPaneUnconfirmed},
+		"process on another account":  {&session.ProcessAccountMismatchError{SessionID: "s-1"}, "composer_blocked", send.ProcessAccountMismatch},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !MessageStopped(tc.cause) {

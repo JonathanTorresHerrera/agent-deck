@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // Account-audit issue labels (WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01 item 6).
@@ -35,6 +37,15 @@ const (
 	// AuditTranscriptScanIncomplete: not found in any account the audit could
 	// read, but some account's project dirs could not be read.
 	AuditTranscriptScanIncomplete = "transcript_scan_incomplete"
+	// AuditProcessAccountMismatch: the session's running Claude process got
+	// another config dir than the one agent-deck launches it with.
+	AuditProcessAccountMismatch = "process_account_mismatch"
+	// AuditProcessAccountUnknown: the session is running, but which config dir
+	// its Claude process got could not be verified (ProcessAccountUnverified):
+	// its pane, its Claude process or that process's environment could not be
+	// read, or the process got a dir the audit cannot hold it to. The row's
+	// process_account says why.
+	AuditProcessAccountUnknown = "process_account_unknown"
 )
 
 // AccountAuditRow is one live Claude session's account health.
@@ -57,6 +68,10 @@ type AccountAuditRow struct {
 	// exact transcript, as "account <a> (projects/<dir>)".
 	FoundUnder []string `json:"found_under,omitempty"`
 	Detail     string   `json:"detail,omitempty"`
+	// ProcessAccount is what the session's running Claude process really got
+	// (ProbeProcessAccount, without waiting for the process), as an observer
+	// may state it (ObservedProcessAccount).
+	ProcessAccount *ProcessAccountVerdict `json:"process_account,omitempty"`
 }
 
 // AuditClaudeSessionAccounts checks every non-archived Claude session for a
@@ -121,9 +136,28 @@ func AuditClaudeSessionAccounts(instances []*Instance) ([]AccountAuditRow, error
 				}
 			}
 		}
+		auditProcessAccount(&row, inst)
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// auditProcessAccount asks the session's running process which config dir it
+// really got, without waiting for one to appear. The audit did not start the
+// session, so the verdict is the one an observer may state
+// (ObservedProcessAccount). A mismatch is always flagged. An unknown verdict
+// is flagged only where the session runs and its process account could not be
+// verified (ProcessAccountUnverified). Any other reason is by design and adds
+// no issue. The row's process_account keeps the verdict either way.
+func auditProcessAccount(row *AccountAuditRow, inst *Instance) {
+	v := ObservedProcessAccount(processAccountProbe(inst, 0))
+	row.ProcessAccount = &v
+	switch {
+	case v.Mismatch():
+		row.Issues = append(row.Issues, AuditProcessAccountMismatch)
+	case ProcessAccountUnverified(v):
+		row.Issues = append(row.Issues, AuditProcessAccountUnknown)
+	}
 }
 
 func foundOutside(locations []string, account string) bool {
@@ -203,5 +237,16 @@ func AuditInstanceFromRow(r *statedb.InstanceRow) *Instance {
 	inst.SSHHost = readToolDataString(r.ToolData, "ssh_host")
 	inst.ClaudeTranscriptPath = ReadClaudeTranscriptPathFromToolData(r.ToolData)
 	inst.ClaudeTranscriptCwd = ReadClaudeTranscriptCwdFromToolData(r.ToolData)
+	// The process probe reads the pane on the session's own tmux server, and
+	// cannot look inside a sandbox.
+	inst.TmuxSocketName = r.TmuxSocketName
+	if r.TmuxSession != "" {
+		ts := tmux.ReconnectSessionLazy(r.TmuxSession, r.Title, r.ProjectPath, r.Command, statusToString(inst.Status))
+		ts.SocketName = r.TmuxSocketName
+		inst.tmuxSession = ts
+	}
+	var sandbox json.RawMessage
+	readToolDataValue(r.ToolData, "sandbox", &sandbox)
+	inst.Sandbox = decodeSandboxConfig(sandbox)
 	return inst
 }

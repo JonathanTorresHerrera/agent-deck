@@ -54,6 +54,11 @@ const (
 // send refused because the session's Claude pane could not be confirmed.
 const AgentPaneUnconfirmed = "agent_pane_unconfirmed"
 
+// ProcessAccountMismatch is the reason code, and the stopped_by value, for a
+// message held back because the session's new Claude process runs on another
+// account than the one it was launched with. Nothing was typed.
+const ProcessAccountMismatch = "process_account_mismatch"
+
 // DeliveryEvidence is everything the post-send observation window established.
 // Each field is positive evidence of one thing; a field left false means "not
 // observed", never "observed to be false".

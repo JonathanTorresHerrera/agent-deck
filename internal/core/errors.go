@@ -25,6 +25,11 @@ const (
 	// CodeSwitchInProgress: an account switch, or another start or restart,
 	// held the session, so the start or restart did nothing. Try again later.
 	CodeSwitchInProgress = "SWITCH_IN_PROGRESS"
+
+	// CodeProcessAccountMismatch: the session started, but its Claude process
+	// runs on another account than the one it was launched with. The process
+	// was left running and the session was saved.
+	CodeProcessAccountMismatch = "PROCESS_ACCOUNT_MISMATCH"
 )
 
 // Error is a command failure with a stable code. Data carries typed detail a

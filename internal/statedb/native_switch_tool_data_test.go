@@ -68,3 +68,29 @@ func TestCommitNativeHarnessSwitchWithToolData_MovesExtrasInTheSameCAS(t *testin
 	require.JSONEq(t, `"`+moved+`"`, string(toolDataKeys(t, stored)["claude_transcript_path"]), "a commit with no extras keeps the path")
 	require.JSONEq(t, `"kept"`, string(toolDataKeys(t, stored)["unrelated"]))
 }
+
+// A source that changed, or was deleted, after the switch read it is refused
+// with ErrNativeSwitchSourceConflict, which the busy retry passes on as it is:
+// a caller that has already stopped the source tells it apart from a busy or
+// broken database by it.
+func TestCommitNativeHarnessSwitch_ASourceConflictIsTyped(t *testing.T) {
+	db := newTestDB(t)
+	const sid = "11111111-2222-3333-4444-555555555555"
+	row := supersessionRow("sess-1", "claude", "acct-a", "claude", sid, false)
+	require.NoError(t, db.SaveInstance(row))
+	source := supersessionIdentity(row)
+	target := source
+	target.Account = "acct-b"
+
+	stale := source
+	stale.Account = "acct-c"
+	_, err := db.CommitNativeHarnessSwitch(stale, target)
+	require.ErrorIs(t, err, ErrNativeSwitchSourceConflict)
+	require.ErrorContains(t, err, "source identity conflict for instance sess-1")
+	require.Equal(t, "acct-a", rowByID(t, db, "sess-1").Account, "a refused CAS writes nothing")
+
+	require.NoError(t, db.DeleteInstance("sess-1"))
+	_, err = db.CommitNativeHarnessSwitch(source, target)
+	require.ErrorIs(t, err, ErrNativeSwitchSourceConflict)
+	require.ErrorContains(t, err, "its row was deleted")
+}

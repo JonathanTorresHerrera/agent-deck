@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -38,6 +39,12 @@ type NativeHarnessSwitchIdentity struct {
 	// of same-harness identity because that operation never replaces a row.
 	ParentSessionID string
 }
+
+// ErrNativeSwitchSourceConflict is wrapped by a native-switch commit refused
+// because the stored row no longer matches the switch's source: it changed, or
+// was deleted, after the switch read it. Nothing was written. A caller that has
+// already stopped the source must read the row again before it restarts it.
+var ErrNativeSwitchSourceConflict = errors.New("native switch source identity conflict")
 
 // CloneInstanceRow returns an owned snapshot, including the mutable JSON bytes.
 func CloneInstanceRow(row *InstanceRow) *InstanceRow {
@@ -168,14 +175,14 @@ func (s *StateDB) commitNativeHarnessSwitchOnce(source, target NativeHarnessSwit
 		}
 	}
 	if current == nil {
-		return nil, fmt.Errorf("native switch source deletion conflict for instance %s", source.ID)
+		return nil, fmt.Errorf("%w for instance %s: its row was deleted", ErrNativeSwitchSourceConflict, source.ID)
 	}
 	claudeID, codexID, err := nativeSessionIDs(current.ToolData)
 	if err != nil {
 		return nil, err
 	}
 	if current.Tool != source.Tool || current.Account != source.Account || current.ProjectPath != source.ProjectPath || current.Command != source.Command || claudeID != source.ClaudeSessionID || codexID != source.CodexSessionID {
-		return nil, fmt.Errorf("native switch source identity conflict for instance %s", source.ID)
+		return nil, fmt.Errorf("%w for instance %s", ErrNativeSwitchSourceConflict, source.ID)
 	}
 
 	merged := CloneInstanceRow(current)

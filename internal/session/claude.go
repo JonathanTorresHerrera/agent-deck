@@ -355,14 +355,53 @@ func getMCPInfoUncached(projectPath string) *MCPInfo {
 }
 
 // resolveOpts selects which priority chain resolveClaudeConfigDir walks.
-//   - inst != nil  → instance chain: conductor > group > env > profile > global > default
-//   - inst == nil  → group chain:    group > env > profile > global > default (#1508)
+//   - inst != nil or fields != nil → instance chain: conductor > group > env > profile > global > default
+//   - both nil                     → group chain:    group > env > profile > global > default (#1508)
 //
 // groupPath is consulted in both chains; for the instance chain it falls
-// back to inst.GroupPath when not set explicitly.
+// back to the session's group path when not set explicitly.
+//
+// fields, when set, is a copy of the session's fields the instance chain reads
+// (PrepareProcessAccountProbe makes one), and the resolver then reads no
+// Instance. Otherwise the instance chain reads inst's fields on the caller's
+// goroutine.
 type resolveOpts struct {
 	inst      *Instance
 	groupPath string
+	fields    *resolveFields
+}
+
+// resolveFields is what the instance chain reads of a session.
+type resolveFields struct {
+	account   string
+	title     string
+	groupPath string
+}
+
+// instanceChain reports whether opts selects the instance chain.
+func (o resolveOpts) instanceChain() bool { return o.inst != nil || o.fields != nil }
+
+// account, title and sessionGroupPath read the instance chain's session: the
+// copy when there is one, else inst.
+func (o resolveOpts) account() string {
+	if o.fields != nil {
+		return o.fields.account
+	}
+	return o.inst.Account
+}
+
+func (o resolveOpts) title() string {
+	if o.fields != nil {
+		return o.fields.title
+	}
+	return o.inst.Title
+}
+
+func (o resolveOpts) sessionGroupPath() string {
+	if o.fields != nil {
+		return o.fields.groupPath
+	}
+	return o.inst.GroupPath
 }
 
 // resolveClaudeConfigDir is the single source of truth for the Claude
@@ -389,24 +428,24 @@ func resolveClaudeConfigDir(opts resolveOpts) (path, source string) {
 	userConfig, _ := LoadUserConfig()
 
 	groupPath := opts.groupPath
-	if groupPath == "" && opts.inst != nil {
-		groupPath = opts.inst.GroupPath
+	if groupPath == "" && opts.instanceChain() {
+		groupPath = opts.sessionGroupPath()
 	}
 
-	if opts.inst != nil {
+	if opts.instanceChain() {
 		// Instance chain: account is the most-specific override (#924).
 		// Falls through to conductor/group/env when the account name has
 		// no matching [profiles.<account>.claude].config_dir block — so an
 		// unconfigured account name is a silent no-op, matching the
 		// permissive style of the other levels.
-		if userConfig != nil && opts.inst.Account != "" {
-			if accountDir := userConfig.GetProfileClaudeConfigDir(opts.inst.Account); accountDir != "" {
+		if userConfig != nil && opts.account() != "" {
+			if accountDir := userConfig.GetProfileClaudeConfigDir(opts.account()); accountDir != "" {
 				return accountDir, "account"
 			}
 		}
 		// Instance chain: conductor / group beat env.
 		if userConfig != nil {
-			if name := conductorNameFromInstance(opts.inst); name != "" {
+			if name := conductorNameFromTitle(opts.title()); name != "" {
 				if conductorDir := userConfig.GetConductorClaudeConfigDir(name); conductorDir != "" {
 					return conductorDir, "conductor"
 				}
@@ -524,8 +563,13 @@ func conductorNameFromInstance(inst *Instance) string {
 	if inst == nil {
 		return ""
 	}
-	name := strings.TrimPrefix(inst.Title, "conductor-")
-	if name == "" || name == inst.Title {
+	return conductorNameFromTitle(inst.Title)
+}
+
+// conductorNameFromTitle is conductorNameFromInstance for a session title.
+func conductorNameFromTitle(title string) string {
+	name := strings.TrimPrefix(title, "conductor-")
+	if name == "" || name == title {
 		return ""
 	}
 	return name
@@ -629,22 +673,30 @@ func SpawnClaudeConfigDirForInstance(inst *Instance) (path, source string) {
 	if inst == nil {
 		return "", ""
 	}
-	resolved, resolvedSource := resolveClaudeConfigDir(resolveOpts{inst: inst})
-	if !IsClaudeConfigDirExplicitForInstance(inst) {
-		// The gate is closed: agent-deck exports no CLAUDE_CONFIG_DIR at all,
-		// so any prepared scratch stays dormant and the process falls back to
+	return spawnClaudeConfigDir(resolveOpts{inst: inst}, inst.ID, inst.WorkerScratchConfigDir)
+}
+
+// spawnClaudeConfigDir is SpawnClaudeConfigDirForInstance for the session the
+// instance chain of opts resolves: id is its id, and preparedScratch the
+// scratch home this process prepared for it ("" for none).
+func spawnClaudeConfigDir(opts resolveOpts, id, preparedScratch string) (path, source string) {
+	resolved, resolvedSource := resolveClaudeConfigDir(opts)
+	if resolvedSource == "default" {
+		// The gate is closed (IsClaudeConfigDirExplicitForInstance, from this
+		// same resolve): agent-deck exports no CLAUDE_CONFIG_DIR at all, so
+		// any prepared scratch stays dormant and the process falls back to
 		// the harness's own default. Reporting the resolved default path is
 		// right; reporting it as if we had set it is not.
 		return resolved, ClaudeConfigSourceAmbient
 	}
-	scratch := strings.TrimSpace(inst.WorkerScratchConfigDir)
+	scratch := strings.TrimSpace(preparedScratch)
 	if scratch == "" {
 		// WorkerScratchConfigDir lives only on the process that prepared it —
 		// it is not a column in the instances table. A CLI invocation that
 		// loaded this session from state.db therefore sees it empty even while
 		// the running pane is reading a scratch home. The path is deterministic
 		// from the instance id, so recover it and let the filesystem decide.
-		scratch = WorkerScratchConfigDirFor(inst.ID)
+		scratch = WorkerScratchConfigDirFor(id)
 	}
 	if scratch == "" {
 		return resolved, resolvedSource
@@ -681,13 +733,22 @@ func GetClaudeCommand() string {
 // the spawn builders only consult it when the stored command is the default
 // "claude", so the explicit per-session command stays the strongest level.
 func GetClaudeCommandForInstance(inst *Instance) string {
-	if userConfig, _ := LoadUserConfig(); userConfig != nil && inst != nil {
-		if name := conductorNameFromInstance(inst); name != "" {
+	if inst == nil {
+		return GetClaudeCommand()
+	}
+	return claudeCommandForSession(inst.Title, inst.GroupPath)
+}
+
+// claudeCommandForSession is GetClaudeCommandForInstance for a session with
+// this title and group path.
+func claudeCommandForSession(title, groupPath string) string {
+	if userConfig, _ := LoadUserConfig(); userConfig != nil {
+		if name := conductorNameFromTitle(title); name != "" {
 			if cmd := userConfig.GetConductorClaudeCommand(name); cmd != "" {
 				return cmd
 			}
 		}
-		if cmd := userConfig.GetGroupClaudeCommand(inst.GroupPath); cmd != "" {
+		if cmd := userConfig.GetGroupClaudeCommand(groupPath); cmd != "" {
 			return cmd
 		}
 	}

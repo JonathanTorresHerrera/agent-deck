@@ -62,11 +62,14 @@ func MessageNotSentText(id, title string, cause error) string {
 	return fmt.Sprintf("session '%s' (%s): started, message not sent: %v", title, id, cause)
 }
 
-// MessageStopped reports whether err stopped a message with nothing wrong with
-// its session: Claude's folder-trust prompt stopped it, or the session's Claude
-// pane could not be confirmed. A start that fails this way keeps its session.
+// MessageStopped reports whether err stopped a message but left its session
+// started: Claude's folder-trust prompt stopped it, the session's Claude pane
+// could not be confirmed, or the new Claude process runs on another account
+// than the one it was launched with (session.ErrProcessAccountMismatch). A
+// start that fails this way keeps its session.
 func MessageStopped(err error) bool {
-	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed)
+	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed) ||
+		errors.Is(err, session.ErrProcessAccountMismatch)
 }
 
 // MessageStopDelivery is the delivery and reason code that `session send`
@@ -81,8 +84,64 @@ func MessageStopDelivery(err error) (delivery, reasonCode string) {
 		return "send_failed", send.CodexDialogTrust
 	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
 		return "composer_blocked", send.AgentPaneUnconfirmed
+	case errors.Is(err, session.ErrProcessAccountMismatch):
+		return "composer_blocked", send.ProcessAccountMismatch
 	}
 	return "send_failed", ""
+}
+
+// ProcessAccountMismatch is the error data of a start or restart whose new
+// Claude process runs on another account than the one its record names. The
+// session is started, running and saved: a caller must not start it again.
+// MessageSent, Delivery and ReasonCode are set when the start held its
+// message because of it.
+type ProcessAccountMismatch struct {
+	ID              string                        `json:"id"`
+	Title           string                        `json:"title"`
+	Tmux            string                        `json:"tmux,omitempty"`
+	ClaudeSessionID string                        `json:"claude_session_id,omitempty"`
+	Account         string                        `json:"account,omitempty"`
+	Verb            string                        `json:"verb"`
+	Started         bool                          `json:"started"`
+	Running         bool                          `json:"running"`
+	Verdict         session.ProcessAccountVerdict `json:"process_account"`
+	MessageSent     *bool                         `json:"message_sent,omitempty"`
+	Delivery        string                        `json:"delivery,omitempty"`
+	ReasonCode      string                        `json:"reason_code,omitempty"`
+}
+
+// ProcessAccountFailure returns the error every surface reports for a session
+// that verb (start, restart or launch) left running and saved on another
+// account, or nil when the check after its spawn found no mismatch. held is
+// the error that stopped the session's message (see MessageStopped), or nil
+// when no message was held. The error wraps held, or else the mismatch.
+func ProcessAccountFailure(verb string, inst *session.Instance, held error) *Error {
+	var mismatch *session.ProcessAccountMismatchError
+	if !errors.As(inst.ProcessAccountMismatch(), &mismatch) {
+		return nil
+	}
+	// The title and the account as the mismatch read them, under the
+	// session's lock: other goroutines write them under it.
+	data := &ProcessAccountMismatch{
+		ID: inst.ID, Title: mismatch.Title, ClaudeSessionID: inst.ClaudeSessionID, Account: mismatch.Account,
+		Verb: verb, Started: true, Running: true, Verdict: mismatch.Verdict,
+	}
+	if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
+		data.Tmux = tmuxSess.Name
+	}
+	var cause error = mismatch
+	if held != nil {
+		sent := false
+		data.MessageSent = &sent
+		data.Delivery, data.ReasonCode = MessageStopDelivery(held)
+		cause = held
+	}
+	return &Error{
+		Code:    CodeProcessAccountMismatch,
+		Message: mismatch.Report(verb+"ed", held != nil),
+		Data:    data,
+		Cause:   cause,
+	}
 }
 
 // failMessage returns the error for a session that started and was saved, but
@@ -93,15 +152,22 @@ func failMessage(ctx context.Context, profile string, out SessionStartOut, cause
 		ID: out.ID, Title: out.Title, Tmux: out.Tmux, ClaudeSessionID: out.ClaudeSessionID,
 		Started: true, Delivery: delivery, ReasonCode: reasonCode,
 	}
-	// Journaled after the verdict, like a stop.
+	journalStoppedMessage(ctx, profile, out.ID, cause)
+	return &Error{Code: CodeMessageNotSent, Message: MessageNotSentText(out.ID, out.Title, cause), Data: data, Cause: cause}
+}
+
+// journalStoppedMessage journals a message that cause stopped (see
+// MessageStopped) once the command has finished: after the verdict, like a
+// stop.
+func journalStoppedMessage(ctx context.Context, profile, id string, cause error) {
+	delivery, reasonCode := MessageStopDelivery(cause)
 	AfterFunc(ctx, func() {
 		detail := map[string]any{"outcome": health.SendFailed, "delivery": delivery, "transport": "tmux"}
 		if reasonCode != "" {
 			detail["stopped_by"] = reasonCode
 		}
-		session.RecordSessionEvent(profile, out.ID, health.KindSend, detail)
+		session.RecordSessionEvent(profile, id, health.KindSend, detail)
 	})
-	return &Error{Code: CodeMessageNotSent, Message: MessageNotSentText(out.ID, out.Title, cause), Data: data, Cause: cause}
 }
 
 // startFailure is the error of a Start, StartWithMessage or Restart call that
@@ -194,6 +260,15 @@ func (deps Deps) sessionStartOnce(ctx context.Context, in SessionStartIn) (Sessi
 		out.Tmux = tmuxSess.Name
 	}
 	out.ClaudeSessionID = inst.ClaudeSessionID
+	// Start returns nil, and StartWithMessage holds its message, when the new
+	// Claude process runs on another account: the session is running and
+	// saved, and this reports it, with the held message if there is one.
+	if ce := ProcessAccountFailure("start", inst, messageErr); ce != nil {
+		if messageErr != nil {
+			journalStoppedMessage(ctx, in.Profile, inst.ID, messageErr)
+		}
+		return SessionStartOut{}, ce
+	}
 	if messageErr != nil {
 		return SessionStartOut{}, failMessage(ctx, in.Profile, out, messageErr)
 	}

@@ -427,8 +427,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 	defer releaseLaunchRegistration()
 	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a caller that timed out retries with
-	// the same key. Under the registration lock, answer with the session the
-	// earlier call created (and its account) before any worktree or row is made.
+	// the same key. Under the registration lock, find the session the earlier
+	// call created, and answer with it (and its account) before any worktree or
+	// row is made. Having found it, the replay drops the lock before it looks at
+	// that session's process.
 	// The retry is matched against what this call ASKS for, never against row
 	// fields that change after creation (path rewrites, prefixes, a record that
 	// followed the session into a worktree). The seat and model are left out on
@@ -440,7 +442,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		launchRequest = session.LaunchRequestFingerprint(firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path,
 			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort),
 			initialMessage, *startupQuery, *resumeSession)
-		if replayKeyedLaunch(profile, launchKey, launchRequest, out) {
+		if replayKeyedLaunch(profile, launchKey, launchRequest, out, releaseLaunchRegistration) {
 			return
 		}
 	}
@@ -1045,7 +1047,12 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// per window + single retry + stderr warning on persistent no-op.
 	if initialMessage != "" && *noWait && !promptRidesArgv {
 		tmuxSess := newInstance.GetTmuxSession()
-		if tmuxSess != nil {
+		if mismatch := newInstance.ProcessAccountMismatch(); mismatch != nil {
+			// Its Claude process runs on another account: nothing is typed,
+			// and the session is kept, as for any stopped message.
+			messageErr = mismatch
+			launchMessageStopped(storage, newInstance.ID, launchKey)
+		} else if tmuxSess != nil {
 			// A stopped message leaves the session as it is, unless its pane
 			// is gone (below).
 			err := sendLaunchMessage(tmuxSess, newInstance.Tool, initialMessage)
@@ -1140,7 +1147,13 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 
 	if messageErr != nil {
 		jsonData["message_pending"] = false
-		// launchMessageStopped already recorded it for a keyed retry.
+	}
+	// Start returned nil, or the message was held, but the session's Claude
+	// process runs on another account. The session is running and saved;
+	// nothing is undone. launchMessageStopped already recorded a held message
+	// for a keyed retry.
+	exitProcessAccountMismatch(out, storage.Profile(), "start", newInstance, jsonData, messageErr)
+	if messageErr != nil {
 		exitMessageNotSent(out, storage.Profile(), newInstance.ID, newInstance.Title,
 			messageNotSentJSON(jsonData, messageErr), messageErr)
 	}

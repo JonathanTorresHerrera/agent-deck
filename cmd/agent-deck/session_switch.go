@@ -172,7 +172,9 @@ func handleSessionSwitch(profile string, args []string) {
 		return
 	}
 	if err := storage.CommitNativeHarnessSwitch(inst, result); err != nil {
-		printFailure(&session.SwitchAttemptError{AttemptID: result.AttemptID, Cause: fmt.Errorf("save switched session: %w", err)}, ErrCodeInvalidOperation)
+		// The switch already wrote its own receipt line; say the save failed.
+		saveErr := fmt.Errorf("save switched session: %w", err)
+		printFailure(&session.SwitchAttemptError{AttemptID: result.AttemptID, Cause: errors.Join(saveErr, session.RecordSwitchSaveFailure(inst, *trigger, result, saveErr))}, ErrCodeInvalidOperation)
 		os.Exit(1)
 	}
 	payload := map[string]any{

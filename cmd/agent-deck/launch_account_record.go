@@ -62,12 +62,18 @@ func launchReplayAlive(inst *session.Instance) bool {
 // replayKeyedLaunch answers a launch retried with an idempotency key that an
 // earlier call already used: it prints that session (with its account) and
 // returns true. The same key for a different request (another fingerprint),
-// or for a session that is not running, exits with an error. So does a launch
-// whose message was stopped (its row records that the message was not sent):
-// that error repeats the refusal and still names the session.
-// An unused key returns false and the launch proceeds. The caller holds the
-// registration lock, so a concurrent first call cannot insert in between.
-func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
+// or for a session that is not running, exits with an error. So does a session
+// whose Claude process runs on another account than the one it was launched
+// with (PROCESS_ACCOUNT_MISMATCH), and then a launch whose message was stopped
+// (its row records that the message was not sent): those errors still name
+// the session. The caller holds the registration lock while the replay looks
+// for the key's row, so a concurrent first call cannot insert in between. An
+// unused key returns false, with the lock still held, and the launch proceeds.
+// Once the row is found, nothing here writes to the profile's sessions, so the
+// replay drops the lock with releaseRegistration, which must be safe to call
+// again, before it looks at the session's process: a look that hangs must not
+// hold up every other add, launch and rename in the profile.
+func replayKeyedLaunch(profile, key, request string, out *CLIOutput, releaseRegistration func()) bool {
 	storage, instances, _, err := loadSessionData(profile)
 	if err != nil {
 		out.Error(fmt.Sprintf("idempotency key %s: load sessions: %v", key, err), ErrCodeInvalidOperation)
@@ -109,7 +115,27 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 		data["worktree_path"] = existing.WorktreePath
 		data["worktree_branch"] = existing.WorktreeBranch
 	}
+	// held is why the launch's message was not sent, when its row records that.
+	var held error
 	if existing.LaunchMessageStatus == session.LaunchMessageNotSent {
+		held = fmt.Errorf("the session exists, but its launch message was stopped (by Claude's folder-trust prompt, because its Claude pane could not be confirmed, or because its Claude process runs on another account than the one it was launched with), and a retry does not send it. Check the session, answer the prompt if it is waiting, then use `agent-deck session send %s`", existing.ID)
+	}
+	// The launch this replays may have failed with PROCESS_ACCOUNT_MISMATCH
+	// (its Claude process ran on another account) and kept its session, with
+	// or without its message. So the retry first looks at that process, once,
+	// without waiting. Found on another account, it fails with that code and
+	// the fields above, so that the caller finds the session. A held message
+	// adds message_sent false, with a delivery (send_failed) that does not
+	// claim that nothing was typed: the row does not say what stopped it.
+	// When the process is not on another account, or the look cannot tell,
+	// the row decides as before. Nothing below writes to the profile's
+	// sessions, so the registration lock is dropped before the look.
+	releaseRegistration()
+	session.ObserveProcessAccount(existing)
+	if reportProcessAccountMismatch(out, "launch", existing, data, held) {
+		os.Exit(1)
+	}
+	if held != nil {
 		// Fail as the refused launch did (exitMessageNotSent): same code, same
 		// "started, message not sent", and the fields above, so that the caller
 		// finds the session. There is no "delivery": the prompt may have come up
@@ -117,8 +143,7 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 		// would launch a twin.
 		data["started"] = true
 		data["message_sent"] = false
-		cause := fmt.Errorf("the session exists, but its launch message was stopped (by Claude's folder-trust prompt, or because its Claude pane could not be confirmed), and a retry does not send it. Check the session, answer the prompt if it is waiting, then use `agent-deck session send %s`", existing.ID)
-		out.ErrorWithData(core.MessageNotSentText(existing.ID, existing.Title, cause), ErrCodeDeliveryFailed, data)
+		out.ErrorWithData(core.MessageNotSentText(existing.ID, existing.Title, held), ErrCodeDeliveryFailed, data)
 		os.Exit(1)
 	}
 	out.Success(fmt.Sprintf("Launch already done for idempotency key %s: %s", key, existing.Title), data)

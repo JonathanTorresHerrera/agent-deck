@@ -679,6 +679,12 @@ type Instance struct {
 	spawnGen      atomic.Uint64
 	spawnWatchers sync.WaitGroup
 
+	// bodySpawns counts the processes the start and restart bodies of this
+	// Instance spawned, and processAccount keeps the account check of the last
+	// one (see process_account_spawn.go). In memory only.
+	bodySpawns     atomic.Uint64
+	processAccount atomic.Pointer[ProcessAccountVerdict]
+
 	// spawnGenMu guards spawnGenWake. spawnGenWake lets a generation bump wake a
 	// running watchForFastDeath goroutine immediately instead of it only
 	// noticing the bump on its next spawnFastDeathTick (250ms) poll (#1775).
@@ -1108,6 +1114,16 @@ func (inst *Instance) SetToolThreadSafe(t string) {
 	inst.mu.Lock()
 	inst.Tool = t
 	inst.mu.Unlock()
+}
+
+// GetCommandThreadSafe returns the stored command under the read lock. The
+// command's writers, SetField and the harness switch, take no lock, so this
+// orders nothing against them: a caller must still run on the goroutine that
+// owns the session, as PrepareProcessAccountProbe does.
+func (inst *Instance) GetCommandThreadSafe() string {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	return inst.Command
 }
 
 // MarkAccessed updates the LastAccessedAt timestamp to now.
@@ -3692,7 +3708,14 @@ func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
 	if len(panePIDs) == 0 {
 		return nil, paneErr
 	}
+	return paneProcessTreePIDs(panePIDs, paneErr)
+}
 
+// paneProcessTreePIDs returns the pane PIDs and every descendant, parents
+// before their children, with paneErr, the error from reading the pane PIDs,
+// joined in. A non-nil error means the returned process forest may be
+// incomplete.
+func paneProcessTreePIDs(panePIDs []int, paneErr error) ([]int, error) {
 	// Single snapshot of the process table is substantially cheaper than
 	// spawning pgrep once per node in deep process trees.
 	procTable, psErr := exec.Command("ps", "-eo", "pid=,ppid=").Output()
@@ -5170,16 +5193,18 @@ func (i *Instance) Start() error {
 	if err := i.underSwitchLockPreflight(switchLockOpStart); err != nil {
 		return err
 	}
-	return i.startSpawnLocked(before)
+	return i.checkProcessAccountIfSpawned(func() error { return i.startSpawnLocked(before) })
 }
 
 // startUnderSwitchLock is Start for a caller that already holds the session's
-// switch source lock: the switch executors and their rollbacks. It neither
-// takes that lock nor re-checks the stored record, because during a switch
-// the in-memory record is deliberately ahead of the stored one.
+// switch source lock: the switch executors, their rollbacks and RestartFresh.
+// It neither takes that lock nor re-checks the stored record, because during
+// a switch the in-memory record is deliberately ahead of the stored one. Like
+// Start, it checks the account of the process it spawns and keeps the
+// verdict (see process_account_spawn.go).
 func (i *Instance) startUnderSwitchLock() error {
 	before := spawnGenerationSnapshot(i.ID)
-	return i.startSpawnLocked(before)
+	return i.checkProcessAccountIfSpawned(func() error { return i.startSpawnLocked(before) })
 }
 
 // startSpawnLocked is Start's body. before is the spawn generation the caller
@@ -5234,6 +5259,7 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 	defer func() {
 		if spawned {
 			recordInstanceSpawn(i.ID)
+			i.bodySpawns.Add(1)
 		}
 	}()
 
@@ -5450,6 +5476,11 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
 	spawned = true
+	// The new process replaced the one the last account check described, so
+	// that verdict goes here and not earlier: a call refused or failed before
+	// it spawned replaced nothing, and the process it found still runs. The
+	// start and restart bodies drop it at each spawn.
+	i.processAccount.Store(nil)
 
 	// gen AND the wake channel are both produced here, in the caller, so no
 	// bump can slip into the gap before the watcher subscribes (see
@@ -5602,23 +5633,28 @@ func (i *Instance) StartWithMessage(message string) error {
 	if err := i.underSwitchLockPreflight(switchLockOpStartWithMessage); err != nil {
 		return err
 	}
-	return i.startWithMessageSpawnLocked(message, before)
+	return i.startWithMessageSpawnLocked(message, before, true)
 }
 
 // startWithMessageUnderSwitchLock is StartWithMessage for a caller that
 // already holds the session's switch source lock (see startUnderSwitchLock).
+// It checks the account of the process it spawns once the body is done, so
+// the verdict is kept but never stops the message: what a switch reports is
+// decided by its own checks (see process_account_spawn.go).
 func (i *Instance) startWithMessageUnderSwitchLock(message string) error {
 	before := spawnGenerationSnapshot(i.ID)
-	return i.startWithMessageSpawnLocked(message, before)
+	return i.checkProcessAccountIfSpawned(func() error { return i.startWithMessageSpawnLocked(message, before, false) })
 }
 
 // startWithMessageSpawnLocked is StartWithMessage's body. before is the spawn
-// generation the caller read before it waited for any lock.
+// generation the caller read before it waited for any lock. checkAccount runs
+// the account check on the spawned process before the message is typed; a
+// mismatch then stops the message (ErrProcessAccountMismatch).
 //
 // Issue #1040: same per-instance spawn lock as Start() — a concurrent
 // `launch -m "..."` racing with a poller-triggered Start() must not
 // produce two parallel tmux sessions.
-func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) error {
+func (i *Instance) startWithMessageSpawnLocked(message string, before uint64, checkAccount bool) error {
 	if err := i.ValidateAccount(); err != nil {
 		return err
 	}
@@ -5671,6 +5707,7 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) er
 	defer func() {
 		if spawned {
 			recordInstanceSpawn(i.ID)
+			i.bodySpawns.Add(1)
 		}
 	}()
 
@@ -5879,6 +5916,9 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) er
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
 	spawned = true
+	// The replaced process's verdict goes now, before this body checks the new
+	// process (see startSpawnLocked).
+	i.processAccount.Store(nil)
 
 	// One generation for this spawn, shared by the ownership claim and the
 	// fast-death watcher (sister path to Start()).
@@ -5956,6 +5996,17 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64) er
 	}
 	if IsCodexCompatible(i.Tool) {
 		go i.detectCodexSessionAsync()
+	}
+
+	// Check which account the new Claude process runs on before anything is
+	// typed into it. A cross-harness target start is checked only when its
+	// plan names the account it launches with (crossHarnessPlanNamesAccount).
+	// A message already passed on the command line was delivered, so only the
+	// stored verdict reports the mismatch.
+	if checkAccount && (i.crossHarnessLaunch == nil || crossHarnessPlanNamesAccount(i.crossHarnessLaunch)) {
+		if err := i.checkProcessAccountAfterSpawn(); err != nil && message != "" && !promptEmbeddedInCommand {
+			return err
+		}
 	}
 
 	// Send message synchronously (CLI will wait). Codex may already carry the
@@ -10111,7 +10162,7 @@ func (i *Instance) restart(env map[string]string) error {
 	if err := i.underSwitchLockPreflight(switchLockOpRestart); err != nil {
 		return err
 	}
-	return i.restartSpawnLocked(env, before)
+	return i.checkProcessAccountIfSpawned(func() error { return i.restartSpawnLocked(env, before) })
 }
 
 // restartMustRecreateForResumeInstall reports whether the conversation this
@@ -10283,6 +10334,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 	defer func() {
 		if spawned {
 			recordInstanceSpawn(i.ID)
+			i.bodySpawns.Add(1)
 		}
 	}()
 	// Registered AFTER the gate and BEFORE the tmux work, so it runs on every
@@ -10428,6 +10480,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Claude session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		mcpLog.Debug("respawn_pane_claude_succeeded")
 
@@ -10482,6 +10535,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Gemini session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		sessionLog.Info("restart_gemini_respawn_succeeded")
 
@@ -10541,6 +10595,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart OpenCode session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
@@ -10637,6 +10692,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Codex session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		// If no session ID, start async detection
 		if i.CodexSessionID == "" {
@@ -10680,6 +10736,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Cursor session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		sessionLog.Info("restart_cursor_respawn_succeeded")
 		i.sweepDuplicateToolSessions()
@@ -10739,6 +10796,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 				return fmt.Errorf("failed to restart %s session: %w", i.Tool, err)
 			}
 			spawned = true
+			i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 			sessionLog.Info("restart_generic_respawn_succeeded", slog.String("tool", i.Tool))
 
@@ -10932,6 +10990,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 		return fmt.Errorf("failed to restart tmux session: %w", err)
 	}
 	spawned = true
+	i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 	mcpLog.Debug("restart_start_succeeded")
 
@@ -11046,7 +11105,8 @@ func (i *Instance) RestartFresh() error {
 
 	// The switch lock is already held, so start through the lock-held
 	// variant: Start would wait for this call's own lock. It snapshots the
-	// spawn generation now, as Start did here before.
+	// spawn generation now, as Start did here before, and checks the account
+	// of the process it spawns.
 	if err := i.startUnderSwitchLock(); err != nil {
 		i.Status = StatusError
 		return fmt.Errorf("failed to restart session fresh: %w", err)

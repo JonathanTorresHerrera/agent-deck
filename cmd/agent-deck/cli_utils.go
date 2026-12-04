@@ -696,6 +696,11 @@ const (
 	// account switch, or another start or restart, held the session. Exit
 	// status 75 (EX_TEMPFAIL): retry when it finishes.
 	ErrCodeSwitchInProgress = "SWITCH_IN_PROGRESS"
+	// ErrCodeProcessAccountMismatch: `launch` or `session start|restart`
+	// started the session, but its Claude process runs on another account than
+	// the one it was launched with. The process was left running and the
+	// session saved. Exit status 1.
+	ErrCodeProcessAccountMismatch = "PROCESS_ACCOUNT_MISMATCH"
 )
 
 // ResolveSession finds a session by flexible matching (title, ID prefix, or path)
