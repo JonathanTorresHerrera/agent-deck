@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,7 +50,7 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 	})
 	processAccountProcFS = func() bool { return true }
 	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
-	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
+	processAccountPaneTree = func(context.Context, *tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")

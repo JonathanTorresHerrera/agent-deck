@@ -2,13 +2,18 @@ package session
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -221,6 +226,17 @@ type processClaudeEnv struct {
 // waits.
 const processAccountPollInterval = 100 * time.Millisecond
 
+// processAccountLookFloor is the least time a look at the pane gets before the
+// probe gives it up (lookForClaude), also when the wait is shorter or has run
+// out: reading the process tree and Claude's environment takes a moment even
+// when nothing is wrong.
+const processAccountLookFloor = 2 * time.Second
+
+// processAccountCommandWaitDelay is the WaitDelay of the probe's ps and pgrep:
+// once the look's context has ended and the command is killed, how long Wait
+// waits on its pipes before it closes them.
+const processAccountCommandWaitDelay = 100 * time.Millisecond
+
 // processAccountProbe is the probe the spawn paths and the audit call. A var so
 // tests can supply verdicts without processes.
 var processAccountProbe = ProbeProcessAccount
@@ -243,7 +259,8 @@ var processAccountProcFS = procFSReadable
 var processAccountSessionAlive = tmuxSessionExists
 
 // processAccountPaneTree lists the processes of a tmux session's Claude pane
-// on the server at a socket, shallowest first (claudePaneProcessTreePIDs).
+// on the server at a socket, shallowest first, within the context's deadline
+// (claudePaneProcessTreePIDs).
 var processAccountPaneTree = claudePaneProcessTreePIDs
 
 // processAccountArgv, processAccountExe and processAccountEnviron read one
@@ -253,6 +270,43 @@ var processAccountArgv = readProcArgv
 var processAccountExe = readProcExe
 
 var processAccountEnviron = readProcClaudeEnviron
+
+// processAccountSys is the probe's view of the system for one look, taken from
+// the vars above on the goroutine that starts the look. A look that is given up
+// runs on with the functions it started with.
+type processAccountSys struct {
+	paneTree func(context.Context, *tmux.Session, string) ([]int, error)
+	argv     func(int) ([]string, error)
+	exe      func(int) (string, error)
+	environ  func(int) (processClaudeEnv, error)
+}
+
+// claudeLook is what one look at a pane found (findClaudeProcess).
+type claudeLook struct {
+	pid     int
+	windows bool
+	env     processClaudeEnv
+	reason  string
+	final   bool
+}
+
+// lookResult says how a look ended (lookForClaude).
+type lookResult int
+
+const (
+	// lookDone: the look returned by its bound.
+	lookDone lookResult = iota
+	// lookAbandoned: it did not, and was given up.
+	lookAbandoned
+	// lookBusy: the pane's last look was still out, so none started.
+	lookBusy
+)
+
+// processAccountLooks holds the panes that have a look out, by tmux socket and
+// session name. A look that was given up stays out until it returns, and no
+// other look at that pane starts meanwhile, so a pane that never answers holds
+// one goroutine however often it is probed.
+var processAccountLooks sync.Map
 
 // windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
 // from WSL, under any automount root (/mnt/ by default, or a configured one).
@@ -275,7 +329,12 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[
 // The verdict is unknown, never a failure, when there is nothing to compare or
 // no way to look (see the ProcessAccount* reasons). wait bounds the time spent
 // polling for the Claude process, every processAccountPollInterval; 0 looks
-// once. It reads tmux and /proc and changes nothing.
+// once. Each look runs on a goroutine of its own and is given up as unknown at
+// the end of the wait, or processAccountLookFloor after it started if that is
+// later (lookForClaude), so the probe returns within about wait plus that
+// floor even when ps, pgrep or a read of /proc hangs. It reads tmux and /proc
+// and changes nothing; the only process it may stop is a ps or pgrep of its
+// own that outlives its look.
 //
 // It is PrepareProcessAccountProbe and then Observe, both on the calling
 // goroutine, so it may be called only where Prepare may: on the goroutine that
@@ -379,18 +438,39 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 	cfg, _ := LoadUserConfig()
 	v.ExpectedAccounts = claudeAccountsWithConfigDir(cfg, expectedAccountDir)
 
+	sys := processAccountSys{
+		paneTree: processAccountPaneTree,
+		argv:     processAccountArgv,
+		exe:      processAccountExe,
+		environ:  processAccountEnviron,
+	}
 	deadline := time.Now().Add(wait)
+	lastReason := ""
 	for {
-		pid, windows, env, reason, final := findClaudeProcess(p.tmuxSession, p.tmuxSocket)
-		v.PID = pid
-		if reason == "" {
-			v.judge(p.id, cfg, expectedAccountDir, windows, env)
+		by := deadline
+		if floor := time.Now().Add(processAccountLookFloor); floor.After(by) {
+			by = floor
+		}
+		look, result := lookForClaude(sys, p.tmuxSession, p.tmuxSocket, by)
+		switch result {
+		case lookAbandoned:
+			// Unknown, for what the last look that returned found.
+			v.Reason = cmp.Or(lastReason, ProcessAccountNoPane)
+			return v
+		case lookBusy:
+			// As if this look had found what the last one did, or nothing yet.
+			look = claudeLook{pid: v.PID, reason: cmp.Or(lastReason, ProcessAccountNoPane)}
+		}
+		v.PID = look.pid
+		if look.reason == "" {
+			v.judge(p.id, cfg, expectedAccountDir, look.windows, look.env)
 			return v
 		}
-		if final || !time.Now().Before(deadline) {
-			v.Reason = reason
+		if look.final || !time.Now().Before(deadline) {
+			v.Reason = look.reason
 			return v
 		}
+		lastReason = look.reason
 		pause := processAccountPollInterval
 		if left := time.Until(deadline); left < pause {
 			pause = left
@@ -532,26 +612,64 @@ func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
 	return !customCommand && claudeCommandForSession(title, groupPath) != "claude"
 }
 
+// lookForClaude looks at the Claude pane of the tmux session ts on the server at
+// socket once (findClaudeProcess), on a goroutine of its own, and gives the
+// look up at by. ps and pgrep run under a context that ends at by as well, so
+// one that hangs is killed then. A read of /proc cannot be cancelled: a look
+// stuck in one is left to return when it can, and until it does the pane gets
+// no other look (processAccountLooks).
+func lookForClaude(sys processAccountSys, ts *tmux.Session, socket string, by time.Time) (claudeLook, lookResult) {
+	key := socket + "\x00"
+	if ts != nil {
+		key += ts.Name
+	}
+	if _, busy := processAccountLooks.LoadOrStore(key, struct{}{}); busy {
+		return claudeLook{}, lookBusy
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), by)
+	defer cancel()
+	done := make(chan claudeLook, 1)
+	go func() {
+		var l claudeLook
+		l.pid, l.windows, l.env, l.reason, l.final = findClaudeProcess(ctx, sys, ts, socket)
+		processAccountLooks.Delete(key) // before the send: the next look finds the pane free
+		done <- l
+	}()
+	timer := time.NewTimer(time.Until(by))
+	defer timer.Stop()
+	select {
+	case l := <-done:
+		return l, lookDone
+	case <-timer.C:
+		select {
+		case l := <-done:
+			return l, lookDone
+		default:
+			return claudeLook{}, lookAbandoned
+		}
+	}
+}
+
 // findClaudeProcess reads the process tree of the Claude pane of the tmux
 // session ts on the server at socket once, and returns the outermost Claude
 // process with the config variables of its environment. A non-empty reason says
 // what is missing; final says waiting cannot help.
-func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
-	pids, _ := processAccountPaneTree(ts, socket)
+func findClaudeProcess(ctx context.Context, sys processAccountSys, ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
+	pids, _ := sys.paneTree(ctx, ts, socket)
 	if len(pids) == 0 {
 		return 0, false, env, ProcessAccountNoPane, true
 	}
 	for _, p := range pids {
-		argv, err := processAccountArgv(p)
+		argv, err := sys.argv(p)
 		if err != nil {
 			continue // gone since the tree was read
 		}
-		exe, _ := processAccountExe(p)
+		exe, _ := sys.exe(p)
 		claude, win := classifyClaudeProcess(argv, exe)
 		if !claude {
 			continue
 		}
-		procEnv, err := processAccountEnviron(p)
+		procEnv, err := sys.environ(p)
 		if err != nil {
 			return p, win, processClaudeEnv{}, ProcessAccountEnvironUnreadable, false
 		}
@@ -707,8 +825,9 @@ func tmuxSessionExists(ts *tmux.Session) bool {
 // tmux session ts on the server at socket: the first pane of its first window,
 // the pane a send to Claude types into (tmux.Session.PinForSend). A shell or
 // another Claude that a person runs in another window or pane of the session
-// is not the session's process.
-func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
+// is not the session's process. The tree is read within ctx
+// (processTreeWithin).
+func claudePaneProcessTreePIDs(ctx context.Context, ts *tmux.Session, socket string) ([]int, error) {
 	if !tmuxSessionExists(ts) {
 		return nil, errors.New("process account probe: tmux session is unavailable")
 	}
@@ -724,7 +843,82 @@ func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
 	if len(panePIDs) == 0 {
 		return nil, paneErr
 	}
-	return paneProcessTreePIDs(panePIDs, paneErr)
+	return processTreeWithin(ctx, panePIDs, paneErr)
+}
+
+// processTreeWithin is paneProcessTreePIDs with ps and pgrep under ctx: the
+// pane PIDs and every descendant, parents before their children, from one ps
+// snapshot, or else from pgrep asked for each process's children. When ctx
+// ends, the ps or pgrep running is killed (exec.CommandContext kills that one
+// process, never a group), its pipes are closed at most
+// processAccountCommandWaitDelay later, and no other is started: the PIDs found
+// so far are returned with the error.
+func processTreeWithin(ctx context.Context, panePIDs []int, paneErr error) ([]int, error) {
+	procTable, psErr := commandWithin(ctx, "ps", "-eo", "pid=,ppid=").Output()
+	if psErr == nil {
+		pids, treeErr := collectProcessTreePIDsFromTable(panePIDs, procTable)
+		if treeErr == nil {
+			return pids, paneErr
+		}
+		psErr = treeErr
+	}
+
+	// Fallback for where ps output is unavailable or unexpected, as in
+	// paneProcessTreePIDs: breadth first, so the PIDs found are the shallowest.
+	var (
+		pids     []int
+		pgrepErr error
+	)
+	seen := make(map[int]bool)
+	var queue []int
+	for _, pid := range panePIDs {
+		if !seen[pid] {
+			seen[pid] = true
+			queue = append(queue, pid)
+		}
+	}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			pids = append(pids, queue...) // found, their children not asked for
+			pgrepErr = errors.Join(pgrepErr, err)
+			break
+		}
+		parent := queue[0]
+		queue = queue[1:]
+		pids = append(pids, parent)
+		childrenRaw, err := commandWithin(ctx, "pgrep", "-P", strconv.Itoa(parent)).Output()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+				continue // pgrep uses exit 1 when the process has no children.
+			}
+			pgrepErr = errors.Join(pgrepErr, fmt.Errorf("process account probe: pgrep children of %d: %w", parent, err))
+			continue
+		}
+		children, parseErr := parsePositivePIDs(childrenRaw, "pgrep")
+		pgrepErr = errors.Join(pgrepErr, parseErr)
+		for _, child := range children {
+			if !seen[child] {
+				seen[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	if pgrepErr != nil {
+		pgrepErr = errors.Join(fmt.Errorf("process account probe: ps: %w", psErr), pgrepErr)
+	}
+	return pids, errors.Join(paneErr, pgrepErr)
+}
+
+// commandWithin is the probe's ps or pgrep: killed when ctx ends (only that
+// process: os/exec's default Cancel), with processAccountCommandWaitDelay as
+// its WaitDelay, so Wait never waits on its pipes past that.
+func commandWithin(ctx context.Context, name string, args ...string) *exec.Cmd {
+	// #nosec G204 -- name is "ps" or "pgrep", fixed by the callers, and the
+	// arguments are fixed flags and strconv.Itoa(int), never external input.
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = processAccountCommandWaitDelay
+	return cmd
 }
 
 // readProcArgv reads /proc/<pid>/cmdline. A process that rewrote its title
