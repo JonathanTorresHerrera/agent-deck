@@ -1,7 +1,7 @@
 package ui
 
 // The preview's Process line: which account the selected session's running
-// Claude process really got (session.ProbeProcessAccount), under the seat
+// Claude process really got (session.ProcessAccountProbe), under the seat
 // lines of the Claude section.
 //
 // The probe reads tmux and /proc, so it never runs on the render path. A
@@ -28,13 +28,14 @@ import (
 // session is probed again.
 const processAccountCacheTTL = 30 * time.Second
 
-// prepareProcessAccountProbe runs in Update, on the UI goroutine, and takes
-// from the session what the probe needs. The function it returns runs in the
-// command and does only the tmux and /proc work. A var so tests can supply
-// verdicts without processes. session.ProbeProcessAccount does both parts
-// today, so the returned function calls it with the session.
+// prepareProcessAccountProbe runs in Update, on the UI goroutine, and prepares
+// the probe from the session there. The function it returns runs in the
+// command: it observes tmux, /proc and the config, reads no field of the
+// session, and downgrades the verdict as processAccountLine does. A var so
+// tests can supply verdicts without processes.
 var prepareProcessAccountProbe = func(inst *session.Instance) func() session.ProcessAccountVerdict {
-	return func() session.ProcessAccountVerdict { return session.ProbeProcessAccount(inst, 0) }
+	p := session.PrepareProcessAccountProbe(inst)
+	return func() session.ProcessAccountVerdict { return processAccountDowngrade(p.Observe(0)) }
 }
 
 // processAccountFetchedMsg carries one probe result back to Update. gen names
