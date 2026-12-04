@@ -71,6 +71,33 @@ func pmMismatchVerdict(work, personal string) session.ProcessAccountVerdict {
 		EffectiveConfigDir: personal, EffectiveSource: session.ProcessAccountEffectiveFromEnv, EffectiveAccounts: []string{"personal"}}
 }
 
+// pmProbe makes every process account probe answer verdict and returns the
+// count of probes made so far. The probe is handed the instance that spawned
+// the process; the test never sees it otherwise, since each command loads its
+// own copy from the store. Its spawn watcher outlives the command, and once
+// the tmux session is gone it writes into this test's HOME unless that very
+// instance was killed first, so the cleanup kills every probed instance. Call
+// it after pmSeed: cleanups run last in, first out, so those instances are
+// killed before pmSeed's cleanup ends the tmux sessions, and long before the
+// test's HOME is removed.
+func pmProbe(t *testing.T, verdict session.ProcessAccountVerdict) *int {
+	t.Helper()
+	probes := 0
+	var spawned []*session.Instance
+	restore := session.SetProcessAccountProbeForTest(func(inst *session.Instance, _ time.Duration) session.ProcessAccountVerdict {
+		probes++
+		spawned = append(spawned, inst)
+		return verdict
+	})
+	t.Cleanup(func() {
+		restore()
+		for _, inst := range spawned {
+			_ = inst.Kill()
+		}
+	})
+	return &probes
+}
+
 // pmSeed stores one claude session (account work, a synthetic Claude session
 // id) in its own profile, and kills whatever tmux sessions the test started.
 func pmSeed(t *testing.T, title string) (profile string, inst *session.Instance) {
@@ -159,14 +186,8 @@ func pmWantAlive(t *testing.T, label, profile, title string) {
 // itself started: it is saved and left running, and nothing is retried.
 func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 	work, personal := coreProcessAccountHome(t)
-	probes := 0
-	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
-		probes++
-		return pmMismatchVerdict(work, personal)
-	})
-	t.Cleanup(restore)
-
 	profile, inst := pmSeed(t, "pm-core")
+	probes := pmProbe(t, pmMismatchVerdict(work, personal))
 	reg := testRegistry(t, Deps{})
 
 	for _, step := range []struct {
@@ -177,7 +198,7 @@ func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 		{"start", SessionStartIn{Profile: profile, Session: "pm-core", NoWait: true}, IDSessionStart},
 		{"restart", SessionRestartIn{Profile: profile, Session: "pm-core", Force: true}, IDSessionRestart},
 	} {
-		probed := probes
+		probed := *probes
 		res := reg.Run(context.Background(), step.id, step.in)
 		res.Finish()
 
@@ -193,8 +214,8 @@ func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 			t.Errorf("%s: message %q still says \"left running\"", step.verb, ce.Message)
 		}
 		pmWantData(t, step.verb, pmErrorData(t, step.verb, ce), inst, "pm-core")
-		if probes-probed != 1 {
-			t.Fatalf("%s: probed %d time(s); want 1 (no retry)", step.verb, probes-probed)
+		if *probes-probed != 1 {
+			t.Fatalf("%s: probed %d time(s); want 1 (no retry)", step.verb, *probes-probed)
 		}
 		pmWantAlive(t, step.verb, profile, "pm-core")
 	}
@@ -205,14 +226,8 @@ func TestSessionStartAndRestartReportAProcessAccountMismatch(t *testing.T) {
 // message was held, and the held message is still journaled.
 func TestSessionStartWithMessageReportsAProcessAccountMismatch(t *testing.T) {
 	work, personal := coreProcessAccountHome(t)
-	probes := 0
-	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
-		probes++
-		return pmMismatchVerdict(work, personal)
-	})
-	t.Cleanup(restore)
-
 	profile, inst := pmSeed(t, "pm-core-msg")
+	probes := pmProbe(t, pmMismatchVerdict(work, personal))
 	reg := testRegistry(t, Deps{})
 
 	res := reg.Run(context.Background(), IDSessionStart,
@@ -241,8 +256,8 @@ func TestSessionStartWithMessageReportsAProcessAccountMismatch(t *testing.T) {
 	if data["reason_code"] != "process_account_mismatch" {
 		t.Errorf("data reason_code = %v; want process_account_mismatch", data["reason_code"])
 	}
-	if probes != 1 {
-		t.Fatalf("probed %d time(s); want 1", probes)
+	if *probes != 1 {
+		t.Fatalf("probed %d time(s); want 1", *probes)
 	}
 	pmWantAlive(t, "start with message", profile, "pm-core-msg")
 
@@ -275,14 +290,8 @@ func TestSessionStartWithMessageReportsAProcessAccountMismatch(t *testing.T) {
 // start and a restart succeed and the session is running.
 func TestSessionStartAndRestartIgnoreAnUnknownProcessAccount(t *testing.T) {
 	work, _ := coreProcessAccountHome(t)
-	probes := 0
-	restore := session.SetProcessAccountProbeForTest(func(*session.Instance, time.Duration) session.ProcessAccountVerdict {
-		probes++
-		return session.ProcessAccountVerdict{Reason: session.ProcessAccountNoClaudeProcess, ExpectedConfigDir: work, ExpectedSource: "account"}
-	})
-	t.Cleanup(restore)
-
 	profile, _ := pmSeed(t, "pm-core-unknown")
+	probes := pmProbe(t, session.ProcessAccountVerdict{Reason: session.ProcessAccountNoClaudeProcess, ExpectedConfigDir: work, ExpectedSource: "account"})
 	reg := testRegistry(t, Deps{})
 
 	for _, step := range []struct {
@@ -293,14 +302,14 @@ func TestSessionStartAndRestartIgnoreAnUnknownProcessAccount(t *testing.T) {
 		{"start", SessionStartIn{Profile: profile, Session: "pm-core-unknown", NoWait: true}, IDSessionStart},
 		{"restart", SessionRestartIn{Profile: profile, Session: "pm-core-unknown", Force: true}, IDSessionRestart},
 	} {
-		probed := probes
+		probed := *probes
 		res := reg.Run(context.Background(), step.id, step.in)
 		res.Finish()
 		if res.Err != nil {
 			t.Fatalf("%s: err = %v; want nil for an unknown verdict", step.verb, res.Err)
 		}
-		if probes-probed != 1 {
-			t.Fatalf("%s: probed %d time(s); want 1", step.verb, probes-probed)
+		if *probes-probed != 1 {
+			t.Fatalf("%s: probed %d time(s); want 1", step.verb, *probes-probed)
 		}
 		pmWantAlive(t, step.verb, profile, "pm-core-unknown")
 	}
