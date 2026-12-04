@@ -1,0 +1,157 @@
+package session
+
+import (
+	"errors"
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// CI-only source regressions. These tests use synthetic process observations,
+// never a real pane, process scan or process lifecycle. Keep them serial: the
+// existing observation seams and fixture environment are package-wide.
+func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, comm string
+		readErr          error
+		reads            int
+		codex, shared    bool
+		wantErr          bool
+	}{
+		{"reader executable contains codex prefix", "/opt/bin/codex tools/read-rollout --follow", "/opt/bin/codex tools/read-rollout", nil, 1, false, false, false},
+		{"ordinary comm missing", "/opt/bin/codex resume", "", nil, 1, false, false, true},
+		{"ordinary comm denied", "/opt/bin/codex resume", "", os.ErrPermission, 1, false, false, true},
+		{"confirmed ordinary executable", "/opt/bin/codex resume", "/opt/bin/codex", nil, 1, true, false, false},
+		{"confirmed ordinary basename", "/opt/bin/codex resume", "codex", nil, 1, true, false, false},
+		{"confirmed node script", "node /opt/bin/codex.js resume", "node", nil, 1, true, false, false},
+		{"recognized daemon stays excluded", "/opt/bin/codex app-server", "", nil, 0, true, true, false},
+		{"unrelated executable", "/usr/bin/tail -f /tmp/rollout", "", nil, 0, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+				reads++
+				return []byte(tc.comm), tc.readErr
+			})
+			require.Equal(t, tc.reads, reads)
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+			require.Equal(t, tc.wantErr, err != nil)
+		})
+	}
+}
+
+func TestCodexPSReaderCannotSuppressSoleDaemonThread(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	host, rider := uniqueSID(t), uniqueSID(t)
+	hostFiles := []string{f.rollout(t, host), f.lock(host)}
+	f.pane(t, []string{f.rollout(t, rider), f.lock(rider)}, hostFiles)
+	seedCodexClaims(t, f.inst, nil)
+	previousPaths := codexPaneOpenPaths
+	codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+	t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
+	codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+		codex, shared, err := codexProcessPSProbe("/opt/bin/codex tools/read-rollout --follow", func() ([]byte, error) {
+			return []byte("/opt/bin/codex tools/read-rollout"), nil
+		})
+		procs := []codexPaneProcess{{pid: 101, shared: true}}
+		if codex {
+			procs = append(procs, codexPaneProcess{pid: 100, shared: shared})
+		}
+		return procs, err
+	}
+	reads := 0
+	codexProcessOpenFiles = func(pid int) ([]string, error) {
+		require.Equal(t, 101, pid, "the non-Codex reader must never enter descriptor admission")
+		reads++
+		return hostFiles, nil
+	}
+	paths, err := f.inst.openCodexProcessPaths()
+	require.NoError(t, err)
+	require.Equal(t, hostFiles, paths)
+	require.Equal(t, 1, reads)
+	require.Equal(t, host, f.inst.LiveCodexThreadID(), "reader evidence must not suppress the valid sole-daemon fallback")
+	require.Empty(t, f.inst.CodexSessionID, "observation must not write a binding")
+}
+
+func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, own, want                     string
+		listingError, ownError, daemonError bool
+	}{
+		{"daemon failure keeps own", "one", "own", false, false, true},
+		{"daemon failure with no own cannot bootstrap", "none", "none", false, false, true},
+		{"daemon failure cannot resolve ambiguous own", "two", "none", false, false, true},
+		{"own failure withholds both", "one", "none", false, true, false},
+		{"both FD failures withhold both", "one", "none", false, true, true},
+		{"listing failure withholds own", "one", "none", true, false, false},
+		{"complete own still wins", "one", "own", false, false, false},
+		{"complete sole daemon still bootstraps", "none", "daemon", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			ownID, otherOwnID, daemonID := uniqueSID(t), uniqueSID(t), uniqueSID(t)
+			var own []string
+			if tc.own != "none" {
+				own = []string{f.rollout(t, ownID), f.lock(ownID)}
+			}
+			if tc.own == "two" {
+				own = append(own, f.rollout(t, otherOwnID), f.lock(otherOwnID))
+			}
+			shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
+			f.pane(t, own, shared)
+			seedCodexClaims(t, f.inst, nil)
+			previousPaths := codexPaneOpenPaths
+			codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+			t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
+			listingFailure := errors.New("synthetic incomplete process list")
+			ownFailure := errors.New("synthetic own descriptor lost")
+			daemonFailure := errors.New("synthetic daemon descriptor lost")
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+				procs := []codexPaneProcess{{pid: 100}, {pid: 101, shared: true}}
+				if tc.listingError {
+					return procs, listingFailure
+				}
+				return procs, nil
+			}
+			codexProcessOpenFiles = func(pid int) ([]string, error) {
+				if pid == 100 {
+					if tc.ownError {
+						return own, ownFailure
+					}
+					return own, nil
+				}
+				require.Equal(t, 101, pid)
+				if tc.daemonError {
+					return shared, daemonFailure
+				}
+				return shared, nil
+			}
+			paths, err := f.inst.openCodexProcessPaths()
+			if tc.listingError {
+				require.ErrorIs(t, err, listingFailure)
+			} else if tc.ownError {
+				require.ErrorIs(t, err, ownFailure)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.want == "daemon" {
+				require.Equal(t, shared, paths)
+			} else {
+				require.Equal(t, own, paths, "partial daemon files must never be appended")
+			}
+			want := ""
+			if tc.want == "own" {
+				want = ownID
+			} else if tc.want == "daemon" {
+				want = daemonID
+			}
+			require.Equal(t, want, f.inst.LiveCodexThreadID())
+			id, live := f.inst.liveCodexBootstrapEvidence()
+			require.Equal(t, want, id)
+			require.True(t, live, "a failed daemon scan never proves the pane is absent")
+			require.Empty(t, f.inst.CodexSessionID, "read-only observation must not write a binding")
+		})
+	}
+}

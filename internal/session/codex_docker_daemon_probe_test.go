@@ -19,7 +19,7 @@ func TestCodexDockerProcProbeExcludesSharedDaemonFiles(t *testing.T) {
 		{"launcher with spaced script", []string{"node", "/srv/First Middle Last/packages/app-server-daemon/bin/server.js"}},
 		{"codex app-server", []string{"/opt/bin/codex", "app-server"}},
 		{"managed flag", []string{"codex", "serve", "--managed-daemon"}},
-		{"managed flag value", []string{"node", "/opt/bin/codex", "--managed-daemon=1"}},
+		{"managed flag value", []string{"node", "/opt/bin/codex.js", "--managed-daemon=1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -137,9 +137,16 @@ func TestCodexDockerProcProbeRefusesUnresolvedDaemonMarkers(t *testing.T) {
 	}
 }
 
-func TestCodexDockerProcProbePreservesUnresolvedOrdinaryLauncher(t *testing.T) {
+func TestCodexDockerProcProbeRefusesUnresolvedOrdinaryLauncher(t *testing.T) {
 	const own = "/home/u/.codex/sessions/rollout-2026-11-29T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
 	root := t.TempDir()
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "readlink-calls")
+	if err := os.WriteFile(filepath.Join(bin, "readlink"), []byte("#!/bin/sh\nprintf 'called\\n' >> \"$PROBE_READLINK_CALLS\"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PROBE_READLINK_CALLS", calls)
 	dir := filepath.Join(root, "100")
 	if err := os.MkdirAll(filepath.Join(dir, "fd"), 0o700); err != nil {
 		t.Fatal(err)
@@ -152,8 +159,11 @@ func TestCodexDockerProcProbePreservesUnresolvedOrdinaryLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != own {
-		t.Fatalf("ordinary unresolved launcher must retain its own rollout: err=%v output=%q", err, out)
+	if err != nil || strings.TrimSpace(string(out)) != codexProbeIncompleteSentinel {
+		t.Fatalf("unresolved launcher must be incomplete without rollout evidence: err=%v output=%q", err, out)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("unresolved launcher must not inspect any FD: %v", err)
 	}
 }
 

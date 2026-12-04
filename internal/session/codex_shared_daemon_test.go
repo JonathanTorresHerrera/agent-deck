@@ -961,7 +961,7 @@ func TestCodexProcessPSProbeRecoversOrdinarySpacedExecutable(t *testing.T) {
 	}{
 		{"ordinary spaced executable", "/Users/First Middle Last/tools/codex resume", "/Users/First Middle Last/tools/codex", nil, true, true, false, false},
 		{"spaced package executable", "/srv/Agent Home/packages/app-server-daemon/bin/server --listen unix://", "/srv/Agent Home/packages/app-server-daemon/bin/server", nil, true, true, true, false},
-		{"recognized ordinary fast path", "/opt/bin/codex resume", "", nil, false, true, false, false},
+		{"confirmed ordinary comm", "/opt/bin/codex resume", "/opt/bin/codex", nil, true, true, false, false},
 		{"recognized daemon fast path", "/opt/bin/codex app-server", "", nil, false, true, true, false},
 		{"unrelated fast path", "/bin/sh -c read", "", nil, false, false, false, false},
 		{"comm denied", "/Users/First Last/tools/codex resume", "", os.ErrPermission, true, false, false, true},

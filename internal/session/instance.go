@@ -3961,24 +3961,39 @@ if [ "$#" -eq 0 ] || [ -z "$1" ]; then
 	printf 'incomplete\n'
 	exit 0
 fi
-n=0
-codex=0
+# Only executable/script positions establish an owner. A package launcher
+# excludes shared files; package text in data never establishes its identity.
+case "$1" in */app-server-daemon/*) printf 'shared\n'; exit 0 ;; esac
+daemon_flags=1
+case "${1##*/}" in
+	[cC][oO][dD][eE][xX]|[cC][oO][dD][eE][xX].[eE][xX][eE]) shift ;;
+	[nN][oO][dD][eE]|[nN][oO][dD][eE][jJ][sS])
+		shift
+		while [ "$#" -gt 0 ] && [ "$1" = --enable-source-maps ]; do
+			daemon_flags=0
+			shift
+		done
+		if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
+		case "$1" in
+			''|-*) printf 'incomplete\n'; exit 0 ;;
+			*/app-server-daemon/*) printf 'shared\n'; exit 0 ;;
+		esac
+		case "${1##*/}" in
+			[cC][oO][dD][eE][xX].[jJ][sS]) shift ;;
+			*) printf 'incomplete\n'; exit 0 ;;
+		esac
+		;;
+	*) printf 'incomplete\n'; exit 0 ;;
+esac
 daemon_marker=0
 for arg in "$@"; do
-	n=$((n + 1))
-	# This container rotation probe only excludes shared files; it never
-	# promotes them into bootstrap evidence.
-	case "$arg" in */app-server-daemon/*) printf 'shared\n'; exit 0 ;; esac
+	case "$arg" in */app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
 	case "$arg" in app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1 ;; esac
-	if [ "$n" -le 2 ]; then
-		case "${arg##*/}" in *[cC][oO][dD][eE][xX]*) codex=1 ;; esac
-	fi
-	if [ "$codex" -eq 1 ] && [ "$n" -gt 1 ]; then
-		case "$arg" in app-server|--managed-daemon|--managed-daemon=*) printf 'shared\n'; exit 0 ;; esac
-	fi
 done
-if [ "$codex" -eq 0 ] && [ "$daemon_marker" -eq 1 ]; then
-	printf 'incomplete\n'
+if [ "$daemon_marker" -eq 1 ]; then
+	# Preserve the existing incomplete result for flag-based daemons whose
+	# Node script follows options. Package launcher positions were handled above.
+	if [ "$daemon_flags" -eq 1 ]; then printf 'shared\n'; else printf 'incomplete\n'; fi
 else
 	printf 'ordinary\n'
 fi`

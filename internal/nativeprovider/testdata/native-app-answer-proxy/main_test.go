@@ -905,6 +905,10 @@ func TestCapturedAdmissionIsRecheckedBeforeAnswerForward(t *testing.T) {
 }
 
 func TestPrivateSocketModeIsSetAtCreationWithoutPathChmod(t *testing.T) {
+	// A permissive incoming mask makes the binder's stricter creation mask
+	// observable. This test stays serial because umask is process-wide.
+	priorMask := unix.Umask(0077)
+	t.Cleanup(func() { unix.Umask(priorMask) })
 	for _, kind := range []string{"unchanged", "replaced-during-bind"} {
 		t.Run(kind, func(t *testing.T) {
 			root := privateStoreRoot(t)
@@ -1715,6 +1719,10 @@ func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
 	// released descriptor or inode number.
 	if store.publishWith(name, value, time.Now().Add(time.Second), ops) == nil || closed != 1 {
 		t.Fatal("late close refusal not reached")
+	}
+	got, err := os.ReadFile(filepath.Join(root, name))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("late close recovery changed the final record")
 	}
 	var before, after unix.Stat_t
 	if statAt(store.fd, pending, &before, atSymlinkNoFollow) != nil || store.retainPublicationPending(pending) != nil || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || stamp(before) != stamp(after) {

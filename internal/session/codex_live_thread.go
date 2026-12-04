@@ -35,19 +35,26 @@ var codexPaneProcessPIDs = (*Instance).collectCodexProcessCandidates
 func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	procs, probeErr := codexPaneProcesses(i)
 	var own, shared []string
+	var sharedErr error
 	for _, p := range procs {
 		open, err := codexProcessOpenFiles(p.pid)
 		if p.shared {
 			shared = append(shared, open...)
+			sharedErr = errors.Join(sharedErr, err)
 		} else {
 			own = append(own, open...)
+			probeErr = errors.Join(probeErr, err)
 		}
-		probeErr = errors.Join(probeErr, err)
 	}
 	if probeErr != nil {
 		// Incomplete own evidence cannot establish that the daemon's sole
 		// conversation belongs to this pane. Retain the error for all callers.
 		return own, probeErr
+	}
+	if sharedErr != nil {
+		// A partial daemon scan cannot authorize shared fallback, but it does
+		// not invalidate the pane's independently complete own evidence.
+		return own, nil
 	}
 	return append(own, i.codexSharedDaemonEvidence(own, shared)...), nil
 }
