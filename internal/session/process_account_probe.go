@@ -332,6 +332,13 @@ const (
 // one goroutine however often it is probed.
 var processAccountLooks sync.Map
 
+// processAccountLookContext gives a look the context its ps and pgrep run
+// under, which ends at by (lookForClaude). A var so tests can end it before the
+// look is given up.
+var processAccountLookContext = func(by time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), by)
+}
+
 // windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
 // from WSL, under any automount root (/mnt/ by default, or a configured one).
 // A wider match can only turn a verdict into unknown.
@@ -664,7 +671,7 @@ func lookForClaude(sys processAccountSys, ts *tmux.Session, socket string, by ti
 	if _, busy := processAccountLooks.LoadOrStore(key, struct{}{}); busy {
 		return claudeLook{}, lookBusy
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), by)
+	ctx, cancel := processAccountLookContext(by)
 	defer cancel()
 	done := make(chan claudeLook, 1)
 	go func() {

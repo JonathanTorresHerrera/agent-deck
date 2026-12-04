@@ -177,6 +177,67 @@ func TestProbeProcessAccount_StuckLookKeepsWhatAnEarlierLookFound(t *testing.T) 
 	}
 }
 
+// When the bound kills a look's ps or pgrep, the walk returns what it found by
+// then, and that can reach the probe before the look is given up. These tests
+// end a look's context before its walk runs (processAccountLookContext), so the
+// walk the bound cut short always returns first.
+
+// endLooksFrom ends the context of every look from the n-th (1-based) on before
+// its walk runs, as if the look's bound had passed and killed its ps or pgrep,
+// while the look itself is not given up yet.
+func endLooksFrom(t *testing.T, n int) {
+	t.Helper()
+	prev := processAccountLookContext
+	t.Cleanup(func() { processAccountLookContext = prev })
+	looks := 0
+	processAccountLookContext = func(by time.Time) (context.Context, context.CancelFunc) {
+		if looks++; looks < n {
+			return prev(by)
+		}
+		return context.WithDeadline(context.Background(), time.Now())
+	}
+}
+
+// A walk the bound cut short, which found nothing or only the shell, is not the
+// pane's process tree: the pane may hold a Claude the walk never reached. The
+// look counts as given up, so the probe answers with what an earlier look found,
+// else that the look timed out. A walk that finds nothing, or only the shell,
+// before the bound still says so.
+func TestProbeProcessAccount_AWalkCutShortAtTheBoundTimedOut(t *testing.T) {
+	home, _, _ := probeAccountsFixture(t, "")
+	shellThenNothing := func(call int) ([]int, error) {
+		if call == 1 {
+			return []int{100}, nil
+		}
+		return nil, nil
+	}
+	for _, tc := range []struct {
+		name    string
+		tree    func(call int) ([]int, error)
+		endFrom int // the first look whose context has ended when its walk returns; 0, none
+		wait    time.Duration
+		want    string
+	}{
+		{"nothing, cut short", staticTree(), 1, 0, ProcessAccountLookTimedOut},
+		{"only the shell, cut short", staticTree(100), 1, 0, ProcessAccountLookTimedOut},
+		{"nothing, cut short after a look found only the shell", shellThenNothing, 2, time.Second, ProcessAccountNoClaudeProcess},
+		{"nothing, before the bound", staticTree(), 0, 0, ProcessAccountNoPane},
+		{"only the shell, before the bound", staticTree(100), 0, 0, ProcessAccountNoClaudeProcess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: tc.tree, procs: map[int]fakeProcess{
+				100: {argv: []string{"bash"}},
+			}})
+			if tc.endFrom > 0 {
+				endLooksFrom(t, tc.endFrom)
+			}
+			if v := ProbeProcessAccount(probeInstance(home, "work"), tc.wait); v.Known || v.Reason != tc.want || !ProcessAccountUnverified(v) {
+				t.Fatalf("verdict = %+v; want unknown (%s) and flagged", v, tc.want)
+			}
+		})
+	}
+}
+
 // The probe's ps and pgrep run under the look's context. These tests put
 // stand-ins for them first on PATH: shell scripts that record their pid and
 // hang. When the context ends, os/exec kills the stand-in that runs, and that
