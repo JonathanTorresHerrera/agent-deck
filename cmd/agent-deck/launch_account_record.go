@@ -66,10 +66,14 @@ func launchReplayAlive(inst *session.Instance) bool {
 // whose Claude process runs on another account than the one it was launched
 // with (PROCESS_ACCOUNT_MISMATCH), and then a launch whose message was stopped
 // (its row records that the message was not sent): those errors still name
-// the session. An unused key returns false and the launch proceeds. The caller
-// holds the registration lock, so a concurrent first call cannot insert in
-// between.
-func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
+// the session. The caller holds the registration lock while the replay looks
+// for the key's row, so a concurrent first call cannot insert in between. An
+// unused key returns false, with the lock still held, and the launch proceeds.
+// Once the row is found, nothing here writes to the profile's sessions, so the
+// replay drops the lock with releaseRegistration, which must be safe to call
+// again, before it looks at the session's process: a look that hangs must not
+// hold up every other add, launch and rename in the profile.
+func replayKeyedLaunch(profile, key, request string, out *CLIOutput, releaseRegistration func()) bool {
 	storage, instances, _, err := loadSessionData(profile)
 	if err != nil {
 		out.Error(fmt.Sprintf("idempotency key %s: load sessions: %v", key, err), ErrCodeInvalidOperation)
@@ -124,7 +128,9 @@ func replayKeyedLaunch(profile, key, request string, out *CLIOutput) bool {
 	// adds message_sent false, with a delivery (send_failed) that does not
 	// claim that nothing was typed: the row does not say what stopped it.
 	// When the process is not on another account, or the look cannot tell,
-	// the row decides as before.
+	// the row decides as before. Nothing below writes to the profile's
+	// sessions, so the registration lock is dropped before the look.
+	releaseRegistration()
 	session.ObserveProcessAccount(existing)
 	if reportProcessAccountMismatch(out, "launch", existing, data, held) {
 		os.Exit(1)

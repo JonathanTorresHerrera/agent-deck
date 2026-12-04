@@ -427,8 +427,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 	defer releaseLaunchRegistration()
 	// WO-DECK-ACCOUNT-RECORD-PREFLIGHT-01: a caller that timed out retries with
-	// the same key. Under the registration lock, answer with the session the
-	// earlier call created (and its account) before any worktree or row is made.
+	// the same key. Under the registration lock, find the session the earlier
+	// call created, and answer with it (and its account) before any worktree or
+	// row is made. Having found it, the replay drops the lock before it looks at
+	// that session's process.
 	// The retry is matched against what this call ASKS for, never against row
 	// fields that change after creation (path rewrites, prefixes, a record that
 	// followed the session into a worktree). The seat and model are left out on
@@ -440,7 +442,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		launchRequest = session.LaunchRequestFingerprint(firstNonEmpty(sessionCommandTool, detectTool(sessionCommandInput)), path,
 			wtBranch, fmt.Sprint(createNewBranch), strings.Join(validatedAdditionalPaths, "\x1f"), mergeFlags(*title, *titleShort),
 			initialMessage, *startupQuery, *resumeSession)
-		if replayKeyedLaunch(profile, launchKey, launchRequest, out) {
+		if replayKeyedLaunch(profile, launchKey, launchRequest, out, releaseLaunchRegistration) {
 			return
 		}
 	}
