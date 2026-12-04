@@ -43,9 +43,9 @@ const (
 	ProcessAccountNoPane = "no_pane"
 	// ProcessAccountLookTimedOut: no look at the pane returned within the
 	// probe's bound, and no earlier look of this probe had: its look was given
-	// up (a ps, pgrep, read of /proc or passwd lookup that hangs), or the pane's
-	// last look was still out. The pane may well exist; what runs in it is not
-	// known.
+	// up (a ps, pgrep, read of /proc or passwd lookup that hangs, or a walk the
+	// bound cut short), or the pane's last look was still out. The pane may well
+	// exist; what runs in it is not known.
 	ProcessAccountLookTimedOut = "look_timed_out"
 	// ProcessAccountNoClaudeProcess: no process in the pane was Claude itself
 	// within the wait (a shell or a wrapper may still be starting it).
@@ -305,13 +305,17 @@ type processAccountSys struct {
 	userHome func(int) (string, error)
 }
 
-// claudeLook is what one look at a pane found (findClaudeProcess).
+// claudeLook is what one look at a pane found (findClaudeProcess). cutShort
+// says the look's context had ended when it returned with no Claude found:
+// the bound may have killed its ps or pgrep, so what the walk found is not the
+// pane's process tree.
 type claudeLook struct {
-	pid     int
-	windows bool
-	env     processClaudeEnv
-	reason  string
-	final   bool
+	pid      int
+	windows  bool
+	env      processClaudeEnv
+	reason   string
+	final    bool
+	cutShort bool
 }
 
 // lookResult says how a look ended (lookForClaude).
@@ -320,7 +324,8 @@ type lookResult int
 const (
 	// lookDone: the look returned by its bound.
 	lookDone lookResult = iota
-	// lookAbandoned: it did not, and was given up.
+	// lookAbandoned: it did not, or its walk was cut short, and it was given
+	// up.
 	lookAbandoned
 	// lookBusy: the pane's last look was still out, so none started.
 	lookBusy
@@ -660,9 +665,11 @@ func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
 // lookForClaude looks at the Claude pane of the tmux session ts on the server at
 // socket once (findClaudeProcess), on a goroutine of its own, and gives the
 // look up at by. ps and pgrep run under a context that ends at by as well, so
-// one that hangs is killed then. A read of /proc cannot be cancelled: a look
-// stuck in one is left to return when it can, and until it does the pane gets
-// no other look (processAccountLooks).
+// one that hangs is killed then. A look that returns once that context has
+// ended, with no Claude found, is given up too: its walk may have stopped at the
+// kill, so what it found is not the pane's process tree. A read of /proc cannot
+// be cancelled: a look stuck in one is left to return when it can, and until it
+// does the pane gets no other look (processAccountLooks).
 func lookForClaude(sys processAccountSys, ts *tmux.Session, socket string, by time.Time) (claudeLook, lookResult) {
 	key := socket + "\x00"
 	if ts != nil {
@@ -677,22 +684,26 @@ func lookForClaude(sys processAccountSys, ts *tmux.Session, socket string, by ti
 	go func() {
 		var l claudeLook
 		l.pid, l.windows, l.env, l.reason, l.final = findClaudeProcess(ctx, sys, ts, socket)
+		l.cutShort = ctx.Err() != nil && (l.reason == ProcessAccountNoPane || l.reason == ProcessAccountNoClaudeProcess)
 		processAccountLooks.Delete(key) // before the send: the next look finds the pane free
 		done <- l
 	}()
 	timer := time.NewTimer(time.Until(by))
 	defer timer.Stop()
+	var got claudeLook
 	select {
-	case l := <-done:
-		return l, lookDone
+	case got = <-done:
 	case <-timer.C:
 		select {
-		case l := <-done:
-			return l, lookDone
+		case got = <-done:
 		default:
 			return claudeLook{}, lookAbandoned
 		}
 	}
+	if got.cutShort {
+		return claudeLook{}, lookAbandoned
+	}
+	return got, lookDone
 }
 
 // findClaudeProcess reads the process tree of the Claude pane of the tmux
