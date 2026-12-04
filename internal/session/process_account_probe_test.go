@@ -270,6 +270,41 @@ func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
 	}
 }
 
+// Claude takes CLAUDE_CONFIG_DIR as it got it: it expands no ~ and no $VAR,
+// and trims nothing. The probe compares that value, only cleaned, so a value
+// that names the expected dir once expanded or trimmed names another dir.
+// probeAccountsFixture puts the work account's dir at ~/accounts/work.
+func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	t.Setenv("PROBE_EMPTY", "")
+	probe := func(t *testing.T, value string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)},
+		}})
+		return ProbeProcessAccount(probeInstance(home, "work"), 0)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"a tilde", "~/accounts/work"},
+		{"a variable", "$HOME/accounts/work"},
+		{"a variable set to nothing", work + "${PROBE_EMPTY}"},
+		{"surrounding spaces", " " + work + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := probe(t, tc.value)
+			if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(tc.value) {
+				t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(tc.value), work)
+			}
+		})
+	}
+	t.Run("doubled and trailing slashes name the same dir", func(t *testing.T) {
+		v := probe(t, strings.Replace(work, "/accounts/", "//accounts/", 1)+"/")
+		if !v.Known || !v.Match || v.EffectiveConfigDir != work {
+			t.Fatalf("verdict = %+v; want a known match on %s", v, work)
+		}
+	})
+}
+
 // A shell wrapper named claude is not Claude: its environment is the one it
 // was started with, before it changed anything. Neither is an unrelated
 // Windows program.
