@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -283,6 +284,41 @@ func TestSessionStartWithMessageReportsAProcessAccountMismatch(t *testing.T) {
 	if !found {
 		t.Errorf("no send event with outcome %q, delivery composer_blocked, stopped_by process_account_mismatch for %s in %s: %+v",
 			health.SendFailed, inst.ID, dir, events)
+	}
+}
+
+// ProcessAccountFailure reports the title and the account the way
+// ProcessAccountMismatch read them, under the session's lock: a title sync or
+// an account change may write them on another goroutine while a command
+// reports the mismatch. Only -race can fail this test.
+func TestProcessAccountFailure_ReadsTitleAndAccountUnderTheLock(t *testing.T) {
+	work, personal := coreProcessAccountHome(t)
+	inst := session.NewInstanceWithTool("pm-core-race", t.TempDir(), "claude")
+	inst.Account = "work"
+	pmProbe(t, pmMismatchVerdict(work, personal))
+	if err := inst.Start(); err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			inst.SetTitleThreadSafe("pm-core-race")
+			_, _, _ = session.SetField(inst, session.FieldAccount, "work", nil)
+			select {
+			case <-quit:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer func() { close(quit); <-done }()
+	for n := 0; n < 200; n++ {
+		if ce := ProcessAccountFailure("start", inst, nil); ce == nil || ce.Code != CodeProcessAccountMismatch {
+			t.Fatalf("ProcessAccountFailure = %v; want %s", ce, CodeProcessAccountMismatch)
+		}
 	}
 }
 

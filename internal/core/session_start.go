@@ -120,8 +120,10 @@ func ProcessAccountFailure(verb string, inst *session.Instance, held error) *Err
 	if !errors.As(inst.ProcessAccountMismatch(), &mismatch) {
 		return nil
 	}
+	// The title and the account as the mismatch read them, under the
+	// session's lock: other goroutines write them under it.
 	data := &ProcessAccountMismatch{
-		ID: inst.ID, Title: inst.Title, ClaudeSessionID: inst.ClaudeSessionID, Account: inst.Account,
+		ID: inst.ID, Title: mismatch.Title, ClaudeSessionID: inst.ClaudeSessionID, Account: mismatch.Account,
 		Verb: verb, Started: true, Running: true, Verdict: mismatch.Verdict,
 	}
 	if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {

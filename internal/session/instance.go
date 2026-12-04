@@ -1116,6 +1116,16 @@ func (inst *Instance) SetToolThreadSafe(t string) {
 	inst.mu.Unlock()
 }
 
+// GetCommandThreadSafe returns the stored command under the read lock. The
+// command's writers, SetField and the harness switch, take no lock, so this
+// orders nothing against them: a caller must still run on the goroutine that
+// owns the session, as PrepareProcessAccountProbe does.
+func (inst *Instance) GetCommandThreadSafe() string {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	return inst.Command
+}
+
 // MarkAccessed updates the LastAccessedAt timestamp to now.
 //
 // #1846: also persists it via a targeted single-row UPDATE. The in-memory
@@ -3698,7 +3708,14 @@ func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
 	if len(panePIDs) == 0 {
 		return nil, paneErr
 	}
+	return paneProcessTreePIDs(panePIDs, paneErr)
+}
 
+// paneProcessTreePIDs returns the pane PIDs and every descendant, parents
+// before their children, with paneErr, the error from reading the pane PIDs,
+// joined in. A non-nil error means the returned process forest may be
+// incomplete.
+func paneProcessTreePIDs(panePIDs []int, paneErr error) ([]int, error) {
 	// Single snapshot of the process table is substantially cheaper than
 	// spawning pgrep once per node in deep process trees.
 	procTable, psErr := exec.Command("ps", "-eo", "pid=,ppid=").Output()
@@ -5215,9 +5232,6 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 	if spawnedSince(i.ID, before) {
 		return nil
 	}
-	// This call may replace the process: the last account check no longer
-	// describes it.
-	i.processAccount.Store(nil)
 	if i.tmuxSession == nil {
 		return fmt.Errorf("tmux session not initialized")
 	}
@@ -5462,6 +5476,11 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
 	spawned = true
+	// The new process replaced the one the last account check described, so
+	// that verdict goes here and not earlier: a call refused or failed before
+	// it spawned replaced nothing, and the process it found still runs. The
+	// start and restart bodies drop it at each spawn.
+	i.processAccount.Store(nil)
 
 	// gen AND the wake channel are both produced here, in the caller, so no
 	// bump can slip into the gap before the watcher subscribes (see
@@ -5650,9 +5669,6 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64, ch
 	if spawnedSince(i.ID, before) {
 		return nil
 	}
-	// This call may replace the process: the last account check no longer
-	// describes it.
-	i.processAccount.Store(nil)
 	if i.tmuxSession == nil {
 		return fmt.Errorf("tmux session not initialized")
 	}
@@ -5900,6 +5916,9 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64, ch
 		return fmt.Errorf("failed to start tmux session: %w", err)
 	}
 	spawned = true
+	// The replaced process's verdict goes now, before this body checks the new
+	// process (see startSpawnLocked).
+	i.processAccount.Store(nil)
 
 	// One generation for this spawn, shared by the ownership claim and the
 	// fast-death watcher (sister path to Start()).
@@ -10290,9 +10309,6 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 	if spawnedSince(i.ID, before) && len(env) == 0 {
 		return nil
 	}
-	// This call may replace the process: the last account check no longer
-	// describes it.
-	i.processAccount.Store(nil)
 	// #1873: the case this issue reports IS a restart — a pane that died during
 	// startup, a wrapped tree that escaped it, and a later legitimate restart
 	// that spawns a second one. The gate runs before the generation bump and
@@ -10464,6 +10480,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Claude session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		mcpLog.Debug("respawn_pane_claude_succeeded")
 
@@ -10518,6 +10535,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Gemini session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		sessionLog.Info("restart_gemini_respawn_succeeded")
 
@@ -10577,6 +10595,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart OpenCode session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
@@ -10673,6 +10692,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Codex session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		// If no session ID, start async detection
 		if i.CodexSessionID == "" {
@@ -10716,6 +10736,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			return fmt.Errorf("failed to restart Cursor session: %w", err)
 		}
 		spawned = true
+		i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 		sessionLog.Info("restart_cursor_respawn_succeeded")
 		i.sweepDuplicateToolSessions()
@@ -10775,6 +10796,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 				return fmt.Errorf("failed to restart %s session: %w", i.Tool, err)
 			}
 			spawned = true
+			i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 			sessionLog.Info("restart_generic_respawn_succeeded", slog.String("tool", i.Tool))
 
@@ -10968,6 +10990,7 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 		return fmt.Errorf("failed to restart tmux session: %w", err)
 	}
 	spawned = true
+	i.processAccount.Store(nil) // the replaced process's verdict (see startSpawnLocked)
 
 	mcpLog.Debug("restart_start_succeeded")
 

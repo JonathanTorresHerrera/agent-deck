@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // ProbeProcessAccount answers one question: which Claude config dir did the
@@ -46,8 +48,8 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
 	})
 	processAccountProcFS = func() bool { return true }
-	processAccountSessionAlive = func(*Instance) bool { return ft.alive }
-	processAccountPaneTree = func(*Instance) ([]int, error) {
+	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
+	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")
@@ -116,8 +118,9 @@ func TestProbeProcessAccount_NativeLinuxMatch(t *testing.T) {
 	if !v.Known || !v.Match || v.PID != 101 || v.EffectiveConfigDir != work || v.ExpectedConfigDir != work {
 		t.Fatalf("verdict = %+v; want a known match on pid 101 under %s", v, work)
 	}
-	if v.ExpectedSource != "account" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
-		t.Fatalf("sources = expected %q effective %q", v.ExpectedSource, v.EffectiveSource)
+	if v.ExpectedSource != "account" || v.ExpectedAccountSource != "" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
+		t.Fatalf("sources = expected %q (account dir %q) effective %q; the account-dir source is for a scratch only",
+			v.ExpectedSource, v.ExpectedAccountSource, v.EffectiveSource)
 	}
 }
 
@@ -224,6 +227,82 @@ func TestProbeProcessAccount_WSLExeOnAWindowsHomeExpectationIsUnknown(t *testing
 	if v.Known || v.Reason != ProcessAccountWindowsDefault {
 		t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountWindowsDefault)
 	}
+}
+
+// Two values the probe cannot read as a dir are unknown, each with its own
+// reason, and never a match or a mismatch:
+//   - WSLENV hands a Windows claude.exe CLAUDE_CONFIG_DIR without /p or /l,
+//     so the process gets the Linux path itself, which Windows does not read
+//     as that dir;
+//   - the value in the WSL-side environment is written the Windows way (a
+//     drive letter, or backslashes): Claude on Linux reads it as a relative
+//     path, and which dir a Windows process makes of it cannot be told here.
+//
+// The reasons are written out, not named, because JSON readers see them.
+func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	windowsExe := func(value, wslenv string) fakeProcess {
+		return fakeProcess{argv: []string{"/init", "/mnt/c/Users/u/.local/bin/claude.exe"}, exe: "/init",
+			env: &processClaudeEnv{ConfigDir: value, ConfigDirSet: true, WSLENV: wslenv}}
+	}
+	native := func(value string) fakeProcess {
+		return fakeProcess{argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)}
+	}
+	for _, tc := range []struct {
+		name   string
+		p      fakeProcess
+		reason string
+	}{
+		{"a Windows process handed the Linux path untranslated", windowsExe(work, "CLAUDE_CONFIG_DIR"), "wslenv_untranslated"},
+		{"a Windows process handed it with the direction flag only", windowsExe(work, "AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/w"), "wslenv_untranslated"},
+		{"a drive letter in a Linux process", native(`C:\Users\u\.claude-work`), "windows_form_config_dir"},
+		{"a drive letter with forward slashes", native("C:/Users/u/.claude-work"), "windows_form_config_dir"},
+		{"backslashes in a Linux process", native(`accounts\work`), "windows_form_config_dir"},
+		{"a Windows-form value handed to a Windows process", windowsExe(`C:\Users\u\.claude-work`, "CLAUDE_CONFIG_DIR/p"), "windows_form_config_dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{101: tc.p}})
+			v := ProbeProcessAccount(probeInstance(home, "work"), 0)
+			if v.Known || v.Match || v.Reason != tc.reason || v.PID != 101 {
+				t.Fatalf("verdict = %+v; want unknown %q for pid 101, neither a match nor a mismatch", v, tc.reason)
+			}
+		})
+	}
+}
+
+// Claude takes CLAUDE_CONFIG_DIR as it got it: it expands no ~ and no $VAR,
+// and trims nothing. The probe compares that value, only cleaned, so a value
+// that names the expected dir once expanded or trimmed names another dir.
+// probeAccountsFixture puts the work account's dir at ~/accounts/work.
+func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	t.Setenv("PROBE_EMPTY", "")
+	probe := func(t *testing.T, value string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)},
+		}})
+		return ProbeProcessAccount(probeInstance(home, "work"), 0)
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"a tilde", "~/accounts/work"},
+		{"a variable", "$HOME/accounts/work"},
+		{"a variable set to nothing", work + "${PROBE_EMPTY}"},
+		{"surrounding spaces", " " + work + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := probe(t, tc.value)
+			if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(tc.value) {
+				t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(tc.value), work)
+			}
+		})
+	}
+	t.Run("doubled and trailing slashes name the same dir", func(t *testing.T) {
+		v := probe(t, strings.Replace(work, "/accounts/", "//accounts/", 1)+"/")
+		if !v.Known || !v.Match || v.EffectiveConfigDir != work {
+			t.Fatalf("verdict = %+v; want a known match on %s", v, work)
+		}
+	})
 }
 
 // A shell wrapper named claude is not Claude: its environment is the one it
@@ -426,8 +505,9 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 		inst := probeInstance(home, "work")
 		gen := mkGeneration(t, WorkerScratchConfigDirFor(inst.ID), "generation-a1", work)
 		inst.WorkerScratchConfigDir = gen
-		if v := probeWith(t, inst, gen); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch {
-			t.Fatalf("verdict = %+v; want a known match on the prepared scratch", v)
+		if v := probeWith(t, inst, gen); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch ||
+			v.ExpectedAccountSource != "account" {
+			t.Fatalf("verdict = %+v; want a known match on the prepared scratch, which mirrors the record's account", v)
 		}
 	})
 	t.Run("a reader that only knows the id matches through the marker", func(t *testing.T) {
@@ -478,6 +558,58 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 	})
 }
 
+// An expected dir that is empty names no dir, so it cannot prove a mismatch:
+// whatever the process got, the verdict is unknown. A config_dir of blanks
+// resolves, but cleans to nothing (the spawn exports the blanks as they are).
+// Behind a worker scratch, the account dir the scratch mirrors cleans to
+// nothing the same way.
+func TestProbeProcessAccount_AnEmptyExpectationIsUnknown(t *testing.T) {
+	home, _, personal := probeAccountsFixture(t, "\n[profiles.blank.claude]\nconfig_dir = \"   \"\n")
+	probe := func(t *testing.T, inst *Instance) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(personal)},
+		}})
+		return ProbeProcessAccount(inst, 0)
+	}
+	t.Run("a config_dir of blanks", func(t *testing.T) {
+		v := probe(t, probeInstance(home, "blank"))
+		if v.ExpectedSource != "account" || v.ExpectedConfigDir != "" {
+			t.Fatalf("verdict = %+v; the case needs an account expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
+		}
+	})
+	t.Run("a scratch whose account dir is blanks", func(t *testing.T) {
+		inst := probeInstance(home, "blank")
+		if err := os.MkdirAll(WorkerScratchConfigDirFor(inst.ID), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		v := probe(t, inst)
+		if v.ExpectedSource != ClaudeConfigSourceWorkerScratch || v.ExpectedConfigDir == "" {
+			t.Fatalf("verdict = %+v; the case needs a worker-scratch expectation", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no account dir", v)
+		}
+	})
+	// A Windows Claude that WSLENV gave no config dir runs on its Windows
+	// default, which is a mismatch against a real dir but not against none.
+	t.Run("a Windows Claude that got no config dir", func(t *testing.T) {
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"/init", "/mnt/c/Users/u/.local/bin/claude.exe"}, exe: "/init", env: &processClaudeEnv{WSLENV: "AGENTDECK_INSTANCE_ID"}},
+		}})
+		v := ProbeProcessAccount(probeInstance(home, "blank"), 0)
+		if v.ExpectedConfigDir != "" || v.EffectiveSource != ProcessAccountEffectiveWindowsDefault {
+			t.Fatalf("verdict = %+v; the case needs a Windows process on its own default and an expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
+		}
+	})
+}
+
 func TestClassifyClaudeProcess(t *testing.T) {
 	cases := []struct {
 		argv    []string
@@ -510,21 +642,27 @@ func TestClassifyClaudeProcess(t *testing.T) {
 
 func TestWSLENVPasses(t *testing.T) {
 	for _, tc := range []struct {
-		wslenv string
-		want   bool
+		wslenv     string
+		want       bool
+		translated bool // as a path (/p) or a list of paths (/l)
 	}{
-		{"", false},
-		{"AGENTDECK_INSTANCE_ID", false},
-		{"CLAUDE_CONFIG_DIR", true},
-		{"CLAUDE_CONFIG_DIR/p", true},
-		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true},
-		{"CLAUDE_CONFIG_DIR/up", false},
-		{"CLAUDE_CONFIG_DIR/u", false},
-		{"CLAUDE_CONFIG_DIR/wp", true},
-		{"CLAUDE_CONFIG_DIRX/p", false},
+		{"", false, false},
+		{"AGENTDECK_INSTANCE_ID", false, false},
+		{"CLAUDE_CONFIG_DIR", true, false},
+		{"CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/l", true, true},
+		{"AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/p", true, true},
+		{"CLAUDE_CONFIG_DIR/up", false, false},
+		{"CLAUDE_CONFIG_DIR/u", false, false},
+		{"CLAUDE_CONFIG_DIR/w", true, false},
+		{"CLAUDE_CONFIG_DIR/wp", true, true},
+		{"CLAUDE_CONFIG_DIRX/p", false, false},
 	} {
 		if got := wslenvPasses(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.want {
 			t.Errorf("wslenvPasses(%q) = %v; want %v", tc.wslenv, got, tc.want)
+		}
+		if got := wslenvTranslatesPath(tc.wslenv, "CLAUDE_CONFIG_DIR"); got != tc.translated {
+			t.Errorf("wslenvTranslatesPath(%q) = %v; want %v", tc.wslenv, got, tc.translated)
 		}
 	}
 }

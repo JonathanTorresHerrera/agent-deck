@@ -8,9 +8,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // After a spawn on the public start and restart paths, agent-deck asks the new
@@ -74,6 +77,43 @@ func processAccountSpawnFixture(t *testing.T, standIn string) (inst *Instance, w
 }
 
 const standInThatStaysUp = "#!/bin/sh\nexec sleep 60\n"
+
+// inputBoxKeyLog writes Claude's input box to dir and returns shell lines that
+// show it and then log every byte the pane is sent to keyLog. It is the screen
+// agent-deck waits for before it types a message, so a message it types
+// reaches the log. The last line keeps the shell from exec'ing the logger.
+func inputBoxKeyLog(t *testing.T, dir string) (lines, keyLog string) {
+	t.Helper()
+	screen := filepath.Join(dir, "screen")
+	keyLog = filepath.Join(dir, "keys")
+	if err := os.WriteFile(screen, []byte(claudeInputBoxText()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines = "printf '\\033[H\\033[2J'\ncat " + shellQuoteForTest(screen) + "\nstty raw -echo\ncat > " + shellQuoteForTest(keyLog) + "\nexit 0\n"
+	return lines, keyLog
+}
+
+// readKeyLog waits for the stand-in to start logging keys, then returns what
+// the pane was sent.
+func readKeyLog(t *testing.T, keyLog string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(keyLog); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in never started logging keys")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // for bytes sent just before the call
+	data, err := os.ReadFile(keyLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
 
 // processAccountEvents returns the lifecycle events that record a process
 // account mismatch for the session id.
@@ -164,7 +204,9 @@ func TestProcessAccountSpawn_AnUnknownVerdictIsNotAMismatch(t *testing.T) {
 
 // StartWithMessage probes before it types: on a mismatch it returns the error
 // and types nothing, and the process keeps running. With no message there is
-// nothing to hold back, so it succeeds and only records the mismatch.
+// nothing to hold back, so it succeeds and only records the mismatch. The
+// stand-in shows Claude's input box, so without the check the message would
+// be typed into it.
 func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(t *testing.T) {
 	const marker = "pm-probe-message-7f3a"
 	for _, tc := range []struct {
@@ -175,12 +217,15 @@ func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(
 		{"without a message", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			typed := filepath.Join(t.TempDir(), "typed")
-			inst, work, personal := processAccountSpawnFixture(t, "#!/bin/sh\nexec cat > '"+typed+"'\n")
+			lines, keyLog := inputBoxKeyLog(t, t.TempDir())
+			inst, work, personal := processAccountSpawnFixture(t, "#!/bin/sh\n"+lines)
 			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
 
 			err := inst.StartWithMessage(tc.message)
 
+			if typed := readKeyLog(t, keyLog); strings.Contains(typed, marker) {
+				t.Errorf("the message was typed into the session: %q", typed)
+			}
 			if tc.message == "" {
 				if err != nil {
 					t.Fatalf("StartWithMessage(\"\") = %v; with no message a mismatch is only recorded", err)
@@ -196,9 +241,6 @@ func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(
 				t.Fatalf("lifecycle events = %d; want 1", n)
 			}
 			requireStableLivePane(t, inst, time.Second)
-			if data, _ := os.ReadFile(typed); strings.Contains(string(data), marker) {
-				t.Fatalf("the message was typed into the session: %q", data)
-			}
 		})
 	}
 }
@@ -328,12 +370,64 @@ func TestProcessAccountSpawn_AFailedStartProbesNothing(t *testing.T) {
 	}
 }
 
+// A start or restart refused before it spawns replaces no process, so the
+// verdict kept for the process that runs stays. The refusals are those of
+// spawn_refusal_review_test.go, with its fixtures: the resume-source
+// reconcile finds diverged copies, or a restart with an install pending will
+// not kill a pane that may still run. The bodies are called directly, with a
+// spawn lock that is always free.
+func TestProcessAccountSpawn_ARefusedSpawnKeepsTheVerdict(t *testing.T) {
+	refusedStart := func(t *testing.T, f *crsFixture) {
+		refusalPaneMayStillRun(t, false)
+		f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+		refusalDivergedCopies(t, f)
+	}
+	restart := func(i *Instance, before uint64) error { return i.restartSpawnLocked(nil, before) }
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *crsFixture)
+		call  func(*Instance, uint64) error
+	}{
+		{"a start its reconcile refuses", refusedStart, (*Instance).startSpawnLocked},
+		{"a start with a message its reconcile refuses", refusedStart,
+			func(i *Instance, before uint64) error { return i.startWithMessageSpawnLocked("x", before, true) }},
+		{"a restart its reconcile refuses", refusalDivergedCopies, restart},
+		{"a restart refused while the pane may still run", func(t *testing.T, f *crsFixture) {
+			refusalNoOwnershipProbes(t)
+			refusalPaneMayStillRun(t, true)
+			f.inst.tmuxSession = tmux.NewSession(f.inst.Title, f.project)
+			crsWrite(t, f.path("acct-a"), crsConv("u1", "u2"))
+			crsWrite(t, f.path("acct-c"), crsConv("u1", "u2", "u3", "u4"))
+		}, restart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCRSFixture(t)
+			refusalSpawnLock(t)
+			tc.setup(t, f)
+			kept := spawnMismatchVerdict("/srv/claude/work", "/srv/claude/personal")
+			f.inst.processAccount.Store(&kept)
+			before := spawnGenerationSnapshot(f.inst.ID)
+
+			if err := tc.call(f.inst, before); err == nil {
+				t.Fatal("the call was not refused")
+			}
+			if spawnGenerationSnapshot(f.inst.ID) != before {
+				t.Fatal("the refused call recorded a spawn")
+			}
+			if got := f.inst.ProcessAccount(); got == nil || !reflect.DeepEqual(*got, kept) {
+				t.Fatalf("ProcessAccount() = %+v; want the kept verdict %+v: a refused call replaced no process", got, kept)
+			}
+		})
+	}
+}
+
 // A cross-harness switch starts its Claude target from an immutable plan
 // (InstanceCrossHarnessLifecycle.StartTarget). A target bound to an account
 // gets that account's dir from the plan, the dir the check expects, so it is
 // checked like any start and a mismatch is only recorded: StartTarget still
 // returns nil. A target with no account gets no dir the check could hold its
-// process to, so it is not checked.
+// process to, so it is not checked, and the verdict kept for the process its
+// start replaced is dropped all the same.
 func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -347,6 +441,8 @@ func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.
 			inst, work, personal := processAccountSpawnFixture(t, standInThatStaysUp)
 			inst.Account = tc.account
 			waits := stubProcessAccountProbe(t, func(*Instance) ProcessAccountVerdict { return spawnMismatchVerdict(work, personal) })
+			stale := spawnMatchVerdict(work) // kept for a process before this start
+			inst.processAccount.Store(&stale)
 
 			if err := (InstanceCrossHarnessLifecycle{}).StartTarget(context.Background(), inst, crossHarnessTargetPlan(t, inst, work)); err != nil {
 				t.Fatalf("StartTarget = %v; a mismatch must not fail a target start", err)
@@ -357,7 +453,7 @@ func TestProcessAccountSpawn_ACrossHarnessTargetOnAnAccountIsChecked(t *testing.
 			}
 			if tc.probes == 0 {
 				if v := inst.ProcessAccount(); v != nil {
-					t.Fatalf("ProcessAccount() = %+v; a target with no account is not checked", v)
+					t.Fatalf("ProcessAccount() = %+v; want none: the start replaced the process that verdict was for, and a target with no account is not checked", v)
 				}
 				return
 			}
@@ -406,7 +502,10 @@ func crossHarnessTargetPlan(t *testing.T, inst *Instance, home string) *FreshTar
 
 // The mismatch error says that the session is running, on which config dir,
 // what its record says, and both ways out, with the session's full id. A
-// record with no account is said so, never shown as an empty account.
+// record with no account is said so, never shown as an empty account. A
+// process with no CLAUDE_CONFIG_DIR runs on no seat: on Linux the message
+// names Claude's default dir and says why it is used; for a Windows process
+// it names no dir, since the Windows side's own setting cannot be seen.
 func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.T) {
 	const (
 		work     = "/srv/claude/work"
@@ -420,6 +519,8 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 	}
 	onDefault := onEnv("/srv/user/.claude")
 	onDefault.EffectiveSource = ProcessAccountEffectiveDefault
+	onAnAccountsDefault := onEnv("/srv/user/.claude", "personal")
+	onAnAccountsDefault.EffectiveSource = ProcessAccountEffectiveDefault
 	onWindows := onEnv("")
 	onWindows.EffectiveSource = ProcessAccountEffectiveWindowsDefault
 	noAccount := onEnv(personal, "personal")
@@ -436,11 +537,15 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 			"switch it to the account it runs on (agent-deck session switch-account s-0001 personal)",
 		}},
 		{"Claude's default dir", "work", onDefault, []string{
-			"is running on the default seat /srv/user/.claude (no CLAUDE_CONFIG_DIR; no configured account), but its record says account work",
+			"is running on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and no configured account uses that dir), but its record says account work (agent-deck launched it with /srv/claude/work)",
 			"switch it to another account (agent-deck session switch-account s-0001 <account>)",
 		}},
-		{"the Windows default", "work", onWindows, []string{
-			"is running on the Windows default seat (no CLAUDE_CONFIG_DIR reached it), but its record says account work",
+		{"Claude's default dir that an account uses", "work", onAnAccountsDefault, []string{
+			"is running on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and account personal uses that dir), but its record says account work",
+			"switch it to the account it runs on (agent-deck session switch-account s-0001 personal)",
+		}},
+		{"no config dir passed to a Windows process", "work", onWindows, []string{
+			"is running with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting), but its record says account work (agent-deck launched it with /srv/claude/work)",
 			"agent-deck session switch-account s-0001 <account>",
 		}},
 		{"a dir two accounts share", "work", onEnv(spare, "personal", "spare"), []string{
@@ -475,6 +580,52 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 				if strings.Contains(msg, empty) {
 					t.Errorf("message %q names an empty account (%q)", msg, empty)
 				}
+			}
+			if strings.Contains(msg, "seat") {
+				t.Errorf("message %q calls a config dir a seat", msg)
+			}
+			if tc.verdict.EffectiveSource == ProcessAccountEffectiveWindowsDefault {
+				i, j := strings.Index(msg, "is running"), strings.Index(msg, ", but ")
+				if i < 0 || j < i {
+					t.Fatalf("message %q says nothing of where the process runs", msg)
+				}
+				if runs := msg[i:j]; strings.ContainsAny(runs, `/\`) {
+					t.Errorf("%q names a dir for a Windows process that was passed none", runs)
+				}
+			}
+		})
+	}
+}
+
+// Summary, the line of the lifecycle event and of the audit's text output,
+// follows the same rule as the mismatch error.
+func TestProcessAccountVerdictSummary_SaysWhereClaudeRuns(t *testing.T) {
+	const work, personal = "/srv/claude/work", "/srv/claude/personal"
+	launched := func(dir, source string, accounts ...string) ProcessAccountVerdict {
+		return ProcessAccountVerdict{Known: true, PID: 7, ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
+			EffectiveConfigDir: dir, EffectiveSource: source, EffectiveAccounts: accounts}
+	}
+	asLaunched := launched(work, ProcessAccountEffectiveFromEnv, "work")
+	asLaunched.Match = true
+	for _, tc := range []struct {
+		name string
+		v    ProcessAccountVerdict
+		want string
+	}{
+		{"as launched", asLaunched, "Claude (pid 7) runs on /srv/claude/work (account work), as launched"},
+		{"another account's dir", launched(personal, ProcessAccountEffectiveFromEnv, "personal"),
+			"Claude (pid 7) runs on /srv/claude/personal (account personal), but agent-deck launched it with /srv/claude/work (account work)"},
+		{"Claude's default dir", launched("/srv/user/.claude", ProcessAccountEffectiveDefault),
+			"Claude (pid 7) runs on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and no configured account uses that dir), " +
+				"but agent-deck launched it with /srv/claude/work (account work)"},
+		{"no config dir passed to a Windows process", launched("", ProcessAccountEffectiveWindowsDefault),
+			"Claude (pid 7) runs with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting), " +
+				"but agent-deck launched it with /srv/claude/work (account work)"},
+		{"not compared", ProcessAccountVerdict{Reason: ProcessAccountNoPane}, "not compared: " + ProcessAccountNoPane},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.v.Summary(); got != tc.want {
+				t.Fatalf("Summary() = %q\nwant        %q", got, tc.want)
 			}
 		})
 	}
