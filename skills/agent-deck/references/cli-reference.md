@@ -732,7 +732,7 @@ parsed or the `--log` file can't be written.
 | `transcript_unreadable` | The recorded account could not be read, so whether it holds the transcript is unknown. |
 | `transcript_scan_incomplete` | Not found in any account the audit could read, but some account's project dirs could not be read. |
 | `process_account_mismatch` | The running Claude process got another config dir than the one agent-deck launches the session with. |
-| `process_account_unknown` | The session runs, but its pane, its Claude process or that process's environment could not be read (reason `no_pane`, `no_claude_process` or `environ_unreadable`). |
+| `process_account_unknown` | The session runs, but the config dir its Claude process got could not be verified. Either its pane, its Claude process or that process's environment could not be read (reason `no_pane`, `no_claude_process` or `environ_unreadable`), or the process got a dir the audit cannot hold it to (reason `scratch_source_unknown`, `wslenv_untranslated` or `windows_form_config_dir`). |
 
 Every row carries `process_account`, the verdict for the session's running
 Claude process. Its fields are listed under
@@ -745,10 +745,21 @@ Claude process. Its fields are listed under
   started with, so the verdict is unknown with reason `expected_from_env`.
 - A stopped session has reason `not_running`, unless it is remote or
   sandboxed (reason `remote` or `sandboxed`).
-- Only the three reasons in the table above are flagged. Every other unknown
-  reason (such as `expected_from_env`, `not_running`, `ambient`,
-  `alias_command`, `remote` or `sandboxed`) is reported in
-  `process_account.reason` and adds no issue.
+- The three reasons for a dir the audit cannot hold the process to:
+  - `scratch_source_unknown`: the process runs in the session's worker
+    scratch dir, but which account's profile that scratch mirrors can't be
+    told.
+  - `wslenv_untranslated`: a Windows Claude started from WSL got
+    `CLAUDE_CONFIG_DIR` through a `WSLENV` entry without `/p` or `/l`. It got
+    the Linux path as it is, which Windows does not read as that dir.
+  - `windows_form_config_dir`: the process's `CLAUDE_CONFIG_DIR` is written
+    the Windows way (a drive letter or backslashes). Claude on Linux reads it
+    as a relative path, and which dir a Windows Claude makes of it can't be
+    told from here.
+- Only the six reasons in the table above are flagged. Every other unknown
+  reason (`expected_from_env`, `not_running`, `ambient`, `alias_command`,
+  `remote`, `sandboxed`, `no_procfs`, `windows_default` or `no_home`) is
+  reported in `process_account.reason` and adds no issue.
 
 In the text output, each listed session gets a `process:` line with the verdict
 in one line, unless its reason is `not_running`. `--json` prints `profile`,
