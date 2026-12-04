@@ -33,6 +33,13 @@ const (
 	paMismatchLine = "Process: runs on personal, recorded work"
 )
 
+// paFromEnv is v with its expectation taken from CLAUDE_CONFIG_DIR in the TUI's
+// own environment.
+func paFromEnv(v session.ProcessAccountVerdict) session.ProcessAccountVerdict {
+	v.ExpectedSource = "env"
+	return v
+}
+
 func TestProcessAccountLine(t *testing.T) {
 	unknown := func(reason string) session.ProcessAccountVerdict {
 		return session.ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: "/home/u/.claude-work", ExpectedSource: "account"}
@@ -56,18 +63,30 @@ func TestProcessAccountLine(t *testing.T) {
 		{"mismatch, no configured accounts", session.ProcessAccountVerdict{Known: true,
 			ExpectedConfigDir: "/home/u/.claude-work", EffectiveConfigDir: "/home/u/.claude"},
 			"runs on .claude, recorded .claude-work", processAccountToneWarn, true},
-		// A Windows Claude that no CLAUDE_CONFIG_DIR reached runs on its own
-		// default: the probe leaves its dir empty.
-		{"mismatch, Windows default", session.ProcessAccountVerdict{Known: true,
+		// No CLAUDE_CONFIG_DIR reached a Windows Claude: the probe leaves its
+		// dir empty, and which dir that Claude then uses is not seen.
+		{"mismatch, no config dir passed to a Windows Claude", session.ProcessAccountVerdict{Known: true,
 			ExpectedConfigDir: "/home/u/.claude-work", ExpectedAccounts: []string{"work"},
 			EffectiveSource: session.ProcessAccountEffectiveWindowsDefault},
-			"runs on Windows default, recorded work", processAccountToneWarn, true},
+			"runs with no config dir passed, recorded work", processAccountToneWarn, true},
+		// An empty dir on the recorded side names no default either.
+		{"mismatch, no config dir recorded", session.ProcessAccountVerdict{Known: true,
+			EffectiveConfigDir: "/home/u/.claude"},
+			"runs on .claude, recorded no config dir", processAccountToneWarn, true},
 		{"no pane", unknown(session.ProcessAccountNoPane), "not verified (pane not readable)", processAccountToneDim, true},
 		{"no Claude process", unknown(session.ProcessAccountNoClaudeProcess), "not verified (no Claude process found)", processAccountToneDim, true},
 		{"environment unreadable", unknown(session.ProcessAccountEnvironUnreadable), "not verified (process environment unreadable)", processAccountToneDim, true},
 		{"not running", unknown(session.ProcessAccountNotRunning), "", processAccountToneNormal, false},
 		{"ambient", unknown(session.ProcessAccountAmbient), "", processAccountToneNormal, false},
 		{"a reason added later", unknown("some_new_reason"), "", processAccountToneNormal, false},
+		// CLAUDE_CONFIG_DIR in the TUI's own environment says nothing about
+		// what the process that started the session exported: no comparison,
+		// so no line.
+		{"match, expected from the TUI's env", paFromEnv(paMatch), "", processAccountToneNormal, false},
+		{"mismatch, expected from the TUI's env", paFromEnv(paMismatch), "", processAccountToneNormal, false},
+		// An unknown result keeps its own reason.
+		{"no pane, expected from the TUI's env", paFromEnv(unknown(session.ProcessAccountNoPane)),
+			"not verified (pane not readable)", processAccountToneDim, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,6 +487,7 @@ func TestProcessAccountPreview_HiddenResultIsNotProbedAgainBeforeItExpires(t *te
 		{"not running", session.ProcessAccountVerdict{Reason: session.ProcessAccountNotRunning}},
 		{"ambient", session.ProcessAccountVerdict{Reason: session.ProcessAccountAmbient}},
 		{"not Claude", session.ProcessAccountVerdict{Reason: session.ProcessAccountNotClaude}},
+		{"expected from the TUI's env", paFromEnv(paMatch)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst := paInstance(t, "hidden")
