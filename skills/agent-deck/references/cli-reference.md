@@ -745,6 +745,11 @@ Claude process. Its fields are listed under
   started with, so the verdict is unknown with reason `expected_from_env`.
 - A stopped session has reason `not_running`, unless it is remote or
   sandboxed (reason `remote` or `sandboxed`).
+- When the dir agent-deck launches the session with, or the account dir behind
+  its worker scratch, is only blanks, there is no dir to hold the process to,
+  so the verdict is unknown with reason `no_expected_dir`. A session whose
+  recorded account has a `config_dir` of only blanks is flagged
+  `account_unconfigured` as well.
 - The three reasons for a dir the audit cannot hold the process to:
   - `scratch_source_unknown`: the process runs in the session's worker
     scratch dir, but which account's profile that scratch mirrors can't be
@@ -758,8 +763,9 @@ Claude process. Its fields are listed under
     told from here.
 - Only the six reasons in the table above are flagged. Every other unknown
   reason (`expected_from_env`, `not_running`, `ambient`, `alias_command`,
-  `remote`, `sandboxed`, `no_procfs`, `windows_default` or `no_home`) is
-  reported in `process_account.reason` and adds no issue.
+  `remote`, `sandboxed`, `no_procfs`, `windows_default`, `no_home` or
+  `no_expected_dir`) is reported in `process_account.reason` and adds no
+  issue.
 
 In the text output, each listed session gets a `process:` line with the verdict
 in one line, unless its reason is `not_running`. `--json` prints `profile`,
