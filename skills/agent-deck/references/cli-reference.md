@@ -748,8 +748,7 @@ Claude process. Its fields are listed under
   verdict that would be a match or a mismatch, including one the points below
   give, is then unknown with reason `expected_from_env`. Every other verdict
   stays as it is, a flagged one included. A `CLAUDE_CONFIG_DIR` of only blanks
-  names no dir: the point on blank dirs below applies to it, and ends in
-  `no_expected_dir`.
+  names no dir: the point on blank dirs below applies to it.
 - A stopped session has reason `not_running`, unless it is remote or
   sandboxed (reason `remote` or `sandboxed`).
 - When the dir agent-deck launches the session with, or the account dir behind
