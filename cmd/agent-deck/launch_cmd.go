@@ -1011,8 +1011,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	newInstance.RecordTelemetryCreate(telemetry.ViaCLILaunch)
 
 	// Capture session ID from tmux
-	if messageErr != nil {
-		// Not PostStartSync: to close Claude's resume picker, it can press Enter.
+	if messageErr != nil || newInstance.ProcessAccountMismatch() != nil {
+		// Not PostStartSync: to close Claude's resume picker, it can press
+		// Enter, and nothing is pressed in a session whose message was stopped
+		// or whose Claude process runs on another account.
 		newInstance.WaitForClaudeSession(3 * time.Second)
 	} else {
 		newInstance.PostStartSync(3 * time.Second)
