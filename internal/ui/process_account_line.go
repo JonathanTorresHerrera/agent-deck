@@ -30,12 +30,11 @@ const processAccountCacheTTL = 30 * time.Second
 
 // prepareProcessAccountProbe runs in Update, on the UI goroutine, and prepares
 // the probe from the session there. The function it returns runs in the
-// command: it observes tmux, /proc and the config, reads no field of the
-// session, and applies session.ObservedProcessAccount, as processAccountLine
-// does. A var so tests can supply verdicts without processes.
+// command: it observes tmux, /proc and the config and reads no field of the
+// session. A var so tests can supply verdicts without processes.
 var prepareProcessAccountProbe = func(inst *session.Instance) func() session.ProcessAccountVerdict {
 	p := session.PrepareProcessAccountProbe(inst)
-	return func() session.ProcessAccountVerdict { return session.ObservedProcessAccount(p.Observe(0)) }
+	return func() session.ProcessAccountVerdict { return p.Observe(0) }
 }
 
 // processAccountFetchedMsg carries one probe result back to Update. gen names
