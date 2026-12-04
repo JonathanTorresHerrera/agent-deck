@@ -558,6 +558,44 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 	})
 }
 
+// An expected dir that is empty names no dir, so it cannot prove a mismatch:
+// whatever the process got, the verdict is unknown. A config_dir of blanks
+// resolves, but cleans to nothing (the spawn exports the blanks as they are).
+// Behind a worker scratch, the account dir the scratch mirrors cleans to
+// nothing the same way.
+func TestProbeProcessAccount_AnEmptyExpectationIsUnknown(t *testing.T) {
+	home, _, personal := probeAccountsFixture(t, "\n[profiles.blank.claude]\nconfig_dir = \"   \"\n")
+	probe := func(t *testing.T, inst *Instance) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(personal)},
+		}})
+		return ProbeProcessAccount(inst, 0)
+	}
+	t.Run("a config_dir of blanks", func(t *testing.T) {
+		v := probe(t, probeInstance(home, "blank"))
+		if v.ExpectedSource != "account" || v.ExpectedConfigDir != "" {
+			t.Fatalf("verdict = %+v; the case needs an account expectation that cleans to nothing", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no dir", v)
+		}
+	})
+	t.Run("a scratch whose account dir is blanks", func(t *testing.T) {
+		inst := probeInstance(home, "blank")
+		if err := os.MkdirAll(WorkerScratchConfigDirFor(inst.ID), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		v := probe(t, inst)
+		if v.ExpectedSource != ClaudeConfigSourceWorkerScratch || v.ExpectedConfigDir == "" {
+			t.Fatalf("verdict = %+v; the case needs a worker-scratch expectation", v)
+		}
+		if v.Known || v.Match || v.Reason == "" {
+			t.Fatalf("verdict = %+v; want unknown with a reason, never a mismatch against no account dir", v)
+		}
+	})
+}
+
 func TestClassifyClaudeProcess(t *testing.T) {
 	cases := []struct {
 		argv    []string
