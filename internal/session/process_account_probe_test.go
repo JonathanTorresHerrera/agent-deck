@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // ProbeProcessAccount answers one question: which Claude config dir did the
@@ -46,8 +48,8 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
 	})
 	processAccountProcFS = func() bool { return true }
-	processAccountSessionAlive = func(*Instance) bool { return ft.alive }
-	processAccountPaneTree = func(*Instance) ([]int, error) {
+	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
+	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")
@@ -116,8 +118,9 @@ func TestProbeProcessAccount_NativeLinuxMatch(t *testing.T) {
 	if !v.Known || !v.Match || v.PID != 101 || v.EffectiveConfigDir != work || v.ExpectedConfigDir != work {
 		t.Fatalf("verdict = %+v; want a known match on pid 101 under %s", v, work)
 	}
-	if v.ExpectedSource != "account" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
-		t.Fatalf("sources = expected %q effective %q", v.ExpectedSource, v.EffectiveSource)
+	if v.ExpectedSource != "account" || v.ExpectedAccountSource != "" || v.EffectiveSource != ProcessAccountEffectiveFromEnv {
+		t.Fatalf("sources = expected %q (account dir %q) effective %q; the account-dir source is for a scratch only",
+			v.ExpectedSource, v.ExpectedAccountSource, v.EffectiveSource)
 	}
 }
 
@@ -426,8 +429,9 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 		inst := probeInstance(home, "work")
 		gen := mkGeneration(t, WorkerScratchConfigDirFor(inst.ID), "generation-a1", work)
 		inst.WorkerScratchConfigDir = gen
-		if v := probeWith(t, inst, gen); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch {
-			t.Fatalf("verdict = %+v; want a known match on the prepared scratch", v)
+		if v := probeWith(t, inst, gen); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch ||
+			v.ExpectedAccountSource != "account" {
+			t.Fatalf("verdict = %+v; want a known match on the prepared scratch, which mirrors the record's account", v)
 		}
 	})
 	t.Run("a reader that only knows the id matches through the marker", func(t *testing.T) {

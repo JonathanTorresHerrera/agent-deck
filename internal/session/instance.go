@@ -1116,6 +1116,13 @@ func (inst *Instance) SetToolThreadSafe(t string) {
 	inst.mu.Unlock()
 }
 
+// GetCommandThreadSafe returns the stored command with read-lock protection.
+func (inst *Instance) GetCommandThreadSafe() string {
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	return inst.Command
+}
+
 // MarkAccessed updates the LastAccessedAt timestamp to now.
 //
 // #1846: also persists it via a targeted single-row UPDATE. The in-memory
@@ -3678,11 +3685,18 @@ func (i *Instance) PaneProcessTreePIDs() ([]int, error) {
 // error strings are prefixed "codex process probe" for historical reasons
 // (its first caller); it is not codex-specific — see PaneProcessTreePIDs.
 func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
-	if i.tmuxSession == nil || !i.tmuxSession.Exists() {
+	return tmuxPaneProcessTreePIDs(i.tmuxSession, i.TmuxSocketName)
+}
+
+// tmuxPaneProcessTreePIDs is collectTmuxPaneProcessTreePIDs for the tmux
+// session ts on the server at socket, without an Instance: the
+// process-account probe passes the ones it copied from a session.
+func tmuxPaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
+	if ts == nil || !ts.Exists() {
 		return nil, errors.New("codex process probe: tmux session is unavailable")
 	}
 
-	target := i.tmuxSession.Name
+	target := ts.Name
 	// Target the same tmux server the session was created on (issue #687).
 	// A session on an isolated agent-deck socket would return no panes from
 	// the default server and we would mistakenly treat it as empty.
@@ -3690,7 +3704,7 @@ func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
 	// a tmux client that has exhausted its fd table never exits, so this probe
 	// would hang the caller forever. -s makes list-panes cover every window in
 	// the session rather than only the target's current window.
-	out, err := tmux.OutputBounded(i.TmuxSocketName, "list-panes", "-s", "-t", target, "-F", "#{pane_pid}")
+	out, err := tmux.OutputBounded(socket, "list-panes", "-s", "-t", target, "-F", "#{pane_pid}")
 	if err != nil {
 		return nil, fmt.Errorf("codex process probe: list tmux panes: %w", err)
 	}
