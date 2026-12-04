@@ -182,6 +182,28 @@ func TestSwitchStaleSource_ARecordThatMovesDuringTheStopLeavesTheSessionStopped(
 	}
 }
 
+// The session was waiting when the switch began, and the switch stops it, as
+// the stop does by marking it stopped. The refused commit restores the source
+// identity, status included, and starts nothing, so the status it restores must
+// not leave a stopped session looking like it is still waiting.
+func TestSwitchStaleSource_ALeftStoppedSessionIsStoppedInMemory(t *testing.T) {
+	f := newSwitchLeftoverFixture(t)
+	storage := newTestStorage(t)
+	inst := storedRunningClaude(t, f, storage, "moved-at-stop")
+	inst.Status = StatusWaiting // the fixture saves it stopped, which would pass without the fix
+	starts := recordSwitchStarts(t)
+	f.onStop = func() {
+		inst.Status = StatusStopped
+		moveStoredAccount(t, storage, inst.ID, "personal")
+	}
+
+	_, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("personal"), Storage: storage})
+
+	require.ErrorIs(t, err, ErrSwitchRecordChanged)
+	require.Empty(t, *starts, "nothing is started")
+	require.Equal(t, StatusStopped, inst.Status, "the switch stopped it and started nothing")
+}
+
 // The same for Codex. Here the record moves to the account the switch was
 // moving the session to, so a start resumes the rollout the switch installed
 // there: that copy stays.

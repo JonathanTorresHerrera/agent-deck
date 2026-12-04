@@ -575,6 +575,42 @@ func TestProcessAccountPreview_EditDialogSaveDropsTheResult(t *testing.T) {
 	}
 }
 
+// Renaming a session from the rename dialog changes its title like the edit
+// dialog does, and a "conductor-<name>" title selects that conductor's config
+// dir, so the rename drops the kept result and disowns a probe dispatched
+// before it, the same as the edit dialog's save.
+func TestProcessAccountPreview_RenameDropsTheResult(t *testing.T) {
+	inst := paInstance(t, "conductor-ops")
+	paStub(t, map[string]session.ProcessAccountVerdict{inst.ID: paMatch})
+	h := paHome(t, inst)
+	paStore(t, h, inst)
+	stored := time.Now()
+	// The kept result has expired, so the tick probes again. That probe is
+	// still running when the session is renamed.
+	_, cmd := h.Update(tickMsg(stored.Add(processAccountCacheTTL + time.Second)))
+	running, ok := runTickBatch[processAccountFetchedMsg](t, h, cmd)
+	if line := paLine(h); !ok || line != paMatchLine {
+		t.Fatalf("before the rename: probe running %v, the preview shows %q, want %q", ok, line, paMatchLine)
+	}
+
+	h.groupDialog.ShowRenameSession(inst.ID, "conductor-ops")
+	h.groupDialog.nameInput.SetValue("ops")
+	_, _ = h.handleGroupDialogKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if title, open := inst.GetTitleThreadSafe(), h.groupDialog.IsVisible(); title != "ops" || open {
+		t.Fatalf("the rename did not go as set up: title %q, dialog open %v (%q)", title, open, h.groupDialog.validationErr)
+	}
+	paSelect(t, h, inst.ID)
+	if line := paLine(h); paCached(h, inst.ID) || line != "" {
+		t.Errorf("after the rename the result from before it is kept (%v) and the preview shows %q",
+			paCached(h, inst.ID), line)
+	}
+	h.Update(running)
+	if line := paLine(h); paCached(h, inst.ID) || line != "" {
+		t.Errorf("the probe dispatched before the rename was stored (%v) and the preview shows %q",
+			paCached(h, inst.ID), line)
+	}
+}
+
 // A result the line hides is kept like any other, so the tick does not probe
 // the selected session again until that result expires.
 func TestProcessAccountPreview_HiddenResultIsNotProbedAgainBeforeItExpires(t *testing.T) {

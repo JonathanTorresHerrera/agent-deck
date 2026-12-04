@@ -15253,6 +15253,10 @@ func (h *Home) handleGroupDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					locked := true // SetField(FieldTitle) locks; default for the nil-inst path
 					var postCommit func()
 					var setErr error
+					// A title can select a conductor's config dir, so drop the
+					// Process line's result before the title changes. This takes
+					// its own lock, so it comes before instancesMu.
+					h.invalidateProcessAccount(sessionID)
 					h.instancesMu.Lock()
 					if inst := h.getInstanceByID(sessionID); inst != nil {
 						_, postCommit, setErr = session.SetField(inst, session.FieldTitle, newName, nil)
