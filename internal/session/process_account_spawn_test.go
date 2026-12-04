@@ -406,7 +406,10 @@ func crossHarnessTargetPlan(t *testing.T, inst *Instance, home string) *FreshTar
 
 // The mismatch error says that the session is running, on which config dir,
 // what its record says, and both ways out, with the session's full id. A
-// record with no account is said so, never shown as an empty account.
+// record with no account is said so, never shown as an empty account. A
+// process with no CLAUDE_CONFIG_DIR runs on no seat: on Linux the message
+// names Claude's default dir and says why it is used; for a Windows process
+// it names no dir, since the Windows side's own setting cannot be seen.
 func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.T) {
 	const (
 		work     = "/srv/claude/work"
@@ -420,6 +423,8 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 	}
 	onDefault := onEnv("/srv/user/.claude")
 	onDefault.EffectiveSource = ProcessAccountEffectiveDefault
+	onAnAccountsDefault := onEnv("/srv/user/.claude", "personal")
+	onAnAccountsDefault.EffectiveSource = ProcessAccountEffectiveDefault
 	onWindows := onEnv("")
 	onWindows.EffectiveSource = ProcessAccountEffectiveWindowsDefault
 	noAccount := onEnv(personal, "personal")
@@ -436,11 +441,15 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 			"switch it to the account it runs on (agent-deck session switch-account s-0001 personal)",
 		}},
 		{"Claude's default dir", "work", onDefault, []string{
-			"is running on the default seat /srv/user/.claude (no CLAUDE_CONFIG_DIR; no configured account), but its record says account work",
+			"is running on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and no configured account uses that dir), but its record says account work (agent-deck launched it with /srv/claude/work)",
 			"switch it to another account (agent-deck session switch-account s-0001 <account>)",
 		}},
-		{"the Windows default", "work", onWindows, []string{
-			"is running on the Windows default seat (no CLAUDE_CONFIG_DIR reached it), but its record says account work",
+		{"Claude's default dir that an account uses", "work", onAnAccountsDefault, []string{
+			"is running on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and account personal uses that dir), but its record says account work",
+			"switch it to the account it runs on (agent-deck session switch-account s-0001 personal)",
+		}},
+		{"no config dir passed to a Windows process", "work", onWindows, []string{
+			"is running with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting), but its record says account work (agent-deck launched it with /srv/claude/work)",
 			"agent-deck session switch-account s-0001 <account>",
 		}},
 		{"a dir two accounts share", "work", onEnv(spare, "personal", "spare"), []string{
@@ -475,6 +484,52 @@ func TestProcessAccountMismatchError_SaysTheSessionRunsAndHowToFixIt(t *testing.
 				if strings.Contains(msg, empty) {
 					t.Errorf("message %q names an empty account (%q)", msg, empty)
 				}
+			}
+			if strings.Contains(msg, "seat") {
+				t.Errorf("message %q calls a config dir a seat", msg)
+			}
+			if tc.verdict.EffectiveSource == ProcessAccountEffectiveWindowsDefault {
+				i, j := strings.Index(msg, "is running"), strings.Index(msg, ", but ")
+				if i < 0 || j < i {
+					t.Fatalf("message %q says nothing of where the process runs", msg)
+				}
+				if runs := msg[i:j]; strings.ContainsAny(runs, `/\`) {
+					t.Errorf("%q names a dir for a Windows process that was passed none", runs)
+				}
+			}
+		})
+	}
+}
+
+// Summary, the line of the lifecycle event and of the audit's text output,
+// follows the same rule as the mismatch error.
+func TestProcessAccountVerdictSummary_SaysWhereClaudeRuns(t *testing.T) {
+	const work, personal = "/srv/claude/work", "/srv/claude/personal"
+	launched := func(dir, source string, accounts ...string) ProcessAccountVerdict {
+		return ProcessAccountVerdict{Known: true, PID: 7, ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
+			EffectiveConfigDir: dir, EffectiveSource: source, EffectiveAccounts: accounts}
+	}
+	asLaunched := launched(work, ProcessAccountEffectiveFromEnv, "work")
+	asLaunched.Match = true
+	for _, tc := range []struct {
+		name string
+		v    ProcessAccountVerdict
+		want string
+	}{
+		{"as launched", asLaunched, "Claude (pid 7) runs on /srv/claude/work (account work), as launched"},
+		{"another account's dir", launched(personal, ProcessAccountEffectiveFromEnv, "personal"),
+			"Claude (pid 7) runs on /srv/claude/personal (account personal), but agent-deck launched it with /srv/claude/work (account work)"},
+		{"Claude's default dir", launched("/srv/user/.claude", ProcessAccountEffectiveDefault),
+			"Claude (pid 7) runs on /srv/user/.claude, Claude's default for its home (no CLAUDE_CONFIG_DIR, and no configured account uses that dir), " +
+				"but agent-deck launched it with /srv/claude/work (account work)"},
+		{"no config dir passed to a Windows process", launched("", ProcessAccountEffectiveWindowsDefault),
+			"Claude (pid 7) runs with no config dir passed (no CLAUDE_CONFIG_DIR reached its Windows process, so it uses Claude's Windows default or a Windows-side setting), " +
+				"but agent-deck launched it with /srv/claude/work (account work)"},
+		{"not compared", ProcessAccountVerdict{Reason: ProcessAccountNoPane}, "not compared: " + ProcessAccountNoPane},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.v.Summary(); got != tc.want {
+				t.Fatalf("Summary() = %q\nwant        %q", got, tc.want)
 			}
 		})
 	}
