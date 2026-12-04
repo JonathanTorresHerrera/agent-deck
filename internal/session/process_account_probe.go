@@ -545,6 +545,8 @@ func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, 
 //   - A Windows program is Claude only as claude.exe, any case.
 //   - Otherwise argv[0] is claude (the native binary, or Node's process
 //     title), or node or bun runs a claude script or the claude-code package.
+//     The script is the first argument that is neither an option nor the
+//     value of one (runtimeValueOptions).
 //
 // A shell script named claude is not Claude: its argv[0] is the shell.
 func classifyClaudeProcess(argv []string, exe string) (claude, windows bool) {
@@ -570,14 +572,26 @@ func classifyClaudeProcess(argv []string, exe string) (claude, windows bool) {
 	}
 	switch base {
 	case "node", "nodejs", "bun":
-		for _, arg := range argv[1:] {
+		for i := 1; i < len(argv); i++ {
+			arg := argv[i]
 			if strings.HasPrefix(arg, "-") {
+				if runtimeValueOptions[arg] {
+					i++ // its value, never the script
+				}
 				continue
 			}
 			return pathBase(arg) == "claude" || strings.Contains(arg, "/@anthropic-ai/claude-code/"), false
 		}
 	}
 	return false, false
+}
+
+// runtimeValueOptions are the node and bun options, before the script, whose
+// value is the next argument: a module to preload or a loader, or bun's working
+// directory. Written --opt=value, an option carries its own value.
+var runtimeValueOptions = map[string]bool{
+	"-r": true, "--require": true, "--import": true, "--loader": true, "--experimental-loader": true,
+	"--preload": true, "--cwd": true,
 }
 
 // pathBase is the last element of a path written with / or \.
