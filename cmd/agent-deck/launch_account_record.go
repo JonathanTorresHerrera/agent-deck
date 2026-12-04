@@ -51,6 +51,11 @@ func addAccountJSON(data map[string]interface{}, inst *session.Instance, source,
 	}
 }
 
+// replayProbeProcessAccount is the probe a keyed replay asks which config dir
+// the Claude process of the session it hands back runs under. A var so tests
+// can supply verdicts.
+var replayProbeProcessAccount = session.ProbeProcessAccount
+
 // launchReplayAlive reports whether a keyed session can be handed back to a
 // retry: it is queued (no tmux session by design) or its tmux session exists.
 // The row is inserted before Start(), so a launch that died in between (Start

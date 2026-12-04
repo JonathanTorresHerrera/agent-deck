@@ -1,0 +1,165 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/core"
+	"github.com/asheshgoplani/agent-deck/internal/session"
+)
+
+// The keyed replay helper process of runKeyedReplay reads the verdict its probe
+// gives (mismatch, env or unknown) and the launch arguments (joined by \x1f)
+// from these variables.
+const (
+	keyedReplayVerdictEnv = "AGENT_DECK_KEYED_REPLAY_PA_VERDICT"
+	keyedReplayArgsEnv    = "AGENT_DECK_KEYED_REPLAY_PA_ARGS"
+)
+
+// runKeyedReplay runs `agent-deck launch args...` in its own process, because
+// a replay that fails ends with os.Exit, with the probe giving verdict. It
+// returns the launch's JSON, its stderr and its exit code.
+func runKeyedReplay(t *testing.T, home, verdict string, args []string) (map[string]any, string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestKeyedReplayProcessAccountHelperProcess$")
+	cmd.Env = append(agentDeckTestEnv(home, nil),
+		// TestMain keeps this HOME and XDG instead of making new ones.
+		"AGENT_DECK_TASK6_HELPER_PROCESS=1",
+		keyedReplayVerdictEnv+"="+verdict,
+		keyedReplayArgsEnv+"="+strings.Join(args, "\x1f"))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	exit := 0
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run the launch: %v\nstderr: %s", err, stderr.String())
+		}
+		exit = exitErr.ExitCode()
+	}
+	// The JSON comes first; a helper that returns adds the test binary's PASS.
+	text := stdout.String()
+	start := strings.Index(text, "{")
+	var out map[string]any
+	if start < 0 || json.NewDecoder(strings.NewReader(text[start:])).Decode(&out) != nil {
+		t.Fatalf("launch exit %d printed no JSON\nstdout: %s\nstderr: %s", exit, text, stderr.String())
+	}
+	return out, stderr.String(), exit
+}
+
+// keyedReplayVerdict is the verdict of the given kind, under home:
+//   - mismatch: the process runs on personal although it was launched for work;
+//   - env: the same, but the expected dir came from this process's own
+//     CLAUDE_CONFIG_DIR;
+//   - unknown: no Claude process was found.
+func keyedReplayVerdict(home, kind string) session.ProcessAccountVerdict {
+	work, personal := filepath.Join(home, "accounts", "work"), filepath.Join(home, "accounts", "personal")
+	if kind == "unknown" {
+		return session.ProcessAccountVerdict{Reason: session.ProcessAccountNoClaudeProcess, ExpectedConfigDir: work, ExpectedSource: "account"}
+	}
+	v := session.ProcessAccountVerdict{Known: true, PID: 4242,
+		ExpectedConfigDir: work, ExpectedSource: "account", ExpectedAccounts: []string{"work"},
+		EffectiveConfigDir: personal, EffectiveSource: session.ProcessAccountEffectiveFromEnv, EffectiveAccounts: []string{"personal"}}
+	if kind == "env" {
+		v.ExpectedSource = "env"
+	}
+	return v
+}
+
+// TestKeyedReplayProcessAccountHelperProcess is the launch of runKeyedReplay.
+// Its probe prints each session it looks at and gives the keyedReplayVerdict
+// the test asked for.
+func TestKeyedReplayProcessAccountHelperProcess(t *testing.T) {
+	kind := os.Getenv(keyedReplayVerdictEnv)
+	if kind == "" {
+		return
+	}
+	if kind != "mismatch" && kind != "env" && kind != "unknown" {
+		t.Fatalf("unknown verdict %q", kind)
+	}
+	t.Setenv("AGENTDECK_PROFILE", "ch_support_test")
+	v := keyedReplayVerdict(os.Getenv("HOME"), kind)
+	prev := replayProbeProcessAccount
+	replayProbeProcessAccount = func(inst *session.Instance, wait time.Duration) session.ProcessAccountVerdict {
+		fmt.Fprintf(os.Stderr, "probed %s wait=%s\n", inst.ID, wait)
+		return v
+	}
+	defer func() { replayProbeProcessAccount = prev }()
+	handleLaunch("ch_support_test", strings.Split(os.Getenv(keyedReplayArgsEnv), "\x1f"))
+}
+
+// keyedRetryWithoutMessage is the retry, with the same key, of the launch
+// savedKeyedLaunch saved, made without a message: the launch that fails with
+// PROCESS_ACCOUNT_MISMATCH itself when its Claude process runs on another
+// account.
+func keyedRetryWithoutMessage(inst *session.Instance) []string {
+	return []string{inst.ProjectPath, "-t", inst.Title, "-c", "claude", "--no-parent", "--no-wait",
+		"--idempotency-key", inst.LaunchIdempotencyKey, "--json"}
+}
+
+// A launch whose Claude process runs on another account than the one it was
+// launched with exits 1 with PROCESS_ACCOUNT_MISMATCH and keeps its session,
+// and its caller may retry it with the same key. The retry looks at the
+// session's process once and fails as that launch did, still naming the
+// session, instead of handing it back as a launch that went well.
+func TestLaunchIdempotencyKeyReplayReportsAProcessAccountMismatch(t *testing.T) {
+	home, inst, _ := savedKeyedLaunch(t)
+	mismatch := keyedReplayVerdict(home, "mismatch")
+
+	out, stderr, exit := runKeyedReplay(t, home, "mismatch", keyedRetryWithoutMessage(inst))
+	if exit != 1 || out["success"] != false || out["code"] != ErrCodeProcessAccountMismatch {
+		t.Fatalf("exit %d, output %v; want exit 1 and code %s\nstderr: %s", exit, out, ErrCodeProcessAccountMismatch, stderr)
+	}
+	if out["id"] != inst.ID || out["session_id"] != inst.ID || out["replayed"] != true || out["started"] != true {
+		t.Errorf("output %v; want the session %s, replayed and started", out, inst.ID)
+	}
+	// The text of the launch it replays, built as that launch builds it.
+	wantText := core.ProcessAccountMismatchText("start", inst.ID, inst.Title,
+		&session.ProcessAccountMismatchError{SessionID: inst.ID, Verdict: mismatch})
+	if out["error"] != wantText {
+		t.Errorf("error %q; want the launch's %q", out["error"], wantText)
+	}
+	verdict, _ := out["process_account"].(map[string]any)
+	if verdict == nil || verdict["known"] != true || verdict["match"] != false || verdict["effective_config_dir"] != mismatch.EffectiveConfigDir {
+		t.Errorf("process_account = %v; want the mismatched verdict", out["process_account"])
+	}
+	if probes := strings.Count(stderr, "probed "+inst.ID+" wait=0s"); probes != 1 {
+		t.Errorf("the replay looked at %s %d time(s) without waiting; want once:\n%s", inst.ID, probes, stderr)
+	}
+	if n := len(launchedSessions(t)); n != 1 {
+		t.Errorf("rows = %d, want 1 (no twin)", n)
+	}
+}
+
+// A retry whose look at the session's process finds no mismatch replays the
+// launch as before: when the check cannot tell (no Claude process found), and
+// when the expected dir came from the retry's own CLAUDE_CONFIG_DIR, which says
+// nothing about what the launch it replays exported.
+func TestLaunchIdempotencyKeyReplayWithoutAKnownMismatchSucceeds(t *testing.T) {
+	for _, verdict := range []string{"unknown", "env"} {
+		t.Run(verdict, func(t *testing.T) {
+			home, inst, _ := savedKeyedLaunch(t)
+			out, stderr, exit := runKeyedReplay(t, home, verdict, keyedRetryWithoutMessage(inst))
+			if exit != 0 || out["success"] != true || out["replayed"] != true || out["session_id"] != inst.ID {
+				t.Fatalf("exit %d, output %v; want a successful replay of %s\nstderr: %s", exit, out, inst.ID, stderr)
+			}
+			if probes := strings.Count(stderr, "probed "+inst.ID+" wait=0s"); probes != 1 {
+				t.Errorf("the replay looked at %s %d time(s) without waiting; want once:\n%s", inst.ID, probes, stderr)
+			}
+			if n := len(launchedSessions(t)); n != 1 {
+				t.Errorf("rows = %d, want 1 (no twin)", n)
+			}
+		})
+	}
+}
