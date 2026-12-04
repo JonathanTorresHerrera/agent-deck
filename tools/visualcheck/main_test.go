@@ -475,3 +475,99 @@ func TestCaptureForkPreviewRecordsAcceptedPane(t *testing.T) {
 		})
 	}
 }
+
+func TestAttachedShellPaneCleared(t *testing.T) {
+	const owner = "agentdeck_shell-live_b4a97a39"
+	for _, spec := range widthSpecs {
+		t.Run(spec.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "golden", "12-attach-shell_"+spec.name+".golden"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			golden := string(data)
+			if strings.Count(golden, "agentdeck_shell-live_<id>") != 1 {
+				t.Fatal("golden must contain one owned shell footer")
+			}
+			pane := strings.Replace(golden, "agentdeck_shell-live_<id>", owner, 1)
+			if !attachedShellPaneCleared(pane, spec, owner) || scrubFrame(pane) != golden {
+				t.Fatal("actual width golden must admit the owned cleared shell")
+			}
+			if attachedShellPaneCleared(pane, spec, "") {
+				t.Fatal("missing owned shell identity must not admit a pane")
+			}
+			lines := strings.Split(pane, "\n")
+			if len(lines) != spec.height {
+				t.Fatal("golden height must match the fixed width specification")
+			}
+			changedLine := func(index int, value string) string {
+				changed := append([]string(nil), lines...)
+				changed[index] = value
+				return strings.Join(changed, "\n")
+			}
+			observed := append([]string(nil), lines...)
+			observed[0] = "<id>/.local/share/agent-deck/runtime/identity/<id>-<id>/identity.m"
+			observed[1] = "d"
+			observed[2] = "$ clear"
+			misplaced := append([]string(nil), lines...)
+			misplaced[len(lines)-2], misplaced[len(lines)-1] = misplaced[len(lines)-1], ""
+			for _, bad := range []struct {
+				name, pane string
+			}{
+				{"observed wrapped tail and clear", strings.Join(observed, "\n")},
+				{"clear echo", changedLine(0, "$ clear")},
+				{"residual body text", changedLine(1, "identity.md")},
+				{"list header", changedLine(0, "SESSIONS")},
+				{"wrong prompt", changedLine(0, ">")},
+				{"indented prompt", changedLine(0, " $")},
+				{"wrong owner", strings.Replace(pane, owner, "agentdeck_shell-live_12345678", 1)},
+				{"missing footer", changedLine(len(lines)-1, "")},
+				{"misplaced footer", strings.Join(misplaced, "\n")},
+				{"wrong footer status", changedLine(len(lines)-1, "["+owner+"] not-shell")},
+				{"wrong footer target", strings.Replace(pane, "| shell-live", "| foreign-shell", 1)},
+				{"extra row", "\n" + pane},
+				{"missing row", strings.Join(append(append([]string(nil), lines[:1]...), lines[2:]...), "\n")},
+			} {
+				t.Run(bad.name, func(t *testing.T) {
+					if attachedShellPaneCleared(bad.pane, spec, owner) {
+						t.Fatal("uncleared body or incorrect attached-shell boundary must not be admitted")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCaptureAttachedShellRecordsAcceptedPane(t *testing.T) {
+	const owner = "agentdeck_shell-live_b4a97a39"
+	for _, spec := range widthSpecs {
+		t.Run(spec.name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "golden", "12-attach-shell_"+spec.name+".golden"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			golden := string(data)
+			accepted := strings.Replace(golden, "agentdeck_shell-live_<id>", owner, 1)
+			unsettled := strings.Replace(accepted, "$\n", "$ clear\n", 1)
+			// No suite/transport exists. The callback's actual admission path
+			// must record the accepted argument without recapturing a pane.
+			prior := frameCapture{step: "prior", raw: "prior", scrub: "prior"}
+			w := &widthRun{spec: spec, sd: &seed{shellLive: seededSession{tmuxName: owner}}, frames: []frameCapture{prior}}
+			if w.captureAttachedShell(unsettled) || len(w.frames) != 1 {
+				t.Fatal("rejected observation must not append a frame")
+			}
+			if !w.captureAttachedShell(accepted) || len(w.frames) != 2 {
+				t.Fatal("accepted observation must append exactly one frame")
+			}
+			got := w.frames[1]
+			if got.step != "12-attach-shell" || got.width != spec.name || got.raw != accepted || got.scrub != golden || got.scrub != scrubFrame(accepted) || got.advisory != "" {
+				t.Fatal("stored frame must retain exact accepted raw bytes and their existing scrub")
+			}
+			if got.raw == got.scrub {
+				t.Fatal("owned identity control must distinguish raw and scrubbed bytes")
+			}
+			if w.captureAttachedShell(unsettled) || len(w.frames) != 2 || w.frames[0] != prior || w.frames[1] != got {
+				t.Fatal("a later rejected pane must not replace the accepted frame or history")
+			}
+		})
+	}
+}

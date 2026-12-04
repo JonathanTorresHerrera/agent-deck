@@ -572,12 +572,56 @@ func stepAttachShell(w *widthRun) error {
 	}
 	if err := w.waitFor(func() (bool, error) {
 		name, err := w.s.exec("tmux", "display-message", "-p", "-t", w.sd.shellLive.tmuxName, "#{window_name}")
-		return err == nil && strings.TrimSpace(name) == "sh", err
+		if err != nil || strings.TrimSpace(name) != "sh" {
+			return false, err
+		}
+		// The child can already be sh while the outer pane still shows the
+		// wrapped launch line or echoed clear command. Admit the rendered
+		// cleared body within this same wait and retain that observation.
+		pane, err := w.pane()
+		if err != nil {
+			return false, err
+		}
+		return w.captureAttachedShell(pane), nil
 	}, 5*time.Second); err != nil {
 		return err
 	}
-	w.capture("12-attach-shell")
 	return nil
+}
+
+func (w *widthRun) captureAttachedShell(pane string) bool {
+	if !attachedShellPaneCleared(pane, w.spec, w.sd.shellLive.tmuxName) {
+		return false
+	}
+	w.recordFrame("12-attach-shell", pane)
+	return true
+}
+
+func attachedShellPaneCleared(pane string, spec widthSpec, tmuxName string) bool {
+	lines := strings.Split(pane, "\n")
+	if tmuxName == "" || len(lines) != spec.height || len(lines) < 2 || lines[0] != "$" {
+		return false
+	}
+	for _, line := range lines[1 : len(lines)-1] {
+		if line != "" {
+			return false
+		}
+	}
+	footer := lines[len(lines)-1]
+	owner := "[" + tmuxName + "]"
+	if !strings.HasPrefix(footer, owner+" ") {
+		return false
+	}
+	status := strings.Join(strings.Fields(strings.TrimPrefix(footer, owner)), " ")
+	switch spec.width {
+	case 80:
+		// At 80 columns tmux clips the left part of the detach hint.
+		return status == "ch · ctrl+s switch │ 📁 shell-live | shell-live"
+	case 120, 200:
+		return status == "0:sh* ctrl+q detach · ctrl+s switch │ 📁 shell-live | shell-live"
+	default:
+		return false
+	}
 }
 
 func stepDetachShell(w *widthRun) error {
