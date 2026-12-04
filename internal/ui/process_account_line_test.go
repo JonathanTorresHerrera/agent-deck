@@ -161,6 +161,9 @@ func paInstance(t *testing.T, title string) *session.Instance {
 func paHome(t *testing.T, insts ...*session.Instance) *Home {
 	t.Helper()
 	h := tickHome(t)
+	// No update check is due, so a tick schedules none and the tests use no
+	// network and no update cache.
+	h.lastUpdateCheck = time.Now()
 	h.width, h.height = 120, 40
 	h.instancesMu.Lock()
 	h.instances = insts
