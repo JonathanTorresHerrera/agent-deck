@@ -71,3 +71,25 @@ func TestObserveProcessAccount_KeepsAnExpectationFromTheEnvAsUnknown(t *testing.
 		t.Errorf("ProcessAccountMismatch() = %v; want nil", err)
 	}
 }
+
+// The same holds for a worker scratch whose account dir came from this
+// process's own CLAUDE_CONFIG_DIR: ObserveProcessAccount applies the rule
+// every observer does (ObservedProcessAccount). The scratch's verdict is kept
+// as unknown, and the session has no mismatch to report.
+func TestObserveProcessAccount_KeepsAScratchAccountFromTheEnvAsUnknown(t *testing.T) {
+	inst := &Instance{ID: "s-observe-3", Title: "observed", Tool: "claude", Account: "work"}
+	found := observedVerdict(ClaudeConfigSourceWorkerScratch)
+	found.ExpectedAccountSource = "env"
+	observeFinds(t, found)
+
+	got := ObserveProcessAccount(inst)
+	if got.Known || got.Match || got.Reason != ProcessAccountExpectedFromEnv {
+		t.Errorf("verdict %+v; want unknown, with reason %s", got, ProcessAccountExpectedFromEnv)
+	}
+	if kept := inst.ProcessAccount(); kept == nil || !reflect.DeepEqual(*kept, got) {
+		t.Errorf("kept %+v; want the verdict returned, %+v", kept, got)
+	}
+	if err := inst.ProcessAccountMismatch(); err != nil {
+		t.Errorf("ProcessAccountMismatch() = %v; want nil", err)
+	}
+}
