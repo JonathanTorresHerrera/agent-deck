@@ -208,7 +208,7 @@ func TestProcessAccountSpawn_AnUnknownVerdictIsNotAMismatch(t *testing.T) {
 // stand-in shows Claude's input box, so without the check the message would
 // be typed into it.
 func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(t *testing.T) {
-	const marker = "pm-probe-message-7f3a"
+	const marker = "held-message-7f3a"
 	for _, tc := range []struct {
 		name    string
 		message string

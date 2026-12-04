@@ -154,7 +154,7 @@ func TestLaunchReportsAProcessAccountMismatch(t *testing.T) {
 // says that the message was not sent and why, keeps the session, and
 // journals the held message.
 func TestLaunchTypesNoMessageIntoAProcessAccountMismatch(t *testing.T) {
-	const marker = "pm-probe-message-7f3a"
+	const marker = "held-message-7f3a"
 	for _, tc := range []struct {
 		name string
 		wait []string

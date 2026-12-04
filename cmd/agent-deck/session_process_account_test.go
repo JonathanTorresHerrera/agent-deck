@@ -294,7 +294,7 @@ func TestSessionStartAndRestartReportARunningSessionOnAnotherAccount(t *testing.
 // PROCESS_ACCOUNT_MISMATCH, says that the message was not sent, and journals
 // the held message.
 func TestSessionStartWithAMessageHoldsItForARunningSessionOnAnotherAccount(t *testing.T) {
-	const message = "pm-probe-message-5c1d"
+	const message = "held-message-5c1d"
 	outs := map[bool]map[string]any{}
 	for _, registry := range []bool{true, false} {
 		label := fmt.Sprintf("start -m (core registry %v)", registry)
