@@ -91,7 +91,9 @@ func stuckPaneFixture(t *testing.T) (ProcessAccountProbe, *probeObserver, *atomi
 }
 
 // A look that never returns is given up at the probe's wait, here none, raised
-// to the 2s floor: the probe answers unknown instead of waiting with it.
+// to the 2s floor: the probe answers unknown instead of waiting with it, and
+// flags that the look timed out. The pane exists, so it is not a pane whose
+// process tree could not be read.
 func TestProbeProcessAccount_StuckLookGivesUpAtItsBound(t *testing.T) {
 	p, o, _ := stuckPaneFixture(t)
 	start := time.Now()
@@ -100,8 +102,8 @@ func TestProbeProcessAccount_StuckLookGivesUpAtItsBound(t *testing.T) {
 		if el := time.Since(start); el > 3*time.Second {
 			t.Fatalf("gave up after %s; want within the 2s look floor", el)
 		}
-		if v.Known || v.Reason != ProcessAccountNoPane {
-			t.Fatalf("verdict = %+v; want unknown (%s)", v, ProcessAccountNoPane)
+		if v.Known || v.Reason != ProcessAccountLookTimedOut || !ProcessAccountUnverified(v) {
+			t.Fatalf("verdict = %+v; want unknown (%s) and flagged: the look timed out, the pane's tree was not unreadable", v, ProcessAccountLookTimedOut)
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("the probe still waits on a look that never returns; it must give up at its bound")
@@ -138,8 +140,40 @@ func TestProbeProcessAccount_StuckLookIsNotRepeated(t *testing.T) {
 	if n := entered.Load(); n != 1 {
 		t.Fatalf("%d looks read the pane's stuck process; want one look per pane at a time", n)
 	}
-	if v.Known || v.Reason != ProcessAccountNoPane {
-		t.Fatalf("second verdict = %+v; want unknown (%s)", v, ProcessAccountNoPane)
+	if v.Known || v.Reason != ProcessAccountLookTimedOut || !ProcessAccountUnverified(v) {
+		t.Fatalf("second verdict = %+v; want unknown (%s) and flagged: the pane's last look is still out", v, ProcessAccountLookTimedOut)
+	}
+}
+
+// A look given up after an earlier look of the same probe returned answers with
+// what that look found: here no Claude in the pane at first, then a Claude
+// whose environment is not read in time.
+func TestProbeProcessAccount_StuckLookKeepsWhatAnEarlierLookFound(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	installFakeProcessTable(t, &fakeProcessTable{alive: true,
+		tree: func(call int) ([]int, error) {
+			if call == 1 {
+				return []int{100}, nil
+			}
+			return []int{101}, nil
+		},
+		procs: map[int]fakeProcess{
+			100: {argv: []string{"bash"}},
+			101: {argv: []string{"claude"}, env: envWith(work)},
+		}})
+	o := newProbeObserver(t)
+	entered := stuckEnviron(t)
+	p := PrepareProcessAccountProbe(probeInstance(home, "work"))
+	select {
+	case v := <-o.observe(p, time.Second):
+		if n := entered.Load(); n != 1 {
+			t.Fatalf("%d looks read the pane's Claude process; want the second look, stuck on it", n)
+		}
+		if v.Known || v.Reason != ProcessAccountNoClaudeProcess {
+			t.Fatalf("verdict = %+v; want unknown (%s), what the look that returned found", v, ProcessAccountNoClaudeProcess)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("the probe still waits on a look that never returns; it must give up at its bound")
 	}
 }
 

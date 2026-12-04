@@ -41,6 +41,12 @@ const (
 	ProcessAccountNotRunning = "not_running"
 	// ProcessAccountNoPane: the pane's process tree could not be read.
 	ProcessAccountNoPane = "no_pane"
+	// ProcessAccountLookTimedOut: no look at the pane returned within the
+	// probe's bound, and no earlier look of this probe had: its look was given
+	// up (a ps, pgrep, read of /proc or passwd lookup that hangs), or the pane's
+	// last look was still out. The pane may well exist; what runs in it is not
+	// known.
+	ProcessAccountLookTimedOut = "look_timed_out"
 	// ProcessAccountNoClaudeProcess: no process in the pane was Claude itself
 	// within the wait (a shell or a wrapper may still be starting it).
 	ProcessAccountNoClaudeProcess = "no_claude_process"

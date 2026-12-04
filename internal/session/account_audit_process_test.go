@@ -121,27 +121,30 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 var everyProcessAccountReason = []string{
 	ProcessAccountNotClaude, ProcessAccountAmbient, ProcessAccountAliasCommand, ProcessAccountRemote,
 	ProcessAccountSandboxed, ProcessAccountNoProcFS, ProcessAccountNotRunning, ProcessAccountNoPane,
-	ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable, ProcessAccountWindowsDefault,
-	ProcessAccountScratchSourceUnknown, ProcessAccountNoHome, ProcessAccountWSLENVUntranslated,
-	ProcessAccountWindowsFormConfigDir, ProcessAccountNoExpectedDir, ProcessAccountExpectedFromEnv,
+	ProcessAccountLookTimedOut, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
+	ProcessAccountWindowsDefault, ProcessAccountScratchSourceUnknown, ProcessAccountNoHome,
+	ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir, ProcessAccountRelativeConfigDir,
+	ProcessAccountNoExpectedDir, ProcessAccountExpectedFromEnv,
 }
 
 // unverifiedProcessAccountReasons are the reasons an observer flags: the
 // session runs, but which config dir its Claude process got could not be
 // verified.
 var unverifiedProcessAccountReasons = map[string]bool{
-	ProcessAccountNoPane: true, ProcessAccountNoClaudeProcess: true, ProcessAccountEnvironUnreadable: true,
-	ProcessAccountScratchSourceUnknown: true, ProcessAccountWSLENVUntranslated: true, ProcessAccountWindowsFormConfigDir: true,
+	ProcessAccountNoPane: true, ProcessAccountLookTimedOut: true, ProcessAccountNoClaudeProcess: true,
+	ProcessAccountEnvironUnreadable: true, ProcessAccountScratchSourceUnknown: true, ProcessAccountWSLENVUntranslated: true,
+	ProcessAccountWindowsFormConfigDir: true, ProcessAccountRelativeConfigDir: true,
 }
 
 // The audit flags an unknown verdict only where the session runs and which
 // config dir its Claude process got could not be verified: the probe could not
-// read its pane, its Claude process or that process's environment, or what the
-// process got cannot be held to a dir from here (a worker scratch whose account
-// cannot be told, a dir handed to a Windows Claude untranslated, or one written
-// the Windows way). Every other reason is by design, with nothing to compare or
-// no way to compare from here, and adds no issue. Either way the row's
-// process_account keeps the verdict.
+// read its pane, its Claude process or that process's environment, no look at
+// its pane returned in time, or what the process got cannot be held to a dir
+// from here (a worker scratch whose account cannot be told, a dir handed to a
+// Windows Claude untranslated, one written the Windows way, or a relative one).
+// Every other reason is by design, with nothing to compare or no way to compare
+// from here, and adds no issue. Either way the row's process_account keeps the
+// verdict.
 func TestAuditClaudeSessionAccounts_FlagsOnlyAnUnverifiedProcessAccount(t *testing.T) {
 	home, work, _ := probeAccountsFixture(t, "")
 	for _, reason := range everyProcessAccountReason {
@@ -207,7 +210,7 @@ func TestObservedProcessAccount(t *testing.T) {
 }
 
 // Observers flag the same sessions through one predicate: an unknown verdict
-// with one of the six reasons that leave a running session's process account
+// with one of the eight reasons that leave a running session's process account
 // unverified. A compared verdict is never unverified, whatever its reason.
 func TestProcessAccountUnverified(t *testing.T) {
 	for _, reason := range everyProcessAccountReason {
