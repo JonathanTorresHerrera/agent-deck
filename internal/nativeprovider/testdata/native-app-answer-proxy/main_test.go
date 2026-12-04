@@ -11,10 +11,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
 	unix "syscall"
@@ -316,6 +318,9 @@ func TestLostReceiptNeverPermitsReplay(t *testing.T) {
 		_, done, err := s.exchange(context.Background(), requestBytes(t, r), f, func(string) error { return nil })
 		if err == nil || done {
 			t.Fatal("lost receipt passed")
+		}
+		if calls != 1 {
+			t.Fatalf("receipt attempt %d forwarded %d times", i+1, calls)
 		}
 	}
 	if calls != 1 || s.recovered != nil {
@@ -774,8 +779,19 @@ func TestPublishedRecordsAreExclusiveAndSettled(t *testing.T) {
 	if store.publish("app-proxy-ready.json", value, end) != nil {
 		t.Fatal("publication")
 	}
-	if store.publish("app-proxy-ready.json", value, end) == nil {
+	original, err := store.read("app-proxy-ready.json")
+	var originalStat unix.Stat_t
+	if err != nil || statAt(store.fd, "app-proxy-ready.json", &originalStat, atSymlinkNoFollow) != nil {
+		t.Fatal("original publication")
+	}
+	if store.publish("app-proxy-ready.json", map[string]any{"protocol": "different-control", "accepted": true}, end) == nil {
 		t.Fatal("overwrite")
+	}
+	after, err := store.read("app-proxy-ready.json")
+	var afterStat unix.Stat_t
+	if err != nil || statAt(store.fd, "app-proxy-ready.json", &afterStat, atSymlinkNoFollow) != nil ||
+		!bytes.Equal(after, original) || afterStat.Dev != originalStat.Dev || afterStat.Ino != originalStat.Ino {
+		t.Fatal("refused duplicate changed original publication")
 	}
 	if _, err := os.Lstat(filepath.Join(root, ".app-proxy-ready.json.pending")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("pending retained on success")
@@ -1190,9 +1206,26 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 }
 
 func TestStandardClockAdapterUsesOneMonotonicClock(t *testing.T) {
+	readMonotonic := func() unix.Timespec {
+		var sample unix.Timespec
+		// Linux CLOCK_MONOTONIC is 1; this independent read does not use
+		// the adapter or its selector constant as the clock oracle.
+		_, _, errno := unix.Syscall(unix.SYS_CLOCK_GETTIME, 1, uintptr(unsafe.Pointer(&sample)), 0)
+		runtime.KeepAlive(&sample)
+		if errno != 0 {
+			t.Fatal("independent monotonic read")
+		}
+		return sample
+	}
+	before := readMonotonic()
 	var first, second unix.Timespec
 	if clockGettime(clockMonotonic, &first) != nil || clockGettime(clockMonotonic, &second) != nil {
 		t.Fatal("monotonic call")
+	}
+	after := readMonotonic()
+	if first.Sec < before.Sec || first.Sec == before.Sec && first.Nsec < before.Nsec ||
+		second.Sec > after.Sec || second.Sec == after.Sec && second.Nsec > after.Nsec {
+		t.Fatal("adapter did not sample CLOCK_MONOTONIC")
 	}
 	if first.Sec < 0 || first.Nsec < 0 || first.Nsec >= 1_000_000_000 || second.Sec < first.Sec || second.Sec == first.Sec && second.Nsec < first.Nsec {
 		t.Fatal("monotonic values")

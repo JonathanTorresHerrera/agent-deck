@@ -3,10 +3,74 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
 )
+
+func TestAcceptedConnectionKeepsOriginalCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spent time.Duration
+	}{
+		{"fresh", 0},
+		{"late", 4 * time.Second},
+		{"expired", 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accepted := time.Now().Add(-tc.spent)
+			var socketCutoff time.Time
+			active, cancel, err := acceptedConnectionContext(context.Background(), accepted, func(cutoff time.Time) error {
+				socketCutoff = cutoff
+				return nil
+			})
+			if err != nil {
+				t.Fatal("connection deadline")
+			}
+			defer cancel()
+			forwardCutoff, ok := active.Deadline()
+			if !ok || !forwardCutoff.Equal(accepted.Add(5*time.Second)) || !socketCutoff.Equal(forwardCutoff) {
+				t.Fatal("forwarding reset the accepted connection cutoff")
+			}
+			if tc.spent > 5*time.Second && !errors.Is(active.Err(), context.DeadlineExceeded) {
+				t.Fatal("expired connection gained forwarding time")
+			}
+		})
+	}
+}
+
+func TestAcceptedConnectionPreservesParentCancellation(t *testing.T) {
+	parentCutoff := time.Now().Add(time.Second)
+	parent, stop := context.WithDeadline(context.Background(), parentCutoff)
+	defer stop()
+	var socketCutoff time.Time
+	active, cancel, err := acceptedConnectionContext(parent, time.Now(), func(cutoff time.Time) error {
+		socketCutoff = cutoff
+		return nil
+	})
+	if err != nil {
+		t.Fatal("connection deadline")
+	}
+	defer cancel()
+	forwardCutoff, ok := active.Deadline()
+	if !ok || !forwardCutoff.Equal(parentCutoff) || !socketCutoff.Equal(parentCutoff) {
+		t.Fatal("connection widened its parent cutoff")
+	}
+	stop()
+	if !errors.Is(active.Err(), context.Canceled) {
+		t.Fatal("forwarding ignored parent cancellation")
+	}
+}
+
+func TestAcceptedConnectionDeadlineFailureRefusesContext(t *testing.T) {
+	active, cancel, err := acceptedConnectionContext(context.Background(), time.Now(), func(time.Time) error { return closed })
+	if err == nil || active != nil || cancel != nil {
+		t.Fatal("failed socket deadline admitted forwarding")
+	}
+}
 
 func TestChainRequiresAppliedAnswerRecovery(t *testing.T) {
 	for _, tc := range []struct {

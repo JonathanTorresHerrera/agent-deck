@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -31,14 +33,7 @@ func TestCodexAcceptanceGuardAcceptsFreshComposerThread(t *testing.T) {
 	lock := filepath.Join(home, "thread-writer-locks", thread+".lock")
 	fakeCodex := filepath.Join(root, "bin", "codex")
 	pidFile := filepath.Join(root, "fixture.pid")
-	// This is a synthetic owned process, not a Codex binary. Establish its
-	// executable argv explicitly; a shell script merely named codex is not one.
-	script := `#!/bin/bash
-exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$2"; exec 9>>"$1"; while :; do sleep 1; done' codex "$@"
-`
-	if err := os.WriteFile(fakeCodex, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	command := codexFixtureCommand(t, fakeCodex, lock, pidFile, "")
 
 	inst := session.NewInstanceWithTool("fresh-codex-composer", project, "codex")
 	inst.Status = session.StatusWaiting
@@ -46,7 +41,7 @@ exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$2"; exec 9>>"$1"; while :; do s
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
 	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock + " " + pidFile); err != nil {
+	if err := tmuxSess.Start(command); err != nil {
 		t.Fatalf("start fake codex pane: %v", err)
 	}
 	t.Cleanup(func() { _ = tmuxSess.Kill() })
@@ -57,7 +52,7 @@ exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$2"; exec 9>>"$1"; while :; do s
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	assertCodexFixtureProcess(t, pidFile, "codex", lock)
+	assertCodexFixtureProcess(t, pidFile, fakeCodex, lock)
 
 	storage, err := session.NewStorageWithProfile("fresh_codex_composer")
 	if err != nil {
@@ -154,15 +149,37 @@ func TestCodexArrivalLoopTakesTurnAdvanceAsSubmission(t *testing.T) {
 	}
 }
 
-// assertCodexFixtureProcess verifies the process created by these isolated
-// fixtures, rather than trusting a tool name or script filename. The live-thread
-// assertions remain the cross-platform contract; /proc adds an exact argv and
-// held-descriptor witness on the Linux CI shards without skipping other systems.
+// codexFixtureCommand uses an actual native executable under the owned Codex
+// basename. exec -a alone leaves macOS ps comm pointing at the shell. Copying
+// the system sleeper avoids that mismatch without launching Codex, building a
+// helper, or making a shell eligible for production ownership.
+func codexFixtureCommand(t *testing.T, executable, lock, pidFile, rollout string) string {
+	t.Helper()
+	raw, err := os.ReadFile("/bin/sleep")
+	if err != nil {
+		t.Fatalf("read native fixture executable: %v", err)
+	}
+	if err := os.WriteFile(executable, raw, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Open the same owned descriptors before publishing the PID. exec keeps
+	// that PID and the descriptors, so readiness must observe the real binary.
+	script := `exec 9>>"$1" || exit 1
+if [ -n "$4" ]; then exec 8<"$4" || exit 1; fi
+printf '%s\n' "$$" > "$2" || exit 1
+exec "$3" 300`
+	args := []string{"/bin/sh", "-c", script, "codex-fixture", lock, pidFile, executable, rollout}
+	for i, arg := range args {
+		args[i] = "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+	}
+	return "exec " + strings.Join(args, " ")
+}
+
+// assertCodexFixtureProcess binds the recorded PID to the executable identity
+// used by the production classifier. The existing live-thread assertion proves
+// descriptor admission on both Linux and macOS; /proc adds exact FD9 custody.
 func assertCodexFixtureProcess(t *testing.T, pidFile, wantArgv0, lock string) {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		return
-	}
 	rawPID, err := os.ReadFile(pidFile)
 	if err != nil {
 		t.Fatalf("read synthetic process witness: %v", err)
@@ -170,6 +187,16 @@ func assertCodexFixtureProcess(t *testing.T, pidFile, wantArgv0, lock string) {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
 	if err != nil || pid <= 1 {
 		t.Fatalf("invalid synthetic process witness: %v", err)
+	}
+	if runtime.GOOS != "linux" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		comm, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+		got := strings.TrimSpace(string(comm))
+		if err != nil || (got != wantArgv0 && got != filepath.Base(wantArgv0)) {
+			t.Fatalf("synthetic process executable identity mismatch: readError=%t matches=%t", err != nil, got == wantArgv0 || got == filepath.Base(wantArgv0))
+		}
+		return
 	}
 	proc := filepath.Join("/proc", strconv.Itoa(pid))
 	rawArgv, err := os.ReadFile(filepath.Join(proc, "cmdline"))
@@ -179,6 +206,11 @@ func assertCodexFixtureProcess(t *testing.T, pidFile, wantArgv0, lock string) {
 	argv := strings.Split(strings.TrimRight(string(rawArgv), "\x00"), "\x00")
 	if len(argv) == 0 || argv[0] != wantArgv0 {
 		t.Fatalf("synthetic process argv[0] = %q, want %q", argv[0], wantArgv0)
+	}
+	actual, actualErr := os.Stat(filepath.Join(proc, "exe"))
+	wanted, wantedErr := os.Stat(wantArgv0)
+	if actualErr != nil || wantedErr != nil || !os.SameFile(actual, wanted) {
+		t.Fatal("synthetic process must execute the expected native file, not only spoof argv[0]")
 	}
 	held, err := os.Readlink(filepath.Join(proc, "fd", "9"))
 	if err != nil || held != lock {

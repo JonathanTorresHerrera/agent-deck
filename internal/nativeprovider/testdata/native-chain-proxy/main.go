@@ -176,6 +176,20 @@ func (e chainEvidence) passed(counts map[string]int) bool {
 	return e.lostAnswerAck && e.answerApplied && counts["answer"] == 1 && counts["stop"] == 1 && counts["receipt"] == 2 && counts["observe"] == 2 && e.observed == 2
 }
 
+// Reading the request and forwarding it share the original accepted-connection
+// cutoff. Time spent before forwarding cannot create a new native timeout.
+func acceptedConnectionContext(parent context.Context, accepted time.Time, setDeadline func(time.Time) error) (context.Context, context.CancelFunc, error) {
+	cutoff := accepted.Add(5 * time.Second)
+	if earlier, ok := parent.Deadline(); ok && earlier.Before(cutoff) {
+		cutoff = earlier
+	}
+	if setDeadline(cutoff) != nil {
+		return nil, nil, closed
+	}
+	active, cancel := context.WithDeadline(parent, cutoff)
+	return active, cancel, nil
+}
+
 func run() error {
 	var admitted admission
 	var ready readiness
@@ -222,11 +236,14 @@ func run() error {
 		if err != nil {
 			return closed
 		}
+		accepted := time.Now()
 		done, err := func() (bool, error) {
 			defer conn.Close()
-			if conn.SetDeadline(time.Now().Add(5*time.Second)) != nil {
+			active, cancel, err := acceptedConnectionContext(context.Background(), accepted, conn.SetDeadline)
+			if err != nil {
 				return false, closed
 			}
+			defer cancel()
 			frame, err := io.ReadAll(io.LimitReader(conn, native.MaxPayload+5))
 			if err != nil {
 				return false, closed
@@ -256,7 +273,7 @@ func run() error {
 				}
 				original = &previous
 			}
-			response, err := proxy.Exchange(context.Background(), request, original)
+			response, err := proxy.Exchange(active, request, original)
 			if err != nil {
 				if request.Operation == "answer" && !evidence.lostAnswerAck && errors.Is(err, native.ErrUncertain) {
 					evidence.lostAnswerAck = true

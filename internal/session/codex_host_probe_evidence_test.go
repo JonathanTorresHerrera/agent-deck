@@ -25,7 +25,7 @@ func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
 		{"confirmed ordinary executable", "/opt/bin/codex resume", "/opt/bin/codex", nil, 1, true, false, false},
 		{"confirmed ordinary basename", "/opt/bin/codex resume", "codex", nil, 1, true, false, false},
 		{"confirmed node script", "node /opt/bin/codex.js resume", "node", nil, 1, true, false, false},
-		{"recognized daemon stays excluded", "/opt/bin/codex app-server", "", nil, 0, true, true, false},
+		{"recognized daemon stays excluded", "/opt/bin/codex app-server", "/opt/bin/codex", nil, 1, true, true, false},
 		{"unrelated executable", "/usr/bin/tail -f /tmp/rollout", "", nil, 0, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

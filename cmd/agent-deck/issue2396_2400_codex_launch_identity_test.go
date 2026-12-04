@@ -45,13 +45,7 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 	lock := filepath.Join(home, "thread-writer-locks", codexFirstTurnThread+".lock")
 	fakeCodex := filepath.Join(root, "bin", "codex")
 	pidFile := filepath.Join(root, "fixture.pid")
-	// Model a synthetic owned Codex argv, retaining the lock and rollout FDs.
-	script := `#!/bin/bash
-exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$3"; exec 9>>"$1" 8<"$2"; while :; do sleep 1; done' codex "$@"
-`
-	if err := os.WriteFile(fakeCodex, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	command := codexFixtureCommand(t, fakeCodex, lock, pidFile, rollout)
 
 	inst := session.NewInstanceWithTool("codex-first-turn", project, "codex")
 	inst.Status = session.StatusWaiting
@@ -59,7 +53,7 @@ exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$3"; exec 9>>"$1" 8<"$2"; while 
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
 	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock + " " + rollout + " " + pidFile); err != nil {
+	if err := tmuxSess.Start(command); err != nil {
 		t.Fatalf("start fake codex pane: %v", err)
 	}
 	t.Cleanup(func() { _ = tmuxSess.Kill() })
@@ -70,7 +64,7 @@ exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$3"; exec 9>>"$1" 8<"$2"; while 
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	assertCodexFixtureProcess(t, pidFile, "codex", lock)
+	assertCodexFixtureProcess(t, pidFile, fakeCodex, lock)
 
 	storage, err := session.NewStorageWithProfile(profile)
 	if err != nil {

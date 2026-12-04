@@ -32,20 +32,14 @@ func TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity(t *testing.T)
 	lock := filepath.Join(home, "thread-writer-locks", own+".lock")
 	fakeCodex := filepath.Join(root, "bin", "codex")
 	pidFile := filepath.Join(root, "fixture.pid")
-	// Model a synthetic owned Codex argv, not a shell authorized by its filename.
-	script := `#!/bin/bash
-exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$2"; exec 9>>"$1"; while :; do sleep 1; done' codex "$@"
-`
-	if err := os.WriteFile(fakeCodex, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	command := codexFixtureCommand(t, fakeCodex, lock, pidFile, "")
 	inst := session.NewInstanceWithTool("codex-no-launch-message", project, "codex")
 	inst.Status = session.StatusWaiting
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
 	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock + " " + pidFile); err != nil {
+	if err := tmuxSess.Start(command); err != nil {
 		t.Fatalf("start fake codex pane: %v", err)
 	}
 	t.Cleanup(func() { _ = tmuxSess.Kill() })
@@ -59,7 +53,7 @@ exec -a codex /bin/sh -c 'printf "%s\n" "$$" > "$2"; exec 9>>"$1"; while :; do s
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	assertCodexFixtureProcess(t, pidFile, "codex", lock)
+	assertCodexFixtureProcess(t, pidFile, fakeCodex, lock)
 
 	storage, err := session.NewStorageWithProfile("codex_foreign_identity")
 	if err != nil {

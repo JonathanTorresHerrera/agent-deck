@@ -725,7 +725,24 @@ func forkPreviewSettled(pane string, width int) bool {
 	// The client can be waiting before the remote-name probe's early empty
 	// cache settles. Require the same exact name already in the golden,
 	// within stepFork's existing 30-second wait; never normalize it away.
-	if !strings.Contains(pane, "Name:    claude-waiting (fork)") {
+	foundName := false
+	for _, line := range strings.Split(pane, "\n") {
+		_, preview, divided := strings.Cut(line, "│")
+		if !divided {
+			continue
+		}
+		field := strings.TrimSpace(stripANSI(preview))
+		if strings.Contains(field, "▾ Output") {
+			break
+		}
+		if strings.HasPrefix(field, "Name:") {
+			if foundName || strings.TrimSpace(strings.TrimPrefix(field, "Name:")) != "claude-waiting (fork)" {
+				return false
+			}
+			foundName = true
+		}
+	}
+	if !foundName {
 		return false
 	}
 	if width == 80 {

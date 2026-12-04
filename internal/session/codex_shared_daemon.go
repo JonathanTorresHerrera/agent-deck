@@ -232,13 +232,10 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 }
 
 // codexProcessPSProbe is the actual fallback decision, with only the second
-// ps read injected. Keep the recognized daemon fast path; pane ownership needs
-// comm because a lossy executable prefix can look exactly like a Codex path.
+// ps read injected. Both pane and shared ownership need comm because a lossy
+// executable prefix can look exactly like a Codex path, even with daemon flags.
 func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, shared bool, err error) {
 	codex, shared, err = codexProcessPSKind("", args)
-	if shared && err == nil {
-		return codex, shared, nil
-	}
 	if !strings.Contains(strings.ToLower(args), "codex") &&
 		!strings.Contains(filepath.ToSlash(args), "/app-server-daemon/") {
 		return codex, shared, err

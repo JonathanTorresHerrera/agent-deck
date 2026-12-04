@@ -3940,6 +3940,9 @@ func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
 // (codexSharedDaemonEvidence); the identity steps before it still read them.
 func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
 	procs, probeErr := codexPaneProcesses(i)
+	if probeErr != nil {
+		return "", probeErr
+	}
 	for _, p := range procs {
 		if p.shared {
 			continue
@@ -3983,7 +3986,7 @@ case "${1##*/}" in
 			*) printf 'incomplete\n'; exit 0 ;;
 		esac
 		;;
-	*) printf 'incomplete\n'; exit 0 ;;
+	*) printf 'unconfirmed\n'; exit 0 ;;
 esac
 daemon_marker=0
 for arg in "$@"; do
@@ -4027,6 +4030,24 @@ for p in "$proc_root"/[0-9]*; do
 	fi
 	case "$classification" in
 		shared) continue ;;
+		unconfirmed)
+			# An intact non-owner argv is not enough to prove absence. Use
+			# the kernel executable link only to exclude an unrelated process;
+			# it never authorizes reading that process's descriptors.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*/app-server-daemon/*|*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "${executable##*/}" in
+				''|*[cC][oO][dD][eE][xX]*|[nN][oO][dD][eE]|[nN][oO][dD][eE][jJ][sS]) incomplete=1 ;;
+			esac
+			continue
+			;;
 		ordinary) ;;
 		*)
 			# Empty/unreadable input, an unsupported decoder, or multiple
@@ -4170,11 +4191,17 @@ func (i *Instance) queryCodexSessionFromProcessFiles() (string, string, error) {
 		sessionID, err := i.queryCodexSessionFromHostProcFD()
 		return sessionID, "", err
 	}
+	return i.queryCodexSessionFromHostNativeOrLsof()
+}
 
+func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, error) {
 	// Non-Linux (e.g. macOS): in-process libproc FD scan first, with lsof kept
 	// only as a compatibility fallback when the native probe cannot answer.
 	// As on Linux, the shared app-server daemon is not probed.
 	procs, candidateErr := codexPaneProcesses(i)
+	if candidateErr != nil {
+		return "", "", candidateErr
+	}
 	candidates := make([]int, 0, len(procs))
 	for _, p := range procs {
 		if !p.shared {

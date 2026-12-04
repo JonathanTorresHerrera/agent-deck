@@ -306,7 +306,7 @@ func TestForkPreviewSettled(t *testing.T) {
 	const title = "claude-waiting (fork)  ◐ waiting"
 	const name = "Name:    claude-waiting (fork)"
 	const output = "Claude Code synthetic fixture"
-	frame := func(lines ...string) string { return strings.Join(lines, "\n") }
+	frame := func(lines ...string) string { return " │ " + strings.Join(lines, "\n │ ") }
 	cases := []struct {
 		name  string
 		width int
@@ -321,6 +321,9 @@ func TestForkPreviewSettled(t *testing.T) {
 		{"wide early name", 200, frame(title, output, "Name:    auto petname — \"claude-waiting (fork)\" after restart"), false},
 		{"missing name", 120, frame(title, output), false},
 		{"wrong name", 120, frame(title, output, "Name:    claude-waiting"), false},
+		{"narrow name suffix", 80, frame(title, "Status:  clean", name+"-other"), false},
+		{"medium name suffix", 120, frame(title, output, name+"-other"), false},
+		{"wide name suffix", 200, frame(title, output, name+"-other"), false},
 		{"narrow missing clean", 80, frame(title, name, output), false},
 		{"medium missing output", 120, frame(title, name, "Status:  clean"), false},
 		{"wide missing output", 200, frame(title, name, "Status:  clean"), false},
@@ -412,6 +415,10 @@ func TestForkPreviewSettled(t *testing.T) {
 			for _, bad := range []struct {
 				name, pane string
 			}{
+				{"preview name suffix", strings.Replace(pane, name, name+"-other", 1)},
+				{"name only in left column", strings.Replace(pane, "│ "+name, name+" │", 1)},
+				{"name only in output", strings.Replace(pane, name, "Other:   claude-waiting (fork)", 1) + "\n │ ▾ Output\n │ " + name},
+				{"duplicate preview name", strings.Replace(pane, name, name+"\n │ "+name, 1)},
 				{"selected fork idle", leftChanged(fork, "◐", "○")},
 				{"alpha waiting one", leftChanged(alpha, "◐ 2", "◐ 1")},
 				{"observed tree idle preview waiting", observed},
@@ -456,6 +463,10 @@ func TestCaptureForkPreviewRecordsAcceptedPane(t *testing.T) {
 			// same admission-and-record method called by stepFork's poll.
 			prior := frameCapture{step: "prior", raw: "prior", scrub: "prior"}
 			w := &widthRun{spec: spec, frames: []frameCapture{prior}}
+			wrongName := strings.Replace(accepted, "Name:    claude-waiting (fork)", "Name:    claude-waiting (fork)-other", 1)
+			if w.captureForkPreview(wrongName) || len(w.frames) != 1 {
+				t.Fatal("a wrong complete preview name must not append a frame")
+			}
 			if w.captureForkPreview(unsettled) || len(w.frames) != 1 {
 				t.Fatal("rejected observation must not append a frame")
 			}
