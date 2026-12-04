@@ -702,15 +702,30 @@ func TestCodexNotify_IncompleteOwnerCannotWriteHook(t *testing.T) {
 			const envID = "incomplete-env-0043"
 			f.session(ownerID, dir, thread)
 			f.session(envID, dir, "")
+			// Admit the turn-end through the independent flushed-rollout gate
+			// so both sends actually exercise the store completeness decision.
+			f.rollout(thread, dir, "cli")
 			restore := codexThreadLookup
+			owner, err := restore(thread, envID)
+			if err != nil || owner.Incomplete || len(owner.Owners) != 1 || owner.Owners[0].InstanceID != ownerID || owner.Owners[0].CodexSessionID != thread {
+				t.Fatalf("fixture must have exactly the intended readable owner: %+v, %v", owner, err)
+			}
 			t.Cleanup(func() { codexThreadLookup = restore })
 			incomplete := true
+			lookupCalls := 0
 			codexThreadLookup = func(threadID, inheritedID string) (session.CodexThreadLookup, error) {
+				lookupCalls++
+				if threadID != thread || inheritedID != envID {
+					t.Fatalf("unexpected lookup identity: thread=%q inherited=%q", threadID, inheritedID)
+				}
 				lookup, err := restore(threadID, inheritedID)
 				lookup.Incomplete = incomplete
 				return lookup, err
 			}
 			f.notify(envID, turnComplete(thread, dir))
+			if lookupCalls != 1 {
+				t.Fatalf("denied send did not reach exactly one lookup: %d", lookupCalls)
+			}
 			if f.record(ownerID) != nil || f.record(envID) != nil || session.ReadHookSessionAnchor(ownerID) != "" || session.ReadHookSessionAnchor(envID) != "" {
 				t.Fatal("incomplete owner lookup wrote a hook or anchor")
 			}
@@ -720,6 +735,9 @@ func TestCodexNotify_IncompleteOwnerCannotWriteHook(t *testing.T) {
 			// The same sole owner becomes routable once every profile is read.
 			incomplete = false
 			f.notify(envID, turnComplete(thread, dir))
+			if lookupCalls != 2 {
+				t.Fatalf("complete send did not reach the second lookup: %d", lookupCalls)
+			}
 			rec := f.record(ownerID)
 			if rec == nil || rec.SessionID != thread || rec.CodexThreadEvidence != session.CodexThreadEvidenceBinding || f.reload(ownerID).CodexSessionID != thread {
 				t.Fatalf("complete sole-owner control failed: %+v", rec)
