@@ -241,7 +241,8 @@ func journalSendOutcome(delivery string, sendErr error) string {
 // journal write (recordSendEvent, run after the verdict) still measures the
 // real send latency rather than however long the verdict took to print.
 // stopped_by names what stopped a message with nothing wrong with its session:
-// Claude's folder-trust prompt, or a Claude pane that could not be confirmed.
+// Claude's folder-trust prompt, a Claude pane that could not be confirmed, or
+// a new Claude process that runs on another account.
 func sendEventDetail(res sendDeliveryResult, sendErr error, sentAt time.Time) map[string]any {
 	outcome := journalSendOutcome(res.delivery, sendErr)
 	detail := map[string]any{"outcome": outcome, "delivery": res.delivery, "transport": res.transport}
@@ -253,6 +254,8 @@ func sendEventDetail(res sendDeliveryResult, sendErr error, sentAt time.Time) ma
 		detail["stopped_by"] = reasonTrustPrompt
 	case errors.Is(sendErr, tmux.ErrAgentPaneUnconfirmed):
 		detail["stopped_by"] = reasonAgentPaneUnconfirmed
+	case errors.Is(sendErr, session.ErrProcessAccountMismatch):
+		detail["stopped_by"] = reasonProcessAccountMismatch
 	}
 	return detail
 }

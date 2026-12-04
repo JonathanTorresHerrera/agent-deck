@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/git"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/telemetry"
@@ -1146,16 +1145,15 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 
 	if messageErr != nil {
 		jsonData["message_pending"] = false
-		// launchMessageStopped already recorded it for a keyed retry.
+	}
+	// Start returned nil, or the message was held, but the session's Claude
+	// process runs on another account. The session is running and saved;
+	// nothing is undone. launchMessageStopped already recorded a held message
+	// for a keyed retry.
+	exitProcessAccountMismatch(out, storage.Profile(), "start", newInstance, jsonData, messageErr)
+	if messageErr != nil {
 		exitMessageNotSent(out, storage.Profile(), newInstance.ID, newInstance.Title,
 			messageNotSentJSON(jsonData, messageErr), messageErr)
-	}
-	// Start returned nil, but the session's Claude process runs on another
-	// account. The session is running and saved; nothing is undone.
-	if mismatch := newInstance.ProcessAccountMismatch(); mismatch != nil {
-		out.ErrorWithData(core.ProcessAccountMismatchText("start", newInstance.ID, newInstance.Title, mismatch),
-			ErrCodeProcessAccountMismatch, processAccountMismatchJSON(jsonData, instanceProcessAccount(newInstance)))
-		os.Exit(1)
 	}
 
 	msg := fmt.Sprintf("Launched session: %s", newInstance.Title)

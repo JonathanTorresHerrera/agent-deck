@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // ProbeProcessAccount answers one question: which Claude config dir did the
@@ -46,8 +48,8 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
 	})
 	processAccountProcFS = func() bool { return true }
-	processAccountSessionAlive = func(*Instance) bool { return ft.alive }
-	processAccountPaneTree = func(*Instance) ([]int, error) {
+	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
+	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")
@@ -464,6 +466,16 @@ func TestProbeProcessAccount_ScratchHomes(t *testing.T) {
 		gen := mkGeneration(t, WorkerScratchConfigDirFor(inst.ID), "generation-e5", "")
 		if v := probeWith(t, inst, gen); v.Known || v.Reason != ProcessAccountScratchSourceUnknown {
 			t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountScratchSourceUnknown)
+		}
+	})
+	// A cross-harness target is launched with its account's own dir, the
+	// plan's home, even when a scratch exists for its id: it still runs on the
+	// account it was launched for.
+	t.Run("the account's own dir matches while a scratch exists", func(t *testing.T) {
+		inst := probeInstance(home, "work")
+		mkGeneration(t, WorkerScratchConfigDirFor(inst.ID), "generation-f6", work)
+		if v := probeWith(t, inst, work); !v.Known || !v.Match || v.ExpectedSource != ClaudeConfigSourceWorkerScratch {
+			t.Fatalf("verdict = %+v; want a known match: the process runs on the work account's own dir", v)
 		}
 	})
 }

@@ -173,7 +173,7 @@ func exitCoreError(out *CLIOutput, mode *jsonModeFlag, res *core.Result, usage f
 	// The session is running and saved, so the work deferred to Finish (the
 	// restart's journal entry) still runs.
 	if pm, ok := ce.Data.(*core.ProcessAccountMismatch); ok && ce.Code == core.CodeProcessAccountMismatch {
-		out.ErrorWithData(ce.Message, legacy, sessionProcessAccountMismatchJSON(pm.ID, pm.Title, pm.Tmux, pm.Verdict))
+		out.ErrorWithData(ce.Message, legacy, processAccountMismatchJSON(nil, pm, ce.Cause))
 		res.Finish()
 		os.Exit(exit)
 	}

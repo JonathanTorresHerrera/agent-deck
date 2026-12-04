@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // Reasons a process-account verdict is unknown. An unknown verdict is never a
@@ -107,13 +109,18 @@ func (v ProcessAccountVerdict) Summary() string {
 }
 
 func accountsNote(accounts []string) string {
+	return " (" + accountsLabel(accounts) + ")"
+}
+
+// accountsLabel names the configured accounts whose config dir a dir is.
+func accountsLabel(accounts []string) string {
 	switch len(accounts) {
 	case 0:
-		return " (no configured account)"
+		return "no configured account"
 	case 1:
-		return " (account " + accounts[0] + ")"
+		return "account " + accounts[0]
 	}
-	return " (accounts " + strings.Join(accounts, ", ") + ")"
+	return "accounts " + strings.Join(accounts, ", ")
 }
 
 // processClaudeEnv is all the probe keeps of a process's environment.
@@ -148,10 +155,9 @@ var processAccountProcFS = procFSReadable
 // processAccountSessionAlive reports whether the session's tmux session exists.
 var processAccountSessionAlive = tmuxSessionExists
 
-// processAccountPaneTree lists the pane's processes, shallowest first.
-var processAccountPaneTree = func(inst *Instance) ([]int, error) {
-	return inst.collectTmuxPaneProcessTreePIDs()
-}
+// processAccountPaneTree lists the processes of a tmux session's panes on the
+// server at a socket, shallowest first.
+var processAccountPaneTree = tmuxPaneProcessTreePIDs
 
 // processAccountArgv, processAccountExe and processAccountEnviron read one
 // process's argv, executable and config variables.
@@ -181,27 +187,88 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^/mnt/[a-z]/users/[^/]+/\.
 // no way to look (see the ProcessAccount* reasons). wait bounds the time spent
 // polling for the Claude process, every processAccountPollInterval; 0 looks
 // once. It reads tmux and /proc and changes nothing.
+//
+// It is PrepareProcessAccountProbe and then Observe, both on the calling
+// goroutine, so it may be called only where Prepare may. To look at a session
+// from another goroutine, prepare the probe on the session's own goroutine and
+// observe on the other.
 func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdict {
+	return PrepareProcessAccountProbe(inst).Observe(wait)
+}
+
+// ProcessAccountProbe is a copy of what a probe of one session reads of the
+// session, made by PrepareProcessAccountProbe. Observe probes from it alone.
+// The zero value probes no session.
+type ProcessAccountProbe struct {
+	prepared    bool
+	tool        string
+	remote      bool
+	sandboxed   bool
+	id          string
+	command     string
+	scratch     string // the worker scratch this process prepared, if any
+	fields      resolveFields
+	tmuxSession *tmux.Session
+	tmuxSocket  string
+}
+
+// PrepareProcessAccountProbe copies what ProbeProcessAccount reads of inst, so
+// that Observe can probe on any goroutine. It does no I/O.
+//
+// Call it on the goroutine that owns inst's unlocked fields: the goroutine that
+// spawned the session, the account audit's goroutine, or the TUI's UI
+// goroutine. It reads the tool, the command, the account and the title under
+// the session's lock, since other goroutines write some of them under it, so
+// it must not be called with that lock (mu) held. The id, the group path, the
+// SSH host, the sandbox, the prepared scratch, and the tmux session and its
+// socket are read as they are.
+func PrepareProcessAccountProbe(inst *Instance) ProcessAccountProbe {
+	if inst == nil {
+		return ProcessAccountProbe{}
+	}
+	return ProcessAccountProbe{
+		prepared:  true,
+		tool:      inst.GetToolThreadSafe(),
+		remote:    inst.IsSSH(),
+		sandboxed: inst.IsSandboxed(),
+		id:        inst.ID,
+		command:   inst.GetCommandThreadSafe(),
+		scratch:   inst.WorkerScratchConfigDir,
+		fields: resolveFields{
+			account:   inst.GetAccountThreadSafe(),
+			title:     inst.GetTitleThreadSafe(),
+			groupPath: inst.GroupPath,
+		},
+		tmuxSession: inst.GetTmuxSession(),
+		tmuxSocket:  inst.TmuxSocketName,
+	}
+}
+
+// Observe is ProbeProcessAccount for the session p was prepared from. It reads
+// tmux, /proc and the config, and no field of the session, so it may run on any
+// goroutine.
+func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 	switch {
-	case inst == nil:
+	case !p.prepared:
 		return ProcessAccountVerdict{Reason: ProcessAccountNotRunning}
-	case !IsClaudeCompatible(inst.Tool):
+	case !IsClaudeCompatible(p.tool):
 		return ProcessAccountVerdict{Reason: ProcessAccountNotClaude}
-	case inst.IsSSH():
+	case p.remote:
 		return ProcessAccountVerdict{Reason: ProcessAccountRemote}
-	case inst.IsSandboxed():
+	case p.sandboxed:
 		return ProcessAccountVerdict{Reason: ProcessAccountSandboxed}
 	}
-	expected, source := SpawnClaudeConfigDirForInstance(inst)
+	opts := resolveOpts{fields: &p.fields}
+	expected, source := spawnClaudeConfigDir(opts, p.id, p.scratch)
 	v := ProcessAccountVerdict{ExpectedConfigDir: cleanConfigDir(expected), ExpectedSource: source}
 	switch {
-	case !processAccountSessionAlive(inst):
+	case !processAccountSessionAlive(p.tmuxSession):
 		v.Reason = ProcessAccountNotRunning
 		return v
 	case source == ClaudeConfigSourceAmbient:
 		v.Reason = ProcessAccountAmbient
 		return v
-	case claudeConfigDirExportSkipped(inst):
+	case claudeConfigDirExportSkipped(p.command, p.fields.title, p.fields.groupPath):
 		v.Reason = ProcessAccountAliasCommand
 		return v
 	case !processAccountProcFS():
@@ -213,7 +280,7 @@ func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdi
 	// the account it mirrors, which is the dir the resolver lands on.
 	expectedAccountDir := v.ExpectedConfigDir
 	if source == ClaudeConfigSourceWorkerScratch {
-		resolved, _ := GetClaudeConfigDirSourceForInstance(inst)
+		resolved, _ := resolveClaudeConfigDir(opts)
 		expectedAccountDir = cleanConfigDir(resolved)
 	}
 	cfg, _ := LoadUserConfig()
@@ -221,10 +288,10 @@ func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdi
 
 	deadline := time.Now().Add(wait)
 	for {
-		pid, windows, env, reason, final := findClaudeProcess(inst)
+		pid, windows, env, reason, final := findClaudeProcess(p.tmuxSession, p.tmuxSocket)
 		v.PID = pid
 		if reason == "" {
-			v.judge(inst, cfg, expectedAccountDir, windows, env)
+			v.judge(p.id, cfg, expectedAccountDir, windows, env)
 			return v
 		}
 		if final || !time.Now().Before(deadline) {
@@ -239,8 +306,9 @@ func ProbeProcessAccount(inst *Instance, wait time.Duration) ProcessAccountVerdi
 	}
 }
 
-// judge compares the config dir Claude really got with the expected one.
-func (v *ProcessAccountVerdict) judge(inst *Instance, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
+// judge compares the config dir Claude really got with the expected one, for
+// the session with this id.
+func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	value := ""
 	if env.ConfigDirSet {
 		value = strings.TrimSpace(env.ConfigDir)
@@ -271,7 +339,7 @@ func (v *ProcessAccountVerdict) judge(inst *Instance, cfg *UserConfig, expectedA
 		v.EffectiveConfigDir, v.EffectiveSource = filepath.Join(home, ".claude"), ProcessAccountEffectiveDefault
 	}
 
-	effectiveAccountDir, sourceKnown := scratchAccountDir(inst, v.EffectiveConfigDir)
+	effectiveAccountDir, sourceKnown := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
 	case sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
@@ -284,14 +352,14 @@ func (v *ProcessAccountVerdict) judge(inst *Instance, cfg *UserConfig, expectedA
 	}
 }
 
-// scratchAccountDir maps a config dir inside this session's own worker scratch
-// to the profile that scratch generation mirrors (its source marker, else the
-// target of a mirror link). Any other dir is its own account dir. A scratch of
-// another session is not mapped: a process running there runs in the wrong
-// place whatever it mirrors. sourceKnown is false for a scratch whose source
-// cannot be told.
-func scratchAccountDir(inst *Instance, dir string) (accountDir string, sourceKnown bool) {
-	if !dirWithin(dir, WorkerScratchConfigDirFor(inst.ID)) {
+// scratchAccountDir maps a config dir inside the worker scratch of the session
+// with this id to the profile that scratch generation mirrors (its source
+// marker, else the target of a mirror link). Any other dir is its own account
+// dir. A scratch of another session is not mapped: a process running there
+// runs in the wrong place whatever it mirrors. sourceKnown is false for a
+// scratch whose source cannot be told.
+func scratchAccountDir(id, dir string) (accountDir string, sourceKnown bool) {
+	if !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
 		return dir, true
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, scratchSourceMarker)); err == nil {
@@ -321,22 +389,24 @@ func dirWithin(p, root string) bool {
 }
 
 // claudeConfigDirExportSkipped mirrors the #1822 F3 gate of the spawn
-// builders: agent-deck exports no CLAUDE_CONFIG_DIR in front of a
-// [claude].command alias, which picks its own dir. The resume builder's
-// predicate is used: it skips the export in every case the fresh builder does,
-// and also for a stored fork command, so a skipped export is never compared.
-func claudeConfigDirExportSkipped(inst *Instance) bool {
-	customCommand := inst.Command != "" && inst.Command != "claude" &&
-		!commandHasToken(inst.Command, "--fork-session") &&
-		!commandHasToken(inst.Command, "--session-id")
-	return !customCommand && GetClaudeCommandForInstance(inst) != "claude"
+// builders, for a session with this stored command, title and group path:
+// agent-deck exports no CLAUDE_CONFIG_DIR in front of a [claude].command
+// alias, which picks its own dir. The resume builder's predicate is used: it
+// skips the export in every case the fresh builder does, and also for a stored
+// fork command, so a skipped export is never compared.
+func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
+	customCommand := command != "" && command != "claude" &&
+		!commandHasToken(command, "--fork-session") &&
+		!commandHasToken(command, "--session-id")
+	return !customCommand && claudeCommandForSession(title, groupPath) != "claude"
 }
 
-// findClaudeProcess reads the pane's process tree once and returns the
-// outermost Claude process with the config variables of its environment. A
-// non-empty reason says what is missing; final says waiting cannot help.
-func findClaudeProcess(inst *Instance) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
-	pids, _ := processAccountPaneTree(inst)
+// findClaudeProcess reads the process tree of the panes of the tmux session ts
+// on the server at socket once, and returns the outermost Claude process with
+// the config variables of its environment. A non-empty reason says what is
+// missing; final says waiting cannot help.
+func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
+	pids, _ := processAccountPaneTree(ts, socket)
 	if len(pids) == 0 {
 		return 0, false, env, ProcessAccountNoPane, true
 	}
@@ -456,8 +526,7 @@ func procFSReadable() bool {
 	return err == nil
 }
 
-func tmuxSessionExists(inst *Instance) bool {
-	ts := inst.GetTmuxSession()
+func tmuxSessionExists(ts *tmux.Session) bool {
 	return ts != nil && ts.Exists()
 }
 
