@@ -31,11 +31,11 @@ const processAccountCacheTTL = 30 * time.Second
 // prepareProcessAccountProbe runs in Update, on the UI goroutine, and prepares
 // the probe from the session there. The function it returns runs in the
 // command: it observes tmux, /proc and the config, reads no field of the
-// session, and downgrades the verdict as processAccountLine does. A var so
-// tests can supply verdicts without processes.
+// session, and applies session.ObservedProcessAccount, as processAccountLine
+// does. A var so tests can supply verdicts without processes.
 var prepareProcessAccountProbe = func(inst *session.Instance) func() session.ProcessAccountVerdict {
 	p := session.PrepareProcessAccountProbe(inst)
-	return func() session.ProcessAccountVerdict { return processAccountDowngrade(p.Observe(0)) }
+	return func() session.ProcessAccountVerdict { return session.ObservedProcessAccount(p.Observe(0)) }
 }
 
 // processAccountFetchedMsg carries one probe result back to Update. gen names
@@ -61,25 +61,14 @@ const (
 	processAccountToneDim
 )
 
-// processAccountDowngrade turns a comparison whose expectation came from
-// CLAUDE_CONFIG_DIR in the TUI's own environment into an unknown verdict, as
-// the account audit does: that variable says nothing about what the process
-// that started the session exported. Any other verdict is returned unchanged.
-func processAccountDowngrade(v session.ProcessAccountVerdict) session.ProcessAccountVerdict {
-	if v.Known && v.ExpectedSource == "env" {
-		v.Known, v.Match, v.Reason = false, false, session.ProcessAccountExpectedFromEnv
-	}
-	return v
-}
-
 // processAccountLine is the text and tone of the Process line for a verdict,
-// after processAccountDowngrade; ok is false when the preview shows no line
-// for it. An unknown verdict shows only for the reasons that concern the
-// running process itself. The others (not running, not Claude, nothing
-// exported, no /proc, an expectation from the TUI's env, ...) mean there was
-// nothing to check.
+// as session.ObservedProcessAccount leaves it; ok is false when the preview
+// shows no line for it. An unknown verdict shows only for the reasons that
+// concern the running process itself. The others (not running, not Claude,
+// nothing exported, no /proc, an expectation from the TUI's env, ...) mean
+// there was nothing to check.
 func processAccountLine(v session.ProcessAccountVerdict) (text string, tone processAccountTone, ok bool) {
-	v = processAccountDowngrade(v)
+	v = session.ObservedProcessAccount(v)
 	if !v.Known {
 		switch v.Reason {
 		case session.ProcessAccountNoPane:
