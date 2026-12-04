@@ -229,6 +229,23 @@ func TestProbeProcessAccount_WSLExeOnAWindowsHomeExpectationIsUnknown(t *testing
 	}
 }
 
+// Drives need not be mounted under /mnt: a Windows user's default dir under
+// any automount root is just as unreadable from here.
+func TestProbeProcessAccount_WSLExeOnAWindowsHomeUnderAnyMountRootIsUnknown(t *testing.T) {
+	for _, dir := range []string{"/windir/c/Users/u/.claude", "/c/Users/u/.claude", "/mnt/win/d/Users/u/.claude"} {
+		t.Run(dir, func(t *testing.T) {
+			home, _, _ := probeAccountsFixture(t, fmt.Sprintf("\n[profiles.windows.claude]\nconfig_dir = %q\n", dir))
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+				101: {argv: []string{"/init", "/windir/c/Users/u/.local/bin/claude.exe"}, exe: "/init", env: &processClaudeEnv{WSLENV: "AGENTDECK_INSTANCE_ID"}},
+			}})
+			v := ProbeProcessAccount(probeInstance(home, "windows"), 0)
+			if v.Known || v.Reason != ProcessAccountWindowsDefault {
+				t.Fatalf("verdict = %+v; want unknown %q", v, ProcessAccountWindowsDefault)
+			}
+		})
+	}
+}
+
 // Two values the probe cannot read as a dir are unknown, each with its own
 // reason, and never a match or a mismatch:
 //   - WSLENV hands a Windows claude.exe CLAUDE_CONFIG_DIR without /p or /l,
