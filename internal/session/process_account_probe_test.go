@@ -229,6 +229,47 @@ func TestProbeProcessAccount_WSLExeOnAWindowsHomeExpectationIsUnknown(t *testing
 	}
 }
 
+// Two values the probe cannot read as a dir are unknown, each with its own
+// reason, and never a match or a mismatch:
+//   - WSLENV hands a Windows claude.exe CLAUDE_CONFIG_DIR without /p or /l,
+//     so the process gets the Linux path itself, which Windows does not read
+//     as that dir;
+//   - the value in the WSL-side environment is written the Windows way (a
+//     drive letter, or backslashes): Claude on Linux reads it as a relative
+//     path, and which dir a Windows process makes of it cannot be told here.
+//
+// The reasons are written out, not named, because JSON readers see them.
+func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "")
+	windowsExe := func(value, wslenv string) fakeProcess {
+		return fakeProcess{argv: []string{"/init", "/mnt/c/Users/u/.local/bin/claude.exe"}, exe: "/init",
+			env: &processClaudeEnv{ConfigDir: value, ConfigDirSet: true, WSLENV: wslenv}}
+	}
+	native := func(value string) fakeProcess {
+		return fakeProcess{argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)}
+	}
+	for _, tc := range []struct {
+		name   string
+		p      fakeProcess
+		reason string
+	}{
+		{"a Windows process handed the Linux path untranslated", windowsExe(work, "CLAUDE_CONFIG_DIR"), "wslenv_untranslated"},
+		{"a Windows process handed it with the direction flag only", windowsExe(work, "AGENTDECK_INSTANCE_ID:CLAUDE_CONFIG_DIR/w"), "wslenv_untranslated"},
+		{"a drive letter in a Linux process", native(`C:\Users\u\.claude-work`), "windows_form_config_dir"},
+		{"a drive letter with forward slashes", native("C:/Users/u/.claude-work"), "windows_form_config_dir"},
+		{"backslashes in a Linux process", native(`accounts\work`), "windows_form_config_dir"},
+		{"a Windows-form value handed to a Windows process", windowsExe(`C:\Users\u\.claude-work`, "CLAUDE_CONFIG_DIR/p"), "windows_form_config_dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{101: tc.p}})
+			v := ProbeProcessAccount(probeInstance(home, "work"), 0)
+			if v.Known || v.Match || v.Reason != tc.reason || v.PID != 101 {
+				t.Fatalf("verdict = %+v; want unknown %q for pid 101, neither a match nor a mismatch", v, tc.reason)
+			}
+		})
+	}
+}
+
 // A shell wrapper named claude is not Claude: its environment is the one it
 // was started with, before it changed anything. Neither is an unrelated
 // Windows program.
