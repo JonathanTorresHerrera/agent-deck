@@ -313,6 +313,7 @@ class EndToEndTests(unittest.TestCase):
             {"old/name.txt": "line " + email("dev", "corp.test") + "\n" + "filler\n" * 20},
             "Base",
         )
+        os.mkdir(os.path.join(self.repo, "new"))  # git mv needs the target folder
         self.git("mv", "old/name.txt", "new/name.txt")
         self.git("commit", "-q", "-m", "Move a file")
         head = self.git("rev-parse", "HEAD")

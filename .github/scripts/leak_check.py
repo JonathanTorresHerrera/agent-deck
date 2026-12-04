@@ -588,6 +588,7 @@ def _run(
     findings: list[Finding] = []
 
     def check(text: str, location: str) -> None:
+        """Record one finding per hit in text, at location."""
         for category, _, _ in scan_text(text, hashes):
             findings.append(Finding(category, location))
 
