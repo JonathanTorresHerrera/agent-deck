@@ -1267,6 +1267,11 @@ func leaveStoppedIfRecordMoved(path string, j *switchJournal, inst *Instance, st
 			ErrSwitchRecordChanged, strings.TrimSpace(row.Account), strings.TrimSpace(row.Tool), j.Source.InstanceID)
 	}
 	restoreSwitchIdentity(inst, j.Source, j.Source.Command)
+	if j.WasRunning {
+		// The restore puts back the status from before the stop, but the stop
+		// ended the process and nothing here starts it again.
+		inst.Status = StatusStopped
+	}
 	if readErr == nil && (row == nil || !recordNamesIdentity(row, j.Target)) {
 		if cleanupErr := cleanupFailedCodexInstall(j); cleanupErr != nil {
 			cause = fmt.Errorf("%w; cleanup: %v", cause, cleanupErr)
