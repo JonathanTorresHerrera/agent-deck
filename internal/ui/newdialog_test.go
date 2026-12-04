@@ -2282,14 +2282,7 @@ func TestNewDialog_GetClaudeStartQuery_ReturnsInputValue(t *testing.T) {
 }
 
 func TestNewDialog_ShowInGroup_LoadsConfiguredClaudeExtraArgs(t *testing.T) {
-	origHome := os.Getenv("HOME")
-	tmpHome := t.TempDir()
-	os.Setenv("HOME", tmpHome)
-	session.ClearUserConfigCache()
-	defer func() {
-		os.Setenv("HOME", origHome)
-		session.ClearUserConfigCache()
-	}()
+	setXDGTestHome(t)
 
 	if err := session.SaveUserConfig(&session.UserConfig{
 		Claude: session.ClaudeSettings{

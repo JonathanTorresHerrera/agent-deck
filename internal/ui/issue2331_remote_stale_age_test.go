@@ -9,7 +9,6 @@
 package ui
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -57,17 +56,13 @@ func TestRemoteRowStale_UnknownAgeNotStale(t *testing.T) {
 // stamp, so it drifts into "stale" on its own instead of being silently
 // refreshed by another remote's successful poll.
 func TestSaveRemoteSessionsCache_ResetsAgeForLiveFetchedOnly(t *testing.T) {
-	origHome := os.Getenv("HOME")
 	tmp := t.TempDir()
-	os.Setenv("HOME", tmp)
-	os.Setenv("XDG_CONFIG_HOME", tmp)
-	os.Setenv("XDG_DATA_HOME", tmp)
-	os.Setenv("XDG_CACHE_HOME", tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("XDG_DATA_HOME", tmp)
+	t.Setenv("XDG_CACHE_HOME", tmp)
 	session.ClearUserConfigCache()
-	t.Cleanup(func() {
-		os.Setenv("HOME", origHome)
-		session.ClearUserConfigCache()
-	})
+	t.Cleanup(session.ClearUserConfigCache)
 
 	storage, err := session.NewStorageWithProfile("_i2331stale")
 	if err != nil {
