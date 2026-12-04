@@ -40,6 +40,14 @@ func paFromEnv(v session.ProcessAccountVerdict) session.ProcessAccountVerdict {
 	return v
 }
 
+// paScratchOver is v with its expectation a worker scratch whose account dir
+// the resolver found through source, such as "account" or "env".
+func paScratchOver(v session.ProcessAccountVerdict, source string) session.ProcessAccountVerdict {
+	v.ExpectedSource = session.ClaudeConfigSourceWorkerScratch
+	v.ExpectedAccountSource = source
+	return v
+}
+
 func TestProcessAccountLine(t *testing.T) {
 	unknown := func(reason string) session.ProcessAccountVerdict {
 		return session.ProcessAccountVerdict{Reason: reason, ExpectedConfigDir: "/home/u/.claude-work", ExpectedSource: "account"}
@@ -87,6 +95,11 @@ func TestProcessAccountLine(t *testing.T) {
 		// An unknown result keeps its own reason.
 		{"no pane, expected from the TUI's env", paFromEnv(unknown(session.ProcessAccountNoPane)),
 			"not verified (pane not readable)", processAccountToneDim, true},
+		// A worker scratch whose account dir came from that variable says no
+		// more: no line either. One whose dir came from the account keeps it.
+		{"match, worker scratch over the TUI's env", paScratchOver(paMatch, "env"), "", processAccountToneNormal, false},
+		{"mismatch, worker scratch over the TUI's env", paScratchOver(paMismatch, "env"), "", processAccountToneNormal, false},
+		{"match, worker scratch over its account", paScratchOver(paMatch, "account"), "work · verified", processAccountToneNormal, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
