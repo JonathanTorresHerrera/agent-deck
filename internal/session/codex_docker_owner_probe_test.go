@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-const containerProbeRider = "/home/u/.codex/sessions/rollout-2026-11-29T00-00-00-11111111-1111-4111-8111-111111111111.jsonl"
-const containerProbeOwn = "/home/u/.codex/sessions/rollout-2026-11-29T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
+const containerProbeRider = "/home/u/.codex/sessions/2026/11/29/rollout-2026-11-29T00-00-00-11111111-1111-4111-8111-111111111111.jsonl"
+const containerProbeOwn = "/home/u/.codex/sessions/2026/11/29/rollout-2026-11-29T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
 
 // These CI-only controls run the actual fixed shell probe against owned
 // synthetic proc files. They never inspect a real process or invoke Docker.
