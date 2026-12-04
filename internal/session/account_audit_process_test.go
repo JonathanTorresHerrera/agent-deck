@@ -115,6 +115,46 @@ func TestAuditClaudeSessionAccounts_AnExpectationFromItsOwnEnvironmentIsUnknown(
 	}
 }
 
+// The observer's rule reads the verdict alone, so the audit and the TUI apply
+// the same one. An expected dir from the observer's own CLAUDE_CONFIG_DIR,
+// directly or behind a worker scratch, cannot compare; any other verdict
+// stands.
+func TestObservedProcessAccount(t *testing.T) {
+	work, personal := "/srv/claude/work", "/srv/claude/personal"
+	scratch := "/srv/deck/worker-scratch/s-0001"
+	compared := func(match bool, expected, source, accountSource string) ProcessAccountVerdict {
+		effective := personal
+		if match {
+			effective = expected
+		}
+		return ProcessAccountVerdict{Known: true, Match: match, PID: 41, ExpectedConfigDir: expected, ExpectedSource: source,
+			ExpectedAccountSource: accountSource, EffectiveConfigDir: effective, EffectiveSource: ProcessAccountEffectiveFromEnv}
+	}
+	for _, tc := range []struct {
+		name       string
+		in         ProcessAccountVerdict
+		downgraded bool
+	}{
+		{"a mismatch against the observer's env", compared(false, work, "env", ""), true},
+		{"a match against the observer's env", compared(true, work, "env", ""), true},
+		{"a scratch the observer's env opened", compared(false, scratch, ClaudeConfigSourceWorkerScratch, "env"), true},
+		{"a scratch the record's account opened", compared(false, scratch, ClaudeConfigSourceWorkerScratch, "account"), false},
+		{"a mismatch against the record's account", compared(false, work, "account", ""), false},
+		{"a match against a group dir", compared(true, work, "group", ""), false},
+		{"an unknown verdict keeps its reason", ProcessAccountVerdict{Reason: ProcessAccountNoPane, ExpectedConfigDir: work, ExpectedSource: "env"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.in
+			if tc.downgraded {
+				want.Known, want.Match, want.Reason = false, false, ProcessAccountExpectedFromEnv
+			}
+			if got := ObservedProcessAccount(tc.in); !reflect.DeepEqual(got, want) {
+				t.Fatalf("ObservedProcessAccount(%+v) = %+v; want %+v", tc.in, got, want)
+			}
+		})
+	}
+}
+
 // The same holds when a worker scratch exists for the session. With no
 // account, conductor or group dir, only the audit's own CLAUDE_CONFIG_DIR opens
 // the gate, so the scratch the probe expects, and the account dir behind it,

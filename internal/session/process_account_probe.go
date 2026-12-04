@@ -49,9 +49,10 @@ const (
 	// ProcessAccountNoHome: Claude runs on its default dir and the home that
 	// default is under cannot be resolved.
 	ProcessAccountNoHome = "no_home"
-	// ProcessAccountExpectedFromEnv (audit only): the expected dir came from
-	// the auditing process's own CLAUDE_CONFIG_DIR, which says nothing about
-	// what the process that started the session exported.
+	// ProcessAccountExpectedFromEnv (observers only, ObservedProcessAccount):
+	// the expected dir came from the observing process's own CLAUDE_CONFIG_DIR,
+	// directly or as the account dir behind a worker scratch, which says
+	// nothing about what the process that started the session exported.
 	ProcessAccountExpectedFromEnv = "expected_from_env"
 )
 
@@ -73,23 +74,44 @@ const (
 // accounts are the configured accounts whose config dir each one is (for a
 // worker scratch, the account the scratch mirrors). EffectiveConfigDir is ""
 // when the process runs on its Windows default. No other environment value is
-// ever carried.
+// ever carried. ExpectedAccountSource is set for a worker-scratch expectation
+// only: where the resolver found the account dir the scratch mirrors (a
+// resolveClaudeConfigDir source, such as "account" or "env").
 type ProcessAccountVerdict struct {
-	Known              bool     `json:"known"`
-	Match              bool     `json:"match"`
-	Reason             string   `json:"reason,omitempty"`
-	PID                int      `json:"pid,omitempty"`
-	ExpectedConfigDir  string   `json:"expected_config_dir"`
-	ExpectedSource     string   `json:"expected_source"`
-	ExpectedAccounts   []string `json:"expected_accounts,omitempty"`
-	EffectiveConfigDir string   `json:"effective_config_dir"`
-	EffectiveSource    string   `json:"effective_source,omitempty"`
-	EffectiveAccounts  []string `json:"effective_accounts,omitempty"`
+	Known                 bool     `json:"known"`
+	Match                 bool     `json:"match"`
+	Reason                string   `json:"reason,omitempty"`
+	PID                   int      `json:"pid,omitempty"`
+	ExpectedConfigDir     string   `json:"expected_config_dir"`
+	ExpectedSource        string   `json:"expected_source"`
+	ExpectedAccounts      []string `json:"expected_accounts,omitempty"`
+	EffectiveConfigDir    string   `json:"effective_config_dir"`
+	EffectiveSource       string   `json:"effective_source,omitempty"`
+	EffectiveAccounts     []string `json:"effective_accounts,omitempty"`
+	ExpectedAccountSource string   `json:"expected_account_source,omitempty"`
 }
 
 // Mismatch reports a definite mismatch: compared, and not the same dir.
 func (v ProcessAccountVerdict) Mismatch() bool {
 	return v.Known && !v.Match
+}
+
+// ObservedProcessAccount is v as an observer may state it. An observer is a
+// process other than the one that started the session, such as the account
+// audit or the TUI, and it formed v from its own environment. Where the
+// expected dir came from the observer's own CLAUDE_CONFIG_DIR, directly
+// (ExpectedSource "env") or as the account dir behind a worker scratch
+// (ExpectedAccountSource "env"), it says nothing about what the process that
+// started the session exported: a compared verdict becomes unknown, with
+// ProcessAccountExpectedFromEnv. Any other verdict is returned as it is. The
+// rule reads v alone, so every observer applies the same one.
+func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
+	fromEnv := v.ExpectedSource == "env" ||
+		(v.ExpectedSource == ClaudeConfigSourceWorkerScratch && v.ExpectedAccountSource == "env")
+	if v.Known && fromEnv {
+		v.Known, v.Match, v.Reason = false, false, ProcessAccountExpectedFromEnv
+	}
+	return v
 }
 
 // Summary says in one line what the probe found.
@@ -280,8 +302,9 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 	// the account it mirrors, which is the dir the resolver lands on.
 	expectedAccountDir := v.ExpectedConfigDir
 	if source == ClaudeConfigSourceWorkerScratch {
-		resolved, _ := resolveClaudeConfigDir(opts)
+		resolved, resolvedSource := resolveClaudeConfigDir(opts)
 		expectedAccountDir = cleanConfigDir(resolved)
+		v.ExpectedAccountSource = resolvedSource
 	}
 	cfg, _ := LoadUserConfig()
 	v.ExpectedAccounts = claudeAccountsWithConfigDir(cfg, expectedAccountDir)
