@@ -3,58 +3,31 @@ package session
 import (
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 // These tests run the real process-account probe, with none of its seams
 // replaced, against a live tmux pane whose process is a real program named
-// claude: a copy of sleep, started with the CLAUDE_CONFIG_DIR of an account.
-
-// copiedClaude copies a real program that waits (sleep) to <tmp>/bin/claude
-// and returns its path. Run by that path, its argv[0] names claude, which is
-// what the probe takes for Claude itself.
-func copiedClaude(t *testing.T) string {
-	t.Helper()
-	src, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep binary to copy")
-	}
-	if resolved, err := filepath.EvalSymlinks(src); err == nil {
-		src = resolved
-	}
-	data, err := os.ReadFile(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(t.TempDir(), "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	claude := filepath.Join(bin, "claude")
-	if err := os.WriteFile(claude, data, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return claude
-}
+// claude: a copy of the shell binary (copyShellAsClaude), started with the
+// CLAUDE_CONFIG_DIR of an account, that waits in a child sleep.
 
 // startLiveClaudePane starts inst's tmux session with the copied claude as the
-// pane's process, given CLAUDE_CONFIG_DIR=configDir. The pane is started
-// directly, not through Start, so no spawn path runs and nothing else writes
-// the session.
+// pane's process, given CLAUDE_CONFIG_DIR=configDir. The copy runs sleep as a
+// child: the trailing ":" keeps it from replacing itself with sleep, so the
+// pane's process stays the copy, whose argv[0] names claude. The pane is
+// started directly, not through Start, so no spawn path runs and nothing else
+// writes the session.
 func startLiveClaudePane(t *testing.T, inst *Instance, configDir string) {
 	t.Helper()
 	skipIfNoTmuxBinary(t)
 	if !procFSReadable() {
 		t.Skip("reads /proc")
 	}
-	claude := copiedClaude(t)
+	claude := copyShellAsClaude(t, t.TempDir())
 	ts := inst.GetTmuxSession()
 	ts.RunCommandAsInitialProcess = true
-	if err := ts.Start(fmt.Sprintf("exec env CLAUDE_CONFIG_DIR=%q %q 3600", configDir, claude)); err != nil {
+	if err := ts.Start(fmt.Sprintf("exec env CLAUDE_CONFIG_DIR=%q %q -c 'sleep 3600; :'", configDir, claude)); err != nil {
 		t.Fatalf("tmux start: %v", err)
 	}
 	t.Cleanup(func() { _ = ts.Kill() })
