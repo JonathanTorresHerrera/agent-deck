@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,7 +103,12 @@ func TestSessionRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.
 	onPersonal := onWork
 	onPersonal.Match, onPersonal.EffectiveConfigDir, onPersonal.EffectiveAccounts = false, personal, []string{"personal"}
 	var mismatching atomic.Bool
+	var probedMu sync.Mutex
+	var probed []*session.Instance
 	restore := session.SetProcessAccountProbeForTest(func(inst *session.Instance, _ time.Duration) session.ProcessAccountVerdict {
+		probedMu.Lock()
+		probed = append(probed, inst)
+		probedMu.Unlock()
 		if mismatching.Load() && inst.ID == mismatch.ID {
 			return onPersonal
 		}
@@ -129,6 +135,21 @@ func TestSessionRestartAllReportsAProcessAccountMismatchAsAFailedRow(t *testing.
 	t.Cleanup(func() {
 		for _, stored := range loadStore(t, profile) {
 			_ = stored.Kill()
+		}
+	})
+	// The probe is handed the instance that spawned; the test never sees it
+	// otherwise, since each start and restart loads its own copy from the
+	// store. Its spawn watcher outlives the command, and once the tmux session
+	// is gone it writes into this test's HOME unless that very instance was
+	// killed first, so every probed instance is killed. Registered after the
+	// cleanup above, so it runs first: before the stored copies end the tmux
+	// sessions, and long before the test's HOME is removed.
+	t.Cleanup(func() {
+		probedMu.Lock()
+		spawned := append([]*session.Instance(nil), probed...)
+		probedMu.Unlock()
+		for _, inst := range spawned {
+			_ = inst.Kill()
 		}
 	})
 	reg := testRegistry(t, Deps{})
