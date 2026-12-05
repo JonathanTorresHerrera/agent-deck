@@ -17,72 +17,74 @@ func TestCodexSharedAdmissionRefreshesOwnLockAfterDaemonScan(t *testing.T) {
 		if newProcess {
 			name = "new-own-process"
 		}
-		for _, consumer := range []string{"paths", "live", "bootstrap"} {
-			t.Run(name+"/"+consumer, func(t *testing.T) {
-				f := newSharedDaemonFixture(t)
-				ownID, daemonID := uniqueSID(t), uniqueSID(t)
-				shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
-				f.pane(t, nil, shared)
-				seedCodexClaims(t, f.inst, nil)
-				require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, shared), "an unbound pane cannot adopt a daemon from empty own evidence")
-				previousPaths := codexPaneOpenPaths
-				codexPaneOpenPaths = (*Instance).openCodexProcessPaths
-				t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
-				var lock *os.File
-				t.Cleanup(func() {
-					if lock != nil {
-						require.NoError(t, lock.Close())
-					}
-				})
-				lists := 0
-				codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
-					lists++
-					if newProcess && lock == nil {
-						return []codexPaneProcess{{pid: 101, shared: true}}, nil
-					}
-					return []codexPaneProcess{{pid: 100}, {pid: 101, shared: true}}, nil
-				}
-				var reads []int
-				codexProcessOpenFiles = func(pid int) ([]string, error) {
-					reads = append(reads, pid)
-					if pid == 100 {
-						if lock == nil {
-							return nil, nil
+		t.Run(name, func(t *testing.T) {
+			for _, consumer := range []string{"paths", "live", "bootstrap"} {
+				t.Run(consumer, func(t *testing.T) {
+					f := newSharedDaemonFixture(t)
+					ownID, daemonID := uniqueSID(t), uniqueSID(t)
+					shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
+					f.pane(t, nil, shared)
+					seedCodexClaims(t, f.inst, nil)
+					require.Empty(t, f.inst.codexSharedDaemonEvidence(nil, shared), "an unbound pane cannot adopt a daemon from empty own evidence")
+					previousPaths := codexPaneOpenPaths
+					codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+					t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
+					var lock *os.File
+					t.Cleanup(func() {
+						if lock != nil {
+							require.NoError(t, lock.Close())
 						}
-						_, err := lock.Stat()
-						require.NoError(t, err, "the own writer lock remains open")
-						return []string{lock.Name()}, nil
+					})
+					lists := 0
+					codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+						lists++
+						if newProcess && lock == nil {
+							return []codexPaneProcess{{pid: 101, shared: true}}, nil
+						}
+						return []codexPaneProcess{{pid: 100}, {pid: 101, shared: true}}, nil
 					}
-					require.Equal(t, 101, pid)
-					if lock == nil {
-						var err error
-						lock, err = os.OpenFile(f.lock(ownID), os.O_CREATE|os.O_RDWR, 0o600)
-						require.NoError(t, err)
+					var reads []int
+					codexProcessOpenFiles = func(pid int) ([]string, error) {
+						reads = append(reads, pid)
+						if pid == 100 {
+							if lock == nil {
+								return nil, nil
+							}
+							_, err := lock.Stat()
+							require.NoError(t, err, "the own writer lock remains open")
+							return []string{lock.Name()}, nil
+						}
+						require.Equal(t, 101, pid)
+						if lock == nil {
+							var err error
+							lock, err = os.OpenFile(f.lock(ownID), os.O_CREATE|os.O_RDWR, 0o600)
+							require.NoError(t, err)
+						}
+						return shared, nil
 					}
-					return shared, nil
-				}
 
-				switch consumer {
-				case "paths":
-					paths, err := f.inst.openCodexProcessPaths()
-					require.NoError(t, err)
-					require.Equal(t, []string{f.lock(ownID)}, paths)
-				case "live":
-					require.Equal(t, ownID, f.inst.LiveCodexThreadID())
-				case "bootstrap":
-					id, live := f.inst.liveCodexBootstrapEvidence()
-					require.True(t, live)
-					require.Equal(t, ownID, id, "bootstrap must not receive the daemon conversation")
-				}
-				require.Equal(t, 2, lists, "admission must rediscover processes after the daemon scan")
-				if newProcess {
-					require.Equal(t, []int{101, 100}, reads)
-				} else {
-					require.Equal(t, []int{100, 101, 100}, reads)
-				}
-				require.Empty(t, f.inst.CodexSessionID, "observations never write a binding")
-			})
-		}
+					switch consumer {
+					case "paths":
+						paths, err := f.inst.openCodexProcessPaths()
+						require.NoError(t, err)
+						require.Equal(t, []string{f.lock(ownID)}, paths)
+					case "live":
+						require.Equal(t, ownID, f.inst.LiveCodexThreadID())
+					case "bootstrap":
+						id, live := f.inst.liveCodexBootstrapEvidence()
+						require.True(t, live)
+						require.Equal(t, ownID, id, "bootstrap must not receive the daemon conversation")
+					}
+					require.Equal(t, 2, lists, "admission must rediscover processes after the daemon scan")
+					if newProcess {
+						require.Equal(t, []int{101, 100}, reads)
+					} else {
+						require.Equal(t, []int{100, 101, 100}, reads)
+					}
+					require.Empty(t, f.inst.CodexSessionID, "observations never write a binding")
+				})
+			}
+		})
 	}
 }
 

@@ -50,7 +50,7 @@ func readMetadata(name string, value any) error {
 
 // The fixed production wrapper supplies the directory and close operation.
 // Tests use owned files and inject close failures without touching /interop.
-func readMetadataAt(root, name string, value any, closeFile func(*os.File) error) error {
+func readMetadataAt(root, name string, value any, closeFile func(*os.File) error) (err error) {
 	if name != "admission.json" && name != "readiness.json" {
 		return closed
 	}
@@ -59,7 +59,11 @@ func readMetadataAt(root, name string, value any, closeFile func(*os.File) error
 		return closed
 	}
 	file := os.NewFile(uintptr(fd), name)
-	defer closeFile(file)
+	defer func() {
+		if closeErr := closeFile(file); closeErr != nil {
+			err = errors.Join(closed, err, closeErr)
+		}
+	}()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 8192 {
 		return closed
@@ -128,9 +132,10 @@ func publishAt(root, name string, value any, closeFile func(*os.File) error) err
 	if err != nil {
 		return closed
 	}
-	defer closeFile(dir)
-	if dir.Sync() != nil {
-		return closed
+	syncErr := dir.Sync()
+	closeErr := closeFile(dir)
+	if syncErr != nil || closeErr != nil {
+		return errors.Join(closed, syncErr, closeErr)
 	}
 	// The coordinator admits only a single-link final name with no pending
 	// name. Leave pending behind on any earlier failure, holding readiness.

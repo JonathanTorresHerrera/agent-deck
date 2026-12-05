@@ -14,56 +14,58 @@ import (
 // These regressions run in CI only. All process observations are scripted;
 // no live pane or PID supplies ownership evidence.
 func TestCodexOwnConflictSurvivesSharedRefresh(t *testing.T) {
-	for _, daemonFails := range []bool{false, true} {
-		for _, consumer := range []string{"paths", "live", "bootstrap"} {
-			name := consumer + "/complete_daemon"
-			if daemonFails {
-				name = consumer + "/failed_daemon"
-			}
-			t.Run(name, func(t *testing.T) {
-				f := newSharedDaemonFixture(t)
-				a, b, shared := uniqueSID(t), uniqueSID(t), uniqueSID(t)
-				first := []string{f.rollout(t, a), f.rollout(t, b)}
-				sharedPaths := []string{f.rollout(t, shared)}
-				f.pane(t, first, sharedPaths)
-				seedCodexClaims(t, f.inst, nil)
-				old := codexPaneOpenPaths
-				codexPaneOpenPaths = (*Instance).openCodexProcessPaths
-				t.Cleanup(func() { codexPaneOpenPaths = old })
-				daemonRead, ownReads := false, 0
-				codexProcessOpenFiles = func(pid int) ([]string, error) {
-					if pid == 101 {
-						daemonRead = true
-						if daemonFails {
-							return sharedPaths, errors.New("synthetic daemon failure")
+	for _, consumer := range []string{"paths", "live", "bootstrap"} {
+		t.Run(consumer, func(t *testing.T) {
+			for _, daemonFails := range []bool{false, true} {
+				name := "complete_daemon"
+				if daemonFails {
+					name = "failed_daemon"
+				}
+				t.Run(name, func(t *testing.T) {
+					f := newSharedDaemonFixture(t)
+					a, b, shared := uniqueSID(t), uniqueSID(t), uniqueSID(t)
+					first := []string{f.rollout(t, a), f.rollout(t, b)}
+					sharedPaths := []string{f.rollout(t, shared)}
+					f.pane(t, first, sharedPaths)
+					seedCodexClaims(t, f.inst, nil)
+					old := codexPaneOpenPaths
+					codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+					t.Cleanup(func() { codexPaneOpenPaths = old })
+					daemonRead, ownReads := false, 0
+					codexProcessOpenFiles = func(pid int) ([]string, error) {
+						if pid == 101 {
+							daemonRead = true
+							if daemonFails {
+								return sharedPaths, errors.New("synthetic daemon failure")
+							}
+							return sharedPaths, nil
 						}
-						return sharedPaths, nil
+						require.Equal(t, 100, pid)
+						ownReads++
+						if daemonRead {
+							return first[1:], nil
+						}
+						return first, nil
 					}
-					require.Equal(t, 100, pid)
-					ownReads++
-					if daemonRead {
-						return first[1:], nil
+					switch consumer {
+					case "paths":
+						paths, err := f.inst.openCodexProcessPaths()
+						id, conflict := codexThreadIdentityFromPaths(paths, f.home)
+						require.Empty(t, id, "closing A cannot turn the original A+B conflict into B authority")
+						require.True(t, conflict || err != nil)
+					case "live":
+						require.Empty(t, f.inst.LiveCodexThreadID())
+					case "bootstrap":
+						id, live := f.inst.liveCodexBootstrapEvidence()
+						require.True(t, live)
+						require.Empty(t, id)
 					}
-					return first, nil
-				}
-				switch consumer {
-				case "paths":
-					paths, err := f.inst.openCodexProcessPaths()
-					id, conflict := codexThreadIdentityFromPaths(paths, f.home)
-					require.Empty(t, id, "closing A cannot turn the original A+B conflict into B authority")
-					require.True(t, conflict || err != nil)
-				case "live":
-					require.Empty(t, f.inst.LiveCodexThreadID())
-				case "bootstrap":
-					id, live := f.inst.liveCodexBootstrapEvidence()
-					require.True(t, live)
-					require.Empty(t, id)
-				}
-				require.True(t, daemonRead)
-				require.Equal(t, 1, ownReads, "do not narrow an already conflicting own observation")
-				require.Empty(t, f.inst.CodexSessionID)
-			})
-		}
+					require.True(t, daemonRead)
+					require.Equal(t, 1, ownReads, "do not narrow an already conflicting own observation")
+					require.Empty(t, f.inst.CodexSessionID)
+				})
+			}
+		})
 	}
 }
 

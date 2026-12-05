@@ -630,6 +630,13 @@ func (s *store) publishWith(name string, value any, end time.Time, ops publicati
 			_ = s.retainPublicationPending(pending)
 		}
 	}()
+	chmodFile := ops.chmod
+	if chmodFile == nil {
+		chmodFile = (*os.File).Chmod
+	}
+	if chmodFile(f, 0600) != nil {
+		return refused
+	}
 	if unix.Fstat(fd, &created) != nil || created.Mode&unix.S_IFMT != unix.S_IFREG || created.Mode&07777 != 0600 || created.Nlink != 1 || created.Uid != s.root.UID || created.Size != 0 {
 		return refused
 	}
