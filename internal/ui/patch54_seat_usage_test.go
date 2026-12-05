@@ -28,7 +28,7 @@ func TestPatch54_PreviewShowsAccountUsageAndChecked(t *testing.T) {
 	seatUsageNow = func() time.Time { return now }
 	t.Cleanup(func() { seatUsageNow = time.Now })
 	p54Seat(t, "claude-c0e6cb2b", `{"seat":"claude-c0e6cb2b","provider":"claude",
-	 "email":"aida@devcodesgpt.com","plan":"Ultra",
+	 "email":"alice@example.com","plan":"Ultra",
 	 "windows":[{"name":"five_hour","label":"5h","used_pct":19,"resets_at":"2026-11-09T22:00:00Z"},
 	            {"name":"seven_day","label":"week","used_pct":85,"resets_at":"2026-11-13T09:00:00Z"}],
 	 "usage_observed_at":"2026-11-09T20:18:00Z","checked_at":"2026-11-09T20:27:00Z"}`)
@@ -38,7 +38,7 @@ func TestPatch54_PreviewShowsAccountUsageAndChecked(t *testing.T) {
 	renderSeatUsageLines(&b, inst, 120)
 	out := ansi.Strip(b.String())
 	for _, want := range []string{
-		"Account: aida@devcodesgpt.com · Ultra",
+		"Account: alice@example.com · Ultra",
 		"5h 81% left (resets ", "week 15% left (resets ",
 		"Checked: usage as of ", "(12m ago)", "refreshed ",
 	} {
