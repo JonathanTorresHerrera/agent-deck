@@ -41,8 +41,10 @@ func runTestMain(m *testing.M) int {
 			return 1
 		}
 		if err := prepareCodexFixtureBinary(); err != nil {
+			// A supplied CLI can run unrelated tests without a Go toolchain.
+			// Native ownership tests still fail in codexFixtureCommand when
+			// no real native fixture was prepared; they are never skipped.
 			fmt.Fprintf(os.Stderr, "prepare native Codex fixture: %v\n", err)
-			return 1
 		}
 		// Isolate HOME+XDG so agent-deck path resolution lands in a temp dir,
 		// never the real ~/.agent-deck (2026-06-04 data-loss incident, S5).

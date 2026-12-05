@@ -4361,6 +4361,13 @@ var procfdOpenVnodePaths = procfd.OpenVnodePaths
 // failed scan makes the entire result incomplete and requires fallback, even
 // if a different process exposed an apparently valid rollout.
 func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
+	selection, probeErr := i.queryCodexSessionFromHostNativeObservation(pids)
+	return selection.result(probeErr)
+}
+
+// Keep observed IDs separate from authorization: an incomplete native scan
+// cannot bind a thread, but a later compatibility scan must not replace its ID.
+func (i *Instance) queryCodexSessionFromHostNativeObservation(pids []int) (codexProbeSelection, error) {
 	var probeErr error
 	var selection codexProbeSelection
 	for _, pid := range pids {
@@ -4380,7 +4387,7 @@ func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
 			selection.observe(candidateID)
 		}
 	}
-	return selection.result(probeErr)
+	return selection, probeErr
 }
 
 // Synthetic tests replace only the per-PID operation; the production operation
@@ -4452,7 +4459,8 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 			candidates = append(candidates, p.pid)
 		}
 	}
-	sessionID, nativeErr := i.queryCodexSessionFromHostNative(candidates)
+	nativeSelection, nativeProbeErr := i.queryCodexSessionFromHostNativeObservation(candidates)
+	sessionID, nativeErr := nativeSelection.result(nativeProbeErr)
 	if nativeErr == nil {
 		return sessionID, "", nil
 	}
@@ -4466,7 +4474,11 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 	if lsofErr != nil {
 		return "", missingDep, errors.Join(nativeErr, lsofErr)
 	}
+	if sessionID != "" && nativeSelection.id != "" && sessionID != nativeSelection.id {
+		return "", "", errors.Join(nativeErr, errCodexProbeAmbiguous)
+	}
 	// A complete compatibility scan may supersede an unsupported native scan.
+	// Empty fallback evidence remains absence, never permission to bind another ID.
 	return sessionID, "", nil
 }
 
@@ -9431,10 +9443,11 @@ func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (s
 		// The caller checked the original binding before recovery. A later
 		// candidate needs its own check: same-project mtimes (including the
 		// whole-second persisted start boundary) are not session ownership.
-		if i.claudeResponseCandidateBelongsToPeer(c.id, peers) {
+		candidatePath := filepath.Join(projectDir, c.id+".jsonl")
+		if i.claudeResponsePathBelongsToPeer(c.id, candidatePath, peers) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(projectDir, c.id+".jsonl"))
+		data, err := os.ReadFile(candidatePath)
 		if err != nil {
 			continue
 		}

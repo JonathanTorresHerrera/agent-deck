@@ -55,7 +55,10 @@ func TestCodexPSExecutableBoundaryRetainsUncertainty(t *testing.T) {
 		{"basename_single_token_daemon", "codex", "/usr/bin/codex app-server", false, false, true},
 		{"absolute_comm_single_token_daemon", "/opt/bin/codex", "/usr/bin/codex app-server", false, false, true},
 		{"package_executable_argv_alias", "/srv/app-server-daemon/bin/server", "worker --listen unix://", true, true, false},
-		{"unrelated_script_data", "/usr/bin/less", "/usr/bin/less /opt/Agent Tools/codex app-server", false, false, false},
+		// Spaced data loses its token boundary in ps. A later daemon marker
+		// keeps this unsupported layout uncertain, without granting ownership.
+		{"unrelated_script_data", "/usr/bin/less", "/usr/bin/less /opt/Agent Tools/codex app-server", false, false, true},
+		{"unrelated_plain_data", "/usr/bin/less", "/usr/bin/less /opt/Agent Tools/codex resume", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {

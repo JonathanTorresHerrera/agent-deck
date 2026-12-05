@@ -15,7 +15,7 @@ Those two commits came after the PR review pass, so they got their own review: C
 
 | Severity | Where | Finding | Leg | Verdict / next step |
 |---|---|---|---|---|
-| Low | `internal/session/codex_shared_daemon.go`, `IsCodexAppServerArgv`, the package-path loop | `argv[1]` counts as the daemon when it merely contains `/app-server-daemon/`, even as a data argument rather than the program a launcher runs. | Codex (HIGH in both passes) | **Real mechanism, overstated.** By design a process read as the daemon only loses trust: the pane probes stop treating its files as the pane's own and never move a binding on them. The notify writer routes by the thread's store binding instead of the inherited instance id, and drops the event for an unbound thread. Nothing misattributes. Only a process whose first argument is a path inside the daemon package triggers it; neither the deck nor Codex starts one. Next step, only if a real false positive appears: accept `argv[1]` only behind an interpreter (node and the like). |
+| Low | `internal/session/codex_shared_daemon.go`, `CodexAppServerArgvKind`, the package-path classification | Historical finding: a package path in a data argument could classify the process as a daemon. | Codex (HIGH in both passes); CodeRabbit PR #29 comment 4809956868 | **Interpreter restriction implemented.** Package paths qualify only in the executable position or a recognized Node script position. A non-Node data argument does not classify a daemon; the broader process probe retains uncertainty. Keep the supported native/Node/package and prompt-data regression cases. No further interpreter restriction is proposed by this historical entry. |
 | Low | `codexProcessKind`, the `codex` substring prefilter | A daemon whose command line holds no `codex` at all is not a Codex process to the pane probes. That needs a custom CODEX_HOME without `codex` in its path and a binary not named `codex*`. | Codex (escalation, MEDIUM); corrected by CodeRabbit PR #29 comments 4730851780/4730851787 and 4806100195 | **Historical deferral corrected; source repaired.** Omitting daemon files fails closed only for process-file probes. If every process in the pane tree is unclassified and enumeration succeeds, `codexPaneMayRunCodex` returns false and the disk branch can move a bound pane onto a newer same-project sibling thread. `/proc` classification uses intact argv plus the kernel executable identity. The `ps` path can classify a confirmed package executable, but Node launcher scripts and native daemon commands inferred from lossy argument text remain incomplete. A classified process blocks the disk move; an incomplete probe instead keeps the pane uncertain and also refuses the move. These are different outcomes, not proof that `ps` classified a Node launcher. |
 
 Refuted: "the narrowed `ps` fallback can miss a daemon" (Codex routine pass, HIGH). `/app-server-daemon/` itself contains `app-server`, so every daemon marker passes the new guard and still reaches the `comm` re-read. Codex's own escalation pass refuted it too.
@@ -90,8 +90,11 @@ The component's `status: passed` covers its exchange checks only: its existing
 `unclaimed.childProcessSettled` and `unclaimed.parentCleanupVerified` fields stay
 false. Terminal acceptance additionally requires the parent's successful-exit and
 owned-process settlement checks. A late close error makes the child exit nonzero;
-the existing fault tests retain that failure and keep the component ineligible
-through the pending marker. Already readable bytes alone cannot establish acceptance.
+pending-marker retention after a publication-descriptor close error is best effort.
+Storage failure can prevent that retention, and later store or namespace close
+errors do not create the marker. The fault test covers successful marker retention,
+not every late close failure. Successful child exit and parent settlement remain
+the acceptance boundary. Already readable bytes alone cannot establish acceptance.
 
 The review correctly identified the early readability, and acknowledged that the
 parent checks prevent false acceptance. Comments now state this boundary explicitly.

@@ -67,6 +67,11 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			}
 			id := codexOpenFileThreadInHome(path, home)
 			if id != "" && !excluded[id] && codexConversationFile(path, id, home) {
+				// A rollout from another cwd cannot vouch for a same-ID copy
+				// in the selected home. Lock-only evidence remains independent.
+				if codexRolloutFileID(path) != "" && (!codexPathInSessions(path, home) || !valid(path)) {
+					return "", fmt.Errorf("%w: own rollout does not match the selected home and working directory", errCodexIdentityConflict)
+				}
 				conversationPaths = append(conversationPaths, path)
 			}
 		}
@@ -442,6 +447,9 @@ func codexObservedProcessHome(inst *Instance) (string, error) {
 	}
 	if err := codexOwnWriterLockHomeError(paths, lockHome); err != nil {
 		return "", err
+	}
+	if _, conflict := codexThreadIdentityFromPaths(paths, lockHome); conflict {
+		return "", fmt.Errorf("%w: ambiguous Codex session ID in the first process-owned observation", errCodexIdentityConflict)
 	}
 	return home, nil
 }

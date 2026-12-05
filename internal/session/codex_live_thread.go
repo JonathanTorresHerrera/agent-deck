@@ -71,6 +71,11 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 		// conversation belongs to this pane. Retain the error for all callers.
 		return own, probeErr
 	}
+	// A narrower second observation cannot erase an already observed own
+	// conversation conflict. Preserve it even if the daemon scan failed.
+	if _, conflict := codexThreadIdentityFromPaths(own, i.getCodexHomeDir()); conflict {
+		return own, nil
+	}
 	if sharedErr != nil {
 		// A failed daemon scan can overlap an own writer-lock rotation too.
 		// Discard its stale pre-scan snapshot and admit only refreshed own
@@ -158,8 +163,13 @@ func (i *Instance) LiveCodexThreadID() string {
 func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
 	owned := ""
 	for _, path := range paths {
-		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
-			return "", true // A resolved rollout of unknown origin is not absence.
+		if fileID := codexRolloutFileID(path); fileID != "" {
+			if codexRolloutThreadInHome(path, home) == "" {
+				return "", true // A resolved rollout of unknown origin is not absence.
+			}
+			if head, ok := readCodexRolloutHead(path); ok && head.ID != fileID {
+				return "", true // A readable conflicting identity is never filename authority.
+			}
 		}
 		id := codexOpenFileThreadInHome(path, home)
 		if id == "" || !codexConversationFile(path, id, home) {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Codex's shared app-server daemon (WO-DECK-CODEX-DELIVERY-01, root cause C,
@@ -300,6 +301,11 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 		}
 	}
 	if script := codexNodeScriptArgvIndex(argv); script >= 0 && codexPaneExecutableArgvIndex(argv) < 0 {
+		if IsCodexNativeArgv(argv[script : script+1]) {
+			// The extensionless Node launcher is recognized for routing but
+			// cannot establish descriptor ownership or a complete exclusion.
+			return false, false, errors.New("codex process probe: incomplete argv launcher identity")
+		}
 		return false, false, nil // A known unrelated script's data is not executable identity.
 	}
 	if codexExecutableArgvIndex(argv) < 0 &&
@@ -313,6 +319,30 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 	return codex, false, nil
 }
 
+// codexPSExecutableBoundaryKnown checks only the displayed executable boundary,
+// not whether separate process observations belong to the same exec generation.
+// A full comm path can recover a spaced argv[0]. With only a basename or an
+// argv alias, retain uncertainty if another path fragment can end that name.
+func codexPSExecutableBoundaryKnown(comm, args string) bool {
+	comm, args = strings.TrimSpace(comm), strings.TrimSpace(args)
+	if rest, ok := strings.CutPrefix(args, comm); ok && strings.ContainsRune(comm, '/') {
+		if rest == "" || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest {
+			return true
+		}
+	}
+	fields := strings.Fields(args)
+	name := filepath.Base(comm)
+	if len(fields) == 0 || !strings.EqualFold(filepath.Base(fields[0]), name) {
+		return false
+	}
+	for _, field := range fields[1:] {
+		if strings.ContainsRune(field, '/') && strings.EqualFold(filepath.Base(field), name) {
+			return false
+		}
+	}
+	return true
+}
+
 // ps loses argument boundaries. comm can recover a spaced executable, but
 // not a launcher's script or a native daemon command embedded in one prompt.
 // Only a confirmed package executable independently identifies a shared daemon.
@@ -321,6 +351,10 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 		// An executable name alone cannot distinguish an interactive owner from
 		// a daemon whose command text was unavailable.
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
+	}
+	if IsCodexNativeArgv([]string{strings.TrimSpace(comm)}) && !codexDaemonPackagePath(strings.TrimSpace(comm)) &&
+		!codexPSExecutableBoundaryKnown(comm, args) {
+		return false, false, errors.New("codex process probe: incomplete ps executable boundary")
 	}
 	argv := ArgvFromPS(comm, args)
 	if len(argv) > 0 {
