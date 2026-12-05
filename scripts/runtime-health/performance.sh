@@ -22,14 +22,45 @@ git_repo archive "$head" | tar -x -C "$work/red"
 # content rather than by a historical diff so the recipe survives unrelated
 # edits around it. Health sampling and tmux command instrumentation stay
 # identical on both sides. Two pieces make the red side:
-#  1. codex_exclusion_cache.go is replaced by the uncached overlay, so every
-#     ownership lookup enumerates all peers with fresh tmux subprocesses.
+#  1. Only codexExclusions is replaced by the uncached function, so every
+#     exclusion lookup enumerates all peers with fresh tmux subprocesses.
+#     Current cache declarations and other APIs remain available to callers.
 #  2. The status sweep collects peer exclusions eagerly for every active
 #     Codex session (the pre-dependency call), instead of only on a bootstrap
 #     disk scan. Both anchors must match exactly once; a miss is a recipe
 #     error, never silently green.
 overlay=scripts/runtime-health/red/codex_exclusion_cache.go.txt
-cp "$work/green/$overlay" "$work/red/internal/session/codex_exclusion_cache.go"
+cache=internal/session/codex_exclusion_cache.go
+signature='func (i *Instance) codexExclusions(p *StatusUpdatePass) map[string]bool {'
+# This Go function has no multiline literals or column-zero nested braces.
+# Match its complete current signature and one top-level closing brace; refuse
+# missing/duplicate anchors rather than silently compiling an unchanged red side.
+awk -v overlay="$work/green/$overlay" -v signature="$signature" '
+BEGIN {
+  while ((read_result = getline line < overlay) > 0) {
+    replacement = replacement line ORS
+    if (line == signature) replacement_starts++
+    if (line == "}") replacement_ends++
+    last = line
+  }
+  close(overlay)
+  if (read_result < 0 || replacement_starts != 1 || replacement_ends != 1 || last != "}") exit 2
+}
+$0 == signature {
+  starts++
+  replacing = 1
+  printf "%s", replacement
+  next
+}
+replacing {
+  if ($0 == "}") { ends++; replacing = 0 }
+  next
+}
+{ print }
+END {
+  if (starts != 1 || ends != 1 || replacing) exit 2
+}
+' "$work/green/$cache" > "$work/red/$cache"
 status_anchor='i.updateCodexSessionForPass(nil, false, pass, true)'
 status_red='i.updateCodexSession(i.collectOtherCodexSessionIDs(), false)'
 instance=internal/session/instance.go
@@ -37,15 +68,16 @@ test "$(grep -cF -- "$status_anchor" "$work/red/$instance")" -eq 1
 sed -i "s|$status_anchor|$status_red|" "$work/red/$instance"
 test "$(grep -cF -- "$status_red" "$work/red/$instance")" -eq 1
 git -C "$work" diff --no-index --stat "green/$instance" "red/$instance" > "$out/red-recipe.txt" || true
+git -C "$work" diff --no-index --stat "green/$cache" "red/$cache" >> "$out/red-recipe.txt" || true
 harness=internal/ui/runtime_health_perf_test.go
 cmp "$work/red/$harness" "$work/green/$harness"
 {
   printf 'head_sha=%s\n' "$head"
-  printf 'red_recipe=head archive with %s in place of codex_exclusion_cache.go and the status sweep calling %s\n' "$overlay" "$status_red"
+  printf 'red_recipe=head archive with only codexExclusions replaced by %s and the status sweep calling %s\n' "$overlay" "$status_red"
   printf 'retained_overlay=head runtime-health production instrumentation and final harness\n'
   printf 'PERF_BUDGET_MULTIPLIER=%s\n' "$multiplier"
   printf 'command=go test -tags runtimehealthperf ./internal/ui -run ^TestPerf_RuntimeHealthCodex$ -count=1 -v -timeout 120s\n'
-  sha256sum "$work/red/$harness" "$work/green/$harness" "$work/green/$overlay"
+  sha256sum "$work/red/$harness" "$work/green/$harness" "$work/green/$overlay" "$work/red/$cache" "$work/green/$cache"
   go version
 } > "$out/manifest.txt"
 # Exit statuses are captured directly, including compile/setup failure. The
