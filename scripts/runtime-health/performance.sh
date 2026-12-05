@@ -62,7 +62,7 @@ END {
 }
 ' "$work/green/$cache" > "$work/red/$cache"
 status_anchor='i.updateCodexSessionForPass(nil, false, pass, true)'
-status_red='i.updateCodexSession(i.collectOtherCodexSessionIDs(), false)'
+status_red='i.updateCodexSessionForPass(i.collectOtherCodexSessionIDs(), false, nil, true)'
 instance=internal/session/instance.go
 test "$(grep -cF -- "$status_anchor" "$work/red/$instance")" -eq 1
 sed -i "s|$status_anchor|$status_red|" "$work/red/$instance"

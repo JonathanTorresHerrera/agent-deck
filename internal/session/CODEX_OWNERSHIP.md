@@ -13,20 +13,26 @@ exact stored owner may receive the event, without inherited-instance fallback.
 Pure PS layout classifiers remain for synthetic parsing contracts; their positive
 fixtures do not qualify a coherent process observation.
 
-This deliberately removes automatic ownership discovery on platforms without the
-supported /proc observer, including macOS. Existing bindings remain stored, but a
-new binding cannot be inferred from PS text. Supported native and intact Node
-/proc paths are unchanged. No native-platform qualification is implied by the
-synthetic fallback tests.
+Platforms without a supported native observer retain their stored bindings, but
+cannot infer a new binding from PS text. Linux uses the existing /proc observer.
+Darwin uses bounded KERN_PROCARGS2 argument data corroborated by proc_pidpath
+before and after the read. Its 64-bit layout parser validates the exact alignment
+padding, rejects an empty first argument and excludes the environment tail.
+Interior and final empty arguments remain intact. The native observer has a
+separate macOS CI gate; synthetic parser tests alone do not qualify that platform.
 
 Separate args and comm reads cannot distinguish an unchanged ordinary process
 from an ordinary process that execs a daemon under the same PID between reads.
 A combined PS invocation or finite repeat reads do not guarantee coherence.
 Apple's two field readers can independently call getproclline/KERN_PROCARGS2.
 
-A future positive fallback needs a real contract tying argv, executable and
-admitted descriptors to the same exec generation. This containment does not claim
-that the separate /proc cmdline, image and descriptor reads establish a universal
-same-image-exec guarantee. That broader coherence limitation remains explicit.
+Neither native observer provides an atomic exec-generation and descriptor
+snapshot. Darwin rejects differing image paths, but equal paths cannot rule out
+a same-image exec and Apple permits stale argument data during exec. The separate
+/proc reads have a corresponding generation limitation. A stronger guarantee
+would require tying argv, image and admitted descriptors to the same generation;
+the present adapters do not claim that guarantee.
 
 Implementation reference: [Apple ps process field readers](https://github.com/apple-oss-distributions/adv_cmds/blob/main/ps/print.c).
+Native layout references: [XNU argument construction](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exec.c)
+and [KERN_PROCARGS2](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c).

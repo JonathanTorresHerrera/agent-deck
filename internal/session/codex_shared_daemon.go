@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/asheshgoplani/agent-deck/internal/procfd"
 )
 
 // Codex's shared app-server daemon (WO-DECK-CODEX-DELIVERY-01, root cause C,
@@ -446,6 +448,10 @@ func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, s
 // The injected read is a synthetic test seam, never an alternate authority.
 func codexProcessProcKind(raw []byte, readExecutable func() (string, error)) (codex, shared bool, err error) {
 	argv := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+	return codexProcessNativeArgvKind(argv, readExecutable)
+}
+
+func codexProcessNativeArgvKind(argv []string, readExecutable func() (string, error)) (codex, shared bool, err error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return false, false, errors.New("codex process probe: incomplete executable identity")
 	}
@@ -523,7 +529,8 @@ func codexProcStatusIsZombie(status []byte) bool {
 // process. The probe runs with the instance lock held, and at ~20 ms a fork a
 // 31-process pane tree cost ~650 ms of every status pass it landed in.
 // /proc/<pid>/cmdline is NUL-separated argv, the same text `ps -o args=`
-// prints. Where /proc is unavailable, ownership observation remains uncertain.
+// prints. Darwin uses its bounded native argv/image adapter; other platforms
+// retain unsupported-observer uncertainty.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
 		return codexProcessProcProbe(raw, func() (string, error) {
@@ -538,6 +545,13 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 		})
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
+	}
+	if runtime.GOOS == "darwin" {
+		command, err := procfd.ProcessCommand(pid)
+		if err != nil {
+			return false, false, fmt.Errorf("codex process probe: native command uncertain: %w", err)
+		}
+		return codexProcessNativeArgvKind(command.Args, func() (string, error) { return command.Executable, nil })
 	}
 	return codexProcessPSFallback(func(field string) ([]byte, error) {
 		// #nosec G204 -- fixed ps binary, integer PID and the fixed fields below.

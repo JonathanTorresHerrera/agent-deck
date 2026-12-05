@@ -148,6 +148,12 @@ jobs:
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
             internal/session/codex_live_rollout.go \
             internal/session/codex_live_thread_test.go \
+            internal/session/codex_fresh_recovery_test.go \
+            internal/session/codex_identity_snapshot_regression_test.go \
+            internal/session/codex_recovery.go internal/session/codex_subagent_gate.go \
+            internal/procfd/command.go internal/procfd/command_darwin.go \
+            internal/procfd/command_darwin_test.go internal/procfd/command_other.go \
+            internal/procfd/command_other_test.go internal/procfd/command_test.go \
             internal/session/codex_ps_fallback_admission_test.go \
             internal/session/codex_review_identity_admission_test.go \
             internal/session/instance_identity_review_regression_test.go \
@@ -188,6 +194,14 @@ jobs:
             tools/funccheck/completion.go tools/funccheck/completion_pane_test.go)"
           if [ -n "$unformatted" ]; then
             printf '%s\n' "$unformatted"
+            # Fixed changed paths only; cap each diagnostic at 160 lines.
+            while IFS= read -r file; do
+              case "$file" in
+                internal/session/codex_ps_fallback_admission_test.go|internal/session/codex_review_identity_admission_test.go|internal/session/instance_identity_review_regression_test.go|internal/session/claude_response_open_handle_test.go|cmd/agent-deck/codex_notify_ps_fallback_test.go|cmd/agent-deck/codex_notify_parent_ps_test.go|internal/session/codex_identity_snapshot_regression_test.go|internal/session/codex_recovery.go|internal/session/codex_subagent_gate.go)
+                  gofmt -d "$file" | sed -n '1,160p'
+                  ;;
+              esac
+            done <<< "$unformatted"
             exit 1
           fi
 
@@ -358,6 +372,44 @@ jobs:
       - name: Require real native SSH execution
         timeout-minutes: 20
         run: bash scripts/ci-native-ssh.sh
+      - name: Verify Darwin native command observer
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPS_DARWIN_COMMAND_LOG="$RUNNER_TEMP/native-command-observer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+          test ! -e "$OPS_DARWIN_COMMAND_LOG"
+          go test -mod=readonly -count=1 -p=1 -timeout=90s -json \
+            -run '^(TestDarwinProcArgsParser|TestDarwinProcArgsAlignment|TestDarwinProcArgsMalformed|TestNativeCommandImageCorrelation|TestProcessCommandRejectsInvalidPIDs|TestDarwinCommandBoundedSysctl|TestDarwinCommandLibcSmoke)$' \
+            ./internal/procfd | tee "$OPS_DARWIN_COMMAND_LOG"
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          package = 'github.com/asheshgoplani/agent-deck/internal/procfd'
+          tables = {
+              'TestDarwinProcArgsParser': ['native', 'spaces_and_quotes', 'empty_interior', 'empty_final', 'tabs_and_newlines', 'node'],
+              'TestDarwinProcArgsAlignment': ['residue_' + str(n) for n in range(8)],
+              'TestDarwinProcArgsMalformed': ['short_header', 'zero_count', 'negative_count', 'excessive_count', 'relative_image', 'unterminated_image', 'missing_argv', 'missing_argument', 'unterminated_argument', 'oversize', 'bad_alignment_padding', 'truncated_alignment', 'empty_first_then_command', 'empty_first_then_environment'],
+              'TestNativeCommandImageCorrelation': ['stable', 'space_path', 'initial_error', 'initial_empty', 'relative', 'changed', 'final_error', 'deleted', 'argument_error', 'argument_invalid'],
+              'TestProcessCommandRejectsInvalidPIDs': [],
+              'TestDarwinCommandBoundedSysctl': ['complete', 'size_error', 'zero', 'short_size', 'oversize', 'read_error', 'expanded', 'short_read'],
+              'TestDarwinCommandLibcSmoke': [],
+          }
+          expected = {root for root in tables}
+          expected.update(root + '/' + child for root, children in tables.items() for child in children)
+          assert len(expected) == 53
+          events = [json.loads(line) for line in Path(os.environ['OPS_DARWIN_COMMAND_LOG']).read_text().splitlines()]
+          assert events and not any(event.get('Action') in ('fail', 'skip', 'build-fail') for event in events)
+          assert all(event.get('Package') == package for event in events if 'Test' in event)
+          assert {event['Test'] for event in events if 'Test' in event} == expected
+          for name in expected:
+              actions = [event['Action'] for event in events if event.get('Test') == name and event['Action'] != 'output']
+              assert actions == ['run', 'pass']
+          terminals = [event['Action'] for event in events if event.get('Package') == package and 'Test' not in event and event['Action'] in ('pass', 'fail', 'skip')]
+          assert terminals == ['pass']
+          print('Darwin native command observer: all53 named events passed once, package exited successfully')
+          PYCODE
       - name: Verify macOS Codex owner fixtures
         timeout-minutes: 8
         shell: bash

@@ -401,7 +401,21 @@ func TestCodexRotationHomePersistence(t *testing.T) {
 				codexPaneOwnPaths, procfdOpenVnodePaths, codexRotationFDTargets = oldOwn, oldNative, oldFDs
 				codexLsofLookPath, codexLsofOutput = oldLook, oldOutput
 			})
-			codexPaneOwnPaths = func(*Instance) ([]string, error) { return nil, errors.New("synthetic first snapshot unavailable") }
+			// The first complete observation is cold and has no exact historical
+			// binding. A Codex process appears before the later rotation probe;
+			// an initially live but unreadable process must not use this path.
+			codexPaneOwnPaths = func(*Instance) ([]string, error) { return nil, nil }
+			previousPIDs := codexPaneProcessPIDs
+			t.Cleanup(func() { codexPaneProcessPIDs = previousPIDs })
+			pidReads := 0
+			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				pidReads++
+				if pidReads == 1 {
+					return nil, nil
+				}
+				return []int{101}, nil
+			}
+			defer retainCodexReviewFiles(t, path)()
 			reads := 0
 			probe := func(pid int) ([]string, error) {
 				require.Equal(t, 101, pid)
@@ -428,6 +442,7 @@ func TestCodexRotationHomePersistence(t *testing.T) {
 			calls := string(after[len(before):])
 			require.Equal(t, 1, strings.Count(calls, "show-environment"), "the rotation path must be reached after reading the stale environment hint")
 			require.Equal(t, 1, reads)
+			require.Equal(t, 2, pidReads, "completed absence precedes the live environment-hint check")
 			want := newID
 			if foreign {
 				want = oldID
@@ -449,6 +464,79 @@ func TestCodexRotationHomePersistence(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, rows[0].CodexSessionID)
 			require.Equal(t, priorAccount, rows[0].Account)
+			assertCodexReviewPersistence(t, storage, f.inst, want, priorAccount)
+		})
+	}
+}
+
+// A live but unreadable first observation cannot be retried as a narrower
+// rotation observation, even if that later snapshot would name a valid rollout.
+func TestCodexRotationHomePersistenceIncompleteSnapshot(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		name := "selected"
+		if foreign {
+			name = "foreign"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, callsFile := statusPassFixture(t, 1)
+			f := newSharedDaemonFixture(t)
+			oldID, newID := uniqueSID(t), uniqueSID(t)
+			f.inst.CodexSessionID, f.inst.runtimeCodexHome = oldID, f.home
+			f.inst.CodexDetectedAt = time.Now().Add(-time.Hour)
+			priorDetected, priorAccount := f.inst.CodexDetectedAt, f.inst.Account
+			f.inst.SetTmuxSessionForTest(&tmux.Session{Name: "home-fixture", SocketName: "home"})
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "rotation"), []byte("CODEX_SESSION_ID="+newID+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(callsFile, nil, 0o600))
+			path := f.rollout(t, newID)
+			if foreign {
+				path = writeRollout(t, t.TempDir(), newID, f.inst.ProjectPath, "", "", time.Now())
+			}
+			defer retainCodexReviewFiles(t, path)()
+			stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 101}}, nil)
+			oldOwn, oldNative, oldFDs := codexPaneOwnPaths, procfdOpenVnodePaths, codexRotationFDTargets
+			oldLook, oldOutput := codexLsofLookPath, codexLsofOutput
+			t.Cleanup(func() {
+				codexPaneOwnPaths, procfdOpenVnodePaths, codexRotationFDTargets = oldOwn, oldNative, oldFDs
+				codexLsofLookPath, codexLsofOutput = oldLook, oldOutput
+			})
+			firstFailure := errors.New("synthetic first snapshot unavailable")
+			ownReads, fallbackReads := 0, 0
+			codexPaneOwnPaths = func(*Instance) ([]string, error) {
+				ownReads++
+				return nil, firstFailure
+			}
+			probe := func(pid int) ([]string, error) {
+				require.Equal(t, 101, pid)
+				fallbackReads++
+				return []string{path}, nil
+			}
+			procfdOpenVnodePaths, codexRotationFDTargets = probe, probe
+			codexLsofLookPath = func(string) (string, error) { return "/synthetic/lsof", nil }
+			codexLsofOutput = func(pid int) ([]byte, error) {
+				paths, err := probe(pid)
+				return codexLsofFixtureOutput(pid, paths), err
+			}
+			seedCodexClaims(t, f.inst, map[string]string{"home-fixture": oldID})
+			storage := newTestStorage(t)
+			require.NoError(t, storage.Save([]*Instance{f.inst}))
+			before, err := os.ReadFile(callsFile)
+			require.NoError(t, err)
+			f.inst.updateCodexSessionForPass(map[string]bool{}, true, nil, false)
+			after, err := os.ReadFile(callsFile)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "an incomplete first observation cannot read or publish a tmux hint")
+			require.Equal(t, 1, ownReads)
+			require.Zero(t, fallbackReads, "a later narrower FD scan must not erase the first refusal")
+			require.Equal(t, oldID, f.inst.CodexSessionID)
+			require.Equal(t, f.home, f.inst.runtimeCodexHome)
+			require.Equal(t, priorAccount, f.inst.Account)
+			require.Equal(t, priorDetected, f.inst.CodexDetectedAt)
+			codexOwnershipCache.Lock()
+			claim := codexOwnershipCache.bySocket["home"].claims.bySession["home-fixture"]
+			codexOwnershipCache.Unlock()
+			require.Equal(t, oldID, claim)
+			require.NoError(t, storage.Save([]*Instance{f.inst}))
+			assertCodexReviewPersistence(t, storage, f.inst, oldID, priorAccount)
 		})
 	}
 }

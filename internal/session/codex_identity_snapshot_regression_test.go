@@ -181,6 +181,10 @@ func TestCodexNativeFallbackKeepsObservedThread(t *testing.T) {
 			aPath, bPath := f.rollout(t, a), f.rollout(t, b)
 			f.inst.CodexSessionID = a
 			f.inst.runtimeCodexHome = f.home
+			defer retainCodexReviewFiles(t, aPath, bPath)()
+			priorAccount := f.inst.Account
+			storage := newTestStorage(t)
+			require.NoError(t, storage.Save([]*Instance{f.inst}))
 			oldNative, oldLook, oldOutput := procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput
 			t.Cleanup(func() { procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput = oldNative, oldLook, oldOutput })
 			procs := []codexPaneProcess{{pid: 101}}
@@ -218,17 +222,15 @@ func TestCodexNativeFallbackKeepsObservedThread(t *testing.T) {
 			}
 			id, missing, err := f.inst.queryCodexSessionFromHostNativeOrLsof()
 			require.Empty(t, missing)
-			if strings.HasPrefix(mode, "different_id") {
-				require.Error(t, err, "later compatibility evidence cannot erase the observed native identity")
-				require.ErrorIs(t, err, failure)
+			if strings.HasPrefix(mode, "different_id") || mode == "complete_empty_fallback" {
+				require.ErrorIs(t, err, failure, "later compatibility evidence cannot erase partial native evidence")
 				require.Empty(t, id)
+				require.Empty(t, f.inst.resolveCodexDetectionCandidate(id, err), "retained uncertainty cannot unlock disk recovery")
 			} else {
 				require.NoError(t, err)
 				want := b
 				if mode == "matching_id" {
 					want = a
-				} else if mode == "complete_empty_fallback" {
-					want = ""
 				}
 				require.Equal(t, want, id)
 			}
@@ -239,6 +241,7 @@ func TestCodexNativeFallbackKeepsObservedThread(t *testing.T) {
 			require.Equal(t, wantReads, reads, "one native and one compatibility scan, without retry")
 			require.Equal(t, a, f.inst.CodexSessionID)
 			require.Equal(t, f.home, f.inst.runtimeCodexHome)
+			assertCodexReviewPersistence(t, storage, f.inst, a, priorAccount)
 		})
 	}
 }

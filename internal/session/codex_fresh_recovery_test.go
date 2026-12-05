@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,9 +79,18 @@ func TestCodexRecoveryNeverLaunchesBlankOverRecordedHistory(t *testing.T) {
 	now := time.Now()
 	main := "01a14c0c-85c6-7310-b63a-3e450ab5c59a"
 	child := "01a15413-dbc2-7cd1-ba3b-7e3d425a8b0c"
-	writeRollout(t, home, main, cwd, "", "", now.Add(-365*24*time.Hour))
-	writeRolloutSource(t, home, child, cwd, "", `{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`"}}}`, "", now)
+	mainPath := writeRollout(t, home, main, cwd, "", "", now.Add(-365*24*time.Hour))
+	childPath := writeRolloutSource(t, home, child, cwd, "", `{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`"}}}`, "", now)
+	defer retainCodexReviewFiles(t, mainPath, childPath)()
 	inst := &Instance{ID: "recovery", Tool: "codex", Command: "codex", ProjectPath: cwd, LastStartedAt: now.Add(-time.Hour)}
+	failure := errors.New("synthetic incomplete recovery observation")
+	stubCodexPaneOpenPaths(t, nil, failure)
+	stubCodexPaneProcessPIDs(t, nil, failure)
+	require.ErrorIs(t, inst.guardCodexRecovery(true), failure)
+	require.Empty(t, inst.CodexSessionID)
+	reviewAssertCodexReopen(t, inst, "")
+	// Only independently confirmed absence admits the configured-home scan.
+	noPaneProcess(t)
 	require.ErrorContains(t, inst.guardCodexRecovery(true), "without an exact main conversation ID")
 	require.Empty(t, inst.CodexSessionID)
 	WriteHookSessionAnchor(inst.ID, main)
@@ -126,16 +136,28 @@ func TestCodexRecoveryExplicitFreshRestartRemainsAvailable(t *testing.T) {
 	t.Setenv("CODEX_HOME", home)
 	cwd := t.TempDir()
 	main := "01a14c0c-85c6-7310-b63a-3e450ab5c59a"
-	writeRollout(t, home, main, cwd, "", "", time.Now())
+	mainPath := writeRollout(t, home, main, cwd, "", "", time.Now())
+	defer retainCodexReviewFiles(t, mainPath)()
 	inst := &Instance{ID: "deliberate-fresh", Tool: "codex", Command: "codex", ProjectPath: cwd, CodexSessionID: main}
 	WriteHookSessionAnchor(inst.ID, main)
 	inst.clearSessionBindingForFreshStart()
 	require.Empty(t, ReadHookSessionAnchor(inst.ID))
 	require.Empty(t, inst.CodexSessionID)
+	failure := errors.New("synthetic incomplete fresh-restart observation")
+	stubCodexPaneOpenPaths(t, nil, failure)
+	stubCodexPaneProcessPIDs(t, nil, failure)
+	require.ErrorIs(t, inst.guardCodexRecovery(false), failure)
+	reviewAssertCodexReopen(t, inst, "")
+	noPaneProcess(t)
 	require.ErrorContains(t, inst.guardCodexRecovery(false), "without an exact main conversation ID")
+	// The deliberate fresh-start flag, not missing observation, authorizes this bypass.
+	stubCodexPaneOpenPaths(t, nil, failure)
+	stubCodexPaneProcessPIDs(t, nil, failure)
 	inst.codexFreshStart = true
 	require.NoError(t, inst.guardCodexRecovery(false))
 	require.Empty(t, inst.CodexSessionID)
+	require.Empty(t, ReadHookSessionAnchor(inst.ID))
+	reviewAssertCodexReopen(t, inst, "")
 }
 
 func TestFreshCodexSwitchChecksTheLiveSourceHome(t *testing.T) {

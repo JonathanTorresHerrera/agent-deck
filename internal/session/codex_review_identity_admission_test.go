@@ -349,7 +349,10 @@ func TestCodexFreshSwitchPreservesHomeConflict(t *testing.T) {
 			t.Cleanup(func() { nativeSwitchRunning, nativeSwitchStop = priorRunning, priorStop })
 			stops := 0
 			nativeSwitchRunning = func(*Instance) bool { return true }
-			nativeSwitchStop = func(*Instance) error { stops++; return nil }
+			nativeSwitchStop = func(*Instance) error {
+				stops++
+				return nil
+			}
 			originalAccount := f.inst.Account
 			storage := newTestStorage(t)
 			require.NoError(t, storage.Save([]*Instance{f.inst}))
@@ -443,7 +446,9 @@ func TestCodexStoppedSessionDiscoveryAdapter(t *testing.T) {
 			path := f.rollout(t, id)
 			defer retainCodexReviewFiles(t, path)()
 			oldPresence, oldOwn, oldProcesses, oldPIDs := codexTmuxSessionPresence, codexPaneOwnPaths, codexPaneProcesses, codexPaneProcessPIDs
-			t.Cleanup(func() { codexTmuxSessionPresence, codexPaneOwnPaths, codexPaneProcesses, codexPaneProcessPIDs = oldPresence, oldOwn, oldProcesses, oldPIDs })
+			t.Cleanup(func() {
+				codexTmuxSessionPresence, codexPaneOwnPaths, codexPaneProcesses, codexPaneProcessPIDs = oldPresence, oldOwn, oldProcesses, oldPIDs
+			})
 			failure := errors.New("synthetic tmux " + mode)
 			reads := 0
 			codexTmuxSessionPresence = func(*tmux.Session) (bool, error) {
