@@ -478,7 +478,9 @@ func executeNativeCodexSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPr
 	}
 	if preview.TargetAccount != inst.Account {
 		setSwitchStep(opts, "resolve_session_id")
+		priorRuntimeCodexHome := inst.runtimeCodexHome
 		if err := reconcileCodexSwitchBinding(inst, opts.Storage); err != nil {
+			inst.runtimeCodexHome = priorRuntimeCodexHome
 			return nil, fmt.Errorf("resolve Codex session ID: %w", err)
 		}
 		inst.runtimeCodexHome = inst.getCodexHomeDir()

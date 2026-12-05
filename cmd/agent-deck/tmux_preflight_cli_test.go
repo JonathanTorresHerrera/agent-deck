@@ -108,6 +108,9 @@ func TestSparsePathPreflightHonorsParsedCommandBehavior(t *testing.T) {
 				env = append(env, entry)
 			}
 			cmd.Env = append(env,
+				// Preserve this helper's HOME/XDG sandbox and skip fixture builds:
+				// its deliberately empty PATH must reach the CLI preflight itself.
+				"AGENT_DECK_TASK6_HELPER_PROCESS=1",
 				"AGENTDECK_TMUX_PREFLIGHT_HELPER=1",
 				"AGENTDECK_TMUX_FALLBACK_DIR="+fallbackDir,
 				"AGENTDECK_SUPPRESS_TMUX_WARNING=1",

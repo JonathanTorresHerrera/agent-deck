@@ -24,7 +24,10 @@ import (
 //   - daemon: Codex's shared app-server. Its environment names whichever TUI
 //     started it and says nothing about the thread. Only the session store
 //     can: the event goes to the one session bound to the thread, or nowhere.
-//   - unknown: the parent could not be read or is not Codex. The store
+//   - unconfirmed: a Codex-like executable has an unsupported name, or PS
+//     evidence is incomplete. It may be a daemon, so it requires a stored
+//     binding, without env fallback.
+//   - unknown: a non-PS parent observation failed or the parent is not Codex. The store
 //     decides when it can; otherwise the event keeps its old destination
 //     without evidence, so it can bootstrap an unbound session but never move
 //     a bound one.
@@ -38,6 +41,7 @@ const (
 	codexNotifyFromUnknown codexNotifySource = iota
 	codexNotifyFromPane
 	codexNotifyFromDaemon
+	codexNotifyFromUnconfirmed
 )
 
 func (s codexNotifySource) String() string {
@@ -46,6 +50,8 @@ func (s codexNotifySource) String() string {
 		return "pane"
 	case codexNotifyFromDaemon:
 		return "daemon"
+	case codexNotifyFromUnconfirmed:
+		return "unconfirmed"
 	default:
 		return "unknown"
 	}
@@ -63,25 +69,39 @@ var codexNotifyProcs = struct {
 var codexNotifySourceOf = classifyCodexNotifySource
 
 // classifyCodexNotifySource walks up from the notify's parent through
-// wrappers such as env or sh to the first Codex process. A read error, a
-// non-Codex parent or a chain longer than a few wrappers is unknown.
+// wrappers such as env or sh to the first Codex process. Incomplete PS
+// observations are unconfirmed; other read errors, a non-Codex parent or
+// a chain longer than a few wrappers are unknown.
 func classifyCodexNotifySource() codexNotifySource {
 	pid := codexNotifyProcs.parent()
 	for hop := 0; hop < 4 && pid > 1; hop++ {
 		argv, err := codexNotifyProcs.argv(pid)
+		if errors.Is(err, session.ErrCodexPSArgvUncertain) {
+			return codexNotifyFromUnconfirmed
+		}
 		if err != nil || len(argv) == 0 {
 			return codexNotifyFromUnknown
 		}
+		daemon, uncertain := session.CodexAppServerArgvKind(argv)
 		switch {
-		case isCodexAppServerArgv(argv):
+		case uncertain:
+			return codexNotifyFromUnconfirmed
+		case daemon:
 			return codexNotifyFromDaemon
 		case isCodexArgv(argv):
 			return codexNotifyFromPane
+		case strings.Contains(strings.ToLower(filepath.Base(argv[0])), "codex"):
+			// A renamed native executable may run the shared daemon. This
+			// substring only withholds trust; it never proves pane ownership.
+			return codexNotifyFromUnconfirmed
 		case !isNotifyWrapperArgv(argv):
 			return codexNotifyFromUnknown
 		}
 		next, err := codexNotifyProcs.ppid(pid)
 		if err != nil {
+			if errors.Is(err, session.ErrCodexPSArgvUncertain) {
+				return codexNotifyFromUnconfirmed
+			}
 			return codexNotifyFromUnknown
 		}
 		pid = next
@@ -90,41 +110,18 @@ func classifyCodexNotifySource() codexNotifySource {
 }
 
 // isCodexArgv reports whether the process is the Codex executable itself.
-// Only argv[0] counts: the process that spawns notify is the native Codex
-// binary, and an interpreter running a script whose name mentions codex
+// Only the supported native names at argv[0] count, matching the daemon
+// classifier. An interpreter running a script whose name mentions codex
 // (`python3 codex_bridge.py`) is a wrapper of unknown provenance, not a pane.
 func isCodexArgv(argv []string) bool {
-	return len(argv) > 0 && strings.Contains(strings.ToLower(filepath.Base(argv[0])), "codex")
+	return session.IsCodexNativeArgv(argv)
 }
 
-// isCodexAppServerArgv reports whether argv is Codex's app-server, the
-// process that serves every TUI of one CODEX_HOME: `codex app-server ...`,
-// a binary from the managed app-server-daemon package, or a process started
-// with --managed-daemon. Any one marker is enough; a daemon that carried none
-// would read as a pane, so they are deliberately redundant. Unlike the pane
-// test, Codex may also sit second, behind a launcher such as node: reading a
-// process as the daemon only ever withholds trust from its environment, so
-// erring this way fails closed.
+// isCodexAppServerArgv reports whether argv is Codex's app-server
+// (session.IsCodexAppServerArgv). The pane probes use the same test, so the
+// notify writer and the readers agree on which process is the daemon.
 func isCodexAppServerArgv(argv []string) bool {
-	k := -1
-	for i := 0; i < len(argv) && i < 2; i++ {
-		if strings.Contains(strings.ToLower(filepath.Base(argv[i])), "codex") {
-			k = i
-			break
-		}
-	}
-	if k < 0 {
-		return false
-	}
-	if strings.Contains(filepath.ToSlash(argv[k]), "/app-server-daemon/") {
-		return true
-	}
-	for _, arg := range argv[k+1:] {
-		if arg == "app-server" || arg == "--managed-daemon" || strings.HasPrefix(arg, "--managed-daemon=") {
-			return true
-		}
-	}
-	return false
+	return session.IsCodexAppServerArgv(argv)
 }
 
 // isNotifyWrapperArgv reports whether argv is a program that may sit between
@@ -137,7 +134,7 @@ func isNotifyWrapperArgv(argv []string) bool {
 	return false
 }
 
-// processArgv reads a process's argv: /proc on Linux, ps elsewhere.
+// processArgv reads /proc argv when available; unsupported PS fallback is uncertain.
 func processArgv(pid int) ([]string, error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
 		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
@@ -148,35 +145,44 @@ func processArgv(pid int) ([]string, error) {
 	} else if _, statErr := os.Stat("/proc/self/cmdline"); statErr == nil {
 		return nil, err
 	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	comm, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
-	if err != nil {
-		return nil, err
-	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	args, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
-	if err != nil {
-		return nil, err
-	}
-	return argvFromPS(string(comm), string(args)), nil
+	return codexNotifyPSFallback(func(field string) ([]byte, error) {
+		// #nosec G204 -- fixed ps command, integer PID, and the two fields below.
+		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", field).Output()
+	})
 }
 
-// argvFromPS rebuilds argv from ps output. ps joins arguments with spaces, so
-// the executable is taken whole from comm (a full path on macOS, spaces
-// included, as in "/Users/First Last/.codex/...") and only the remainder of
-// args is split.
+// codexNotifyPSFallback is the production fallback admission boundary.
+// The field reader is a synthetic seam, never an independent source of authority.
+func codexNotifyPSFallback(_ func(string) ([]byte, error)) ([]string, error) {
+	// Unsupported PS observations must reach binding-only routing, never the
+	// pane or unknown paths that can trust an inherited environment.
+	return nil, session.ErrCodexPSArgvUncertain
+}
+
+// codexNotifyReadPS is a synthetic layout reader, not production admission.
+// A failed PS observation is not a complete unrelated-process observation.
+// Keep that distinction through classification so inherited environment IDs
+// cannot bypass the stored-owner requirement when either read fails.
+func codexNotifyReadPS(read func(string) ([]byte, error)) ([]string, error) {
+	comm, err := read("comm=")
+	if err != nil {
+		return nil, errors.Join(session.ErrCodexPSArgvUncertain, err)
+	}
+	args, err := read("args=")
+	if err != nil {
+		return nil, errors.Join(session.ErrCodexPSArgvUncertain, err)
+	}
+	return codexNotifyArgvFromPS(string(comm), string(args))
+}
+
+// Preserve ps provenance before the general parent classifier sees the argv.
+func codexNotifyArgvFromPS(comm, args string) ([]string, error) {
+	return session.CodexArgvFromPS(comm, args)
+}
+
+// argvFromPS rebuilds argv from ps output (session.ArgvFromPS).
 func argvFromPS(comm, args string) []string {
-	comm, args = strings.TrimSpace(comm), strings.TrimSpace(args)
-	if comm == "" {
-		return strings.Fields(args)
-	}
-	rest := args
-	if strings.HasPrefix(args, comm) {
-		rest = args[len(comm):]
-	} else if fields := strings.Fields(args); len(fields) > 0 {
-		rest = strings.Join(fields[1:], " ")
-	}
-	return append([]string{comm}, strings.Fields(rest)...)
+	return session.ArgvFromPS(comm, args)
 }
 
 // processParentPID reads a process's parent pid: /proc/<pid>/stat on Linux
@@ -194,12 +200,23 @@ func processParentPID(pid int) (int, error) {
 		}
 		return strconv.Atoi(fields[1])
 	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "ppid=").Output()
+	return codexNotifyParentFromPS(func() ([]byte, error) {
+		// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
+		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "ppid=").Output()
+	})
+}
+
+// A failed parent observation must retain PS provenance just like argv reads.
+func codexNotifyParentFromPS(read func() ([]byte, error)) (int, error) {
+	out, err := read()
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(session.ErrCodexPSArgvUncertain, err)
 	}
-	return strconv.Atoi(strings.TrimSpace(string(out)))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || pid <= 0 {
+		return 0, errors.Join(session.ErrCodexPSArgvUncertain, err)
+	}
+	return pid, nil
 }
 
 // codexThreadLookup reads which sessions the stores bind a thread to. Test
@@ -241,6 +258,11 @@ func routeCodexNotify(envID, threadID string, threadFromPayload bool, cwd string
 			return codexNotifyRoute{reason: "daemon_event_without_thread"}
 		}
 		return routeCodexNotifyByBinding(envID, threadID, cwd, false)
+	case codexNotifyFromUnconfirmed:
+		if !threadFromPayload || threadID == "" {
+			return codexNotifyRoute{reason: "unconfirmed_event_without_thread"}
+		}
+		return routeCodexNotifyByBinding(envID, threadID, cwd, false)
 	default:
 		if !threadFromPayload || threadID == "" {
 			return codexNotifyRoute{instanceID: envID}
@@ -267,6 +289,10 @@ func routeCodexNotifyByBinding(envID, threadID, cwd string, envFallback bool) co
 	}
 	switch len(lookup.Owners) {
 	case 1:
+		// An unreadable profile may contain a second owner of this thread.
+		if lookup.Incomplete {
+			return codexNotifyRoute{reason: "session_store_incomplete"}
+		}
 		owner := lookup.Owners[0]
 		// A thread's cwd is the directory its session started it in. One
 		// outside every path the bound session owns means the binding itself

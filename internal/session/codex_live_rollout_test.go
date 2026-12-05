@@ -48,10 +48,12 @@ func writeRolloutSource(t *testing.T, home, id, cwd, parent, src, extra string, 
 	return path
 }
 
-// noPaneProcess stubs the pane process probe: these instances have no pane.
+// noPaneProcess models an unavailable descriptor scan plus an independently
+// verified empty process list. It does not model unknown process discovery.
 func noPaneProcess(t *testing.T) {
 	t.Helper()
 	stubCodexPaneOpenPaths(t, nil, errors.New("no pane"))
+	stubCodexPaneProcessPIDs(t, nil, nil)
 }
 
 // TestCodexLiveRolloutMacappReceiptCase reproduces the Mac app receipt:

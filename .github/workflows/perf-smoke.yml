@@ -54,13 +54,17 @@ jobs:
           go-version-file: go.mod
 
       - name: Run TestPerf_ suite
+        timeout-minutes: 20
+        shell: bash
         env:
           PERF_BUDGET_MULTIPLIER: '2.0'
         # ./... so any TestPerf_* added in any package is exercised — the
         # path filter triggers on **/*_perf_test.go and the mandate covers
         # the whole module, so the test invocation must match.
+        # Run one package binary at a time so budget samples do not compete
+        # with other packages. Explicit bash propagates failures through tee.
         run: |
-          go test -run '^TestPerf_' -race -v -count=1 -timeout 120s \
+          go test -p 1 -run '^TestPerf_' -race -v -count=1 -timeout 120s \
             ./... \
             | tee perf-medians.txt
 
@@ -86,6 +90,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run benchmarks
+        timeout-minutes: 10
         run: |
           go test -run '^$' -bench '^Benchmark' -benchmem -benchtime=1x -count=3 -timeout 5m \
             ./cmd/agent-deck/... ./internal/tmux/... \
@@ -107,6 +112,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install isolated tmux dependency
+        timeout-minutes: 5
         run: apt-get update && apt-get install -y tmux
       - name: Run headless runtime health budgets
+        timeout-minutes: 10
         run: go test -tags runtimehealthperf ./internal/ui -run '^TestPerf_RuntimeHealth' -count=1 -v -timeout 120s

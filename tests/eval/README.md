@@ -59,6 +59,37 @@ GOTOOLCHAIN=go1.26.10 go test -tags eval_smoke -v \
 across all CI workflows (bumped from 1.24.0 in #1054 to close stdlib CVEs
 and unblock dependabot bumps that require Go 1.25+).
 
+Both Eval CI steps build one CLI from their exact checkout before either
+`go test` command starts. Build, executable permissions and digest preparation
+share a 180-second process-group deadline. The smoke job remains six minutes;
+the release Eval step remains ten minutes inside the 90-minute release job,
+with the original six-minute timeout on each full-tier `go test` command.
+The release preparation also resolves and validates its checkout commit inside
+that same deadline: a manual dispatch can check out a tag different from
+`GITHUB_SHA`. The workflow owns its newly created private directory and removes
+it on exit.
+Each package admits that job's supplied regular executable without following
+symlinks, checking ownership, bounded size and expected SHA256. Invalid supplied
+fixtures fail without rebuilding. Package cleanup never removes the shared path.
+
+Without a supplied fixture, direct invocations retain the package-private build
+fallback and its cleanup. That fallback is **not** independent of `cmd/go`'s outer
+watchdog: Go 1.26.10 starts a four-minute watchdog for `-timeout 3m` before
+`TestMain`. Only moving CI preparation outside the test process preserves the
+full three-minute test budget. Test selections, assertions and timeout arguments
+are unchanged; this is fixture preparation, not native acceptance.
+
+The workflow emits one closed `eval_shared_fixture_preparation_v1` receipt with
+the actual build phase's elapsed time (whole-second resolution), limit, digest
+and checkout commit. Each package retains its `eval_fixture_preparation_v1`
+receipt; with the shared fixture this measures admission, not compilation.
+The exact CI checkout binds the source, and the workflow digest binds the binary
+admitted by each package. Receipts contain no paths, arguments, environment or subprocess output;
+build failures keep their existing error diagnostics and fail before tests. A
+separate elapsed summary is emitted when the test phase returns. The prior package
+timeout does not prove compilation was its cause; fresh receipts provide the
+missing timing evidence.
+
 ## Writing a new eval case
 
 The mental model: you are writing the test a user would run if they

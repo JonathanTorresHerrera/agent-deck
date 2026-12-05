@@ -504,14 +504,21 @@ while True:
 	terminal.Close()
 	lastFrame = receipt("alive-after-blackhole")
 	// Matched measurements use the same OpenSSH configuration, proxy, remote
-	// tmux pane and receiver. A 50ms p95 delta guards a new polling delay;
-	// absolute bounds remain deliberately loose for a shared test runner.
-	measure := func(label string) []time.Duration {
+	// tmux pane and receiver. ABBA blocks balance connection lifecycles and
+	// measurement order; equal-width unique frames keep the payloads comparable.
+	// Retain all 30 samples per variant and the original p95/max limits.
+	measure := func(directBlock bool, firstIndex int) []time.Duration {
 		t.Helper()
+		directSSH = directBlock
+		defer func() { directSSH = false }()
+		label := "deck"
+		if directBlock {
+			label = "direct"
+		}
 		terminal, _, snapshot, done = attach()
-		samples := make([]time.Duration, 0, 30)
-		for index := 0; index < 30; index++ {
-			frame := fmt.Sprintf("latency-%s-%02d", label, index)
+		samples := make([]time.Duration, 0, nativeSSHLatencyBlockSamples)
+		for offset := 0; offset < nativeSSHLatencyBlockSamples; offset++ {
+			frame := nativeSSHLatencyFrame(directBlock, firstIndex+offset)
 			start := time.Now()
 			writeInput(terminal, frame+"\r")
 			waitFor("latency receipt", func() bool { return strings.Contains(snapshot(), receipt(frame)) })
@@ -528,14 +535,29 @@ while True:
 			t.Fatal("latency detach hung")
 		}
 		terminal.Close()
-		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-		t.Logf("latency %s sorted=%v median=%v p95=%v max=%v", label, samples, samples[15], samples[28], samples[29])
 		return samples
 	}
-	directSSH = true
-	direct := measure("direct")
-	directSSH = false
-	deck := measure("deck")
+	direct := make([]time.Duration, 0, 30)
+	deck := make([]time.Duration, 0, 30)
+	for _, directBlock := range nativeSSHLatencyPlan() {
+		if directBlock {
+			direct = append(direct, measure(true, len(direct))...)
+		} else {
+			deck = append(deck, measure(false, len(deck))...)
+		}
+	}
+	summarize := func(label string, samples []time.Duration) {
+		t.Helper()
+		if len(samples) != 30 {
+			t.Fatalf("%s latency samples=%d want30", label, len(samples))
+		}
+		// Retain the 30 chronological durations before sorting erases their order.
+		t.Logf("native-ssh-latency-order variant=%s samples=%v", label, samples)
+		sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+		t.Logf("latency %s sorted=%v median=%v p95=%v max=%v", label, samples, samples[15], samples[28], samples[29])
+	}
+	summarize("direct", direct)
+	summarize("deck", deck)
 	if deck[28] > direct[28]+50*time.Millisecond {
 		t.Errorf("Agent Deck p95=%v exceeds directSSH=%v plus50ms", deck[28], direct[28])
 	}
@@ -616,4 +638,60 @@ while True:
 		t.Errorf("final session identity changed: %s != %s", got, identity)
 	}
 
+}
+
+const nativeSSHLatencyBlockSamples = 15
+
+// True selects direct SSH. Each block has its own attach/readiness/detach cycle.
+func nativeSSHLatencyPlan() [4]bool {
+	return [4]bool{true, false, false, true}
+}
+
+func nativeSSHLatencyFrame(direct bool, index int) string {
+	variant := "deck__"
+	if direct {
+		variant = "direct"
+	}
+	return fmt.Sprintf("latency-%s-%02d", variant, index)
+}
+
+func TestNativeSSHLatencyPlan(t *testing.T) {
+	if got, want := nativeSSHLatencyPlan(), [4]bool{true, false, false, true}; got != want {
+		t.Fatalf("latency block order=%v want%v", got, want)
+	}
+	if nativeSSHLatencyBlockSamples != 15 {
+		t.Fatalf("latency block samples=%d want15", nativeSSHLatencyBlockSamples)
+	}
+	blocks := map[bool]int{}
+	samples := map[bool]int{}
+	for _, direct := range nativeSSHLatencyPlan() {
+		blocks[direct]++
+		samples[direct] += nativeSSHLatencyBlockSamples
+	}
+	for _, direct := range []bool{true, false} {
+		if blocks[direct] != 2 || samples[direct] != 30 {
+			t.Errorf("direct=%t blocks=%d samples=%d want2/30", direct, blocks[direct], samples[direct])
+		}
+	}
+}
+
+func TestNativeSSHLatencyFrames(t *testing.T) {
+	seen := map[string]bool{}
+	indexes := map[bool]int{}
+	for _, direct := range nativeSSHLatencyPlan() {
+		for offset := 0; offset < nativeSSHLatencyBlockSamples; offset++ {
+			frame := nativeSSHLatencyFrame(direct, indexes[direct])
+			indexes[direct]++
+			if len(frame+"\r") != 18 || strings.ContainsAny(frame, "\r\n") {
+				t.Fatalf("latency frame must be 18 bytes including only the appended CR: %q", frame)
+			}
+			if seen[frame] {
+				t.Fatalf("latency frame reused across blocks: %q", frame)
+			}
+			seen[frame] = true
+		}
+	}
+	if len(seen) != 60 || indexes[true] != 30 || indexes[false] != 30 {
+		t.Fatalf("latency frames=%d direct=%d deck=%d want60/30/30", len(seen), indexes[true], indexes[false])
+	}
 }

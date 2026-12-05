@@ -16,7 +16,13 @@ func codexHasMainHistory(inst *Instance) (bool, error) {
 	}
 	// A process-owned rollout can prove the active source home differs from
 	// the configured/default seat. Never prove freshness in the observer's home.
-	sourceHome := inst.ResolvedCodexHome()
+	sourceHome, _, err := codexObservedProcessHome(inst)
+	if err != nil {
+		return false, err
+	}
+	if sourceHome == "" {
+		sourceHome = inst.getCodexHomeDir()
+	}
 	for _, dir := range []string{"sessions", "archived_sessions"} {
 		root := filepath.Join(sourceHome, dir)
 		found := false

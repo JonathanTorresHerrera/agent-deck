@@ -340,6 +340,12 @@ func (w *widthRun) capture(step string) {
 			return !strings.Contains(pane, "⟳ Reloading..."), nil
 		}, 5*time.Second)
 	}
+	w.recordFrame(step, raw)
+}
+
+// recordFrame keeps the observed bytes when a caller has already admitted a
+// particular pane. It must not recapture or wait for a different frame.
+func (w *widthRun) recordFrame(step, raw string) {
 	w.frames = append(w.frames, frameCapture{
 		step:  step,
 		width: w.spec.name,

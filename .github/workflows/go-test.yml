@@ -133,6 +133,79 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check edited regression formatting
+        if: matrix.shard.name == 'rest'
+        timeout-minutes: 1
+        run: |
+          unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/capture.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
+            tests/eval/harness/runbounded.go tests/eval/harness/runbounded_test.go \
+            tests/eval/harness/prepare.go tests/eval/harness/prepare_test.go tests/eval/session/select_flag_test.go \
+            internal/nativeprovider/proxy_linux.go internal/nativeprovider/proxy_linux_test.go \
+            internal/nativeprovider/testdata/native-app-answer-proxy/main.go \
+            internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
+            internal/nativeprovider/testdata/native-chain-proxy/main.go \
+            internal/nativeprovider/testdata/native-chain-proxy/main_test.go \
+            internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
+            internal/session/codex_live_rollout.go \
+            internal/session/codex_live_thread_test.go \
+            internal/session/codex_fresh_recovery_test.go \
+            internal/session/codex_identity_snapshot_regression_test.go \
+            internal/session/codex_recovery.go internal/session/codex_subagent_gate.go \
+            internal/procfd/command.go internal/procfd/command_darwin.go \
+            internal/procfd/command_darwin_test.go internal/procfd/command_other.go \
+            internal/procfd/command_other_test.go internal/procfd/command_test.go \
+            internal/session/codex_ps_fallback_admission_test.go \
+            internal/session/codex_review_identity_admission_test.go \
+            internal/session/instance_identity_review_regression_test.go \
+            internal/session/claude_response_open_handle_test.go \
+            internal/session/codex_status_home_test.go \
+            internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
+            internal/session/codex_host_probe_evidence_test.go \
+            internal/session/codex_process_edge_probe_test.go internal/session/claude_response_alias_peer_test.go \
+            internal/session/codex_probe_completeness_test.go internal/session/codex_proc_fd_completeness_test.go \
+            internal/session/codex_native_probe_completeness_test.go internal/session/codex_docker_zombie_probe_test.go \
+            internal/session/codex_switch_bound_shared_test.go internal/session/codex_title_thread_rebind_test.go \
+            internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
+            internal/session/codex_switch_identity_test.go \
+            internal/session/codex_switch_home_alias_test.go \
+            internal/session/codex_switch_observation_consistency_test.go \
+            internal/session/codex_identity_snapshot_test.go \
+            internal/session/account_switch_test.go internal/session/harness_switch_failure_test.go \
+            internal/session/codex_status_pass_regression_test.go internal/session/claude_response_peer_recovery_test.go \
+            internal/session/claude_response_moved_project_test.go \
+            internal/session/harness_switch.go internal/session/codex_switch_reconcile_home_test.go \
+            internal/session/codex_switch_own_home_test.go \
+            internal/session/codex_live_rollout_test.go \
+            internal/session/instance.go internal/session/codex_docker_daemon_probe_test.go \
+            internal/session/codex_docker_owner_probe_test.go \
+            internal/session/codex_docker_rollout.go internal/session/codex_docker_rollout_metadata_test.go \
+            internal/session/patch53_codex_probe_test.go \
+            internal/tmux/discover_all_sessions_test.go \
+            internal/ui/runtime_health_perf_test.go \
+            cmd/agent-deck/codex_fresh_composer_send_test.go \
+            cmd/agent-deck/codex_notify_route.go cmd/agent-deck/codex_notify_route_test.go \
+            cmd/agent-deck/codex_notify_ps_fallback_test.go \
+            cmd/agent-deck/codex_notify_parent_ps_test.go \
+            cmd/agent-deck/testmain_test.go cmd/agent-deck/testdata/codex-owner/main.go \
+            cmd/agent-deck/tmux_preflight_cli_test.go \
+            cmd/agent-deck/issue2394_codex_foreign_identity_test.go \
+            cmd/agent-deck/issue2396_2400_codex_launch_identity_test.go \
+            internal/session/codex_subagent_gate_test.go internal/session/codex_exclusion_cache_test.go \
+            internal/session/instance_test.go cmd/agent-deck/native_attach_test.go \
+            tools/funccheck/completion.go tools/funccheck/completion_pane_test.go)"
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "$unformatted"
+            # Fixed changed paths only; cap each diagnostic at 160 lines.
+            while IFS= read -r file; do
+              case "$file" in
+                internal/session/codex_ps_fallback_admission_test.go|internal/session/codex_review_identity_admission_test.go|internal/session/instance_identity_review_regression_test.go|internal/session/claude_response_open_handle_test.go|cmd/agent-deck/codex_notify_ps_fallback_test.go|cmd/agent-deck/codex_notify_parent_ps_test.go|internal/session/codex_identity_snapshot_regression_test.go|internal/session/codex_recovery.go|internal/session/codex_subagent_gate.go|internal/session/codex_docker_rollout.go|internal/session/codex_docker_rollout_metadata_test.go)
+                  gofmt -d "$file" | sed -n '1,160p'
+                  ;;
+              esac
+            done <<< "$unformatted"
+            exit 1
+          fi
+
       - name: Build reviewed CLI artifact
         if: matrix.shard.name == 'cmd-a'
         run: |
@@ -165,6 +238,8 @@ jobs:
         run: |
           if [ "${{ matrix.shard.packages }}" = "REST" ]; then
             pkgs=$(go list ./... | grep -vE '/cmd/|/internal/session|/internal/ui|/internal/web|/tests/' | tr '\n' ' ')
+            # Go's ./... excludes testdata; include both native proxy regression packages.
+            pkgs="$pkgs ./internal/nativeprovider/testdata/native-chain-proxy ./internal/nativeprovider/testdata/native-app-answer-proxy"
           elif [ "${{ matrix.shard.packages }}" = "PROOF" ]; then
             pkgs="PROOF"
           else
@@ -298,6 +373,80 @@ jobs:
       - name: Require real native SSH execution
         timeout-minutes: 20
         run: bash scripts/ci-native-ssh.sh
+      - name: Verify Darwin native command observer
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPS_DARWIN_COMMAND_LOG="$RUNNER_TEMP/native-command-observer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+          test ! -e "$OPS_DARWIN_COMMAND_LOG"
+          go test -mod=readonly -count=1 -p=1 -timeout=90s -json \
+            -run '^(TestDarwinProcArgsParser|TestDarwinProcArgsAlignment|TestDarwinProcArgsMalformed|TestNativeCommandImageCorrelation|TestProcessCommandRejectsInvalidPIDs|TestDarwinCommandBoundedSysctl|TestDarwinCommandLibcSmoke)$' \
+            ./internal/procfd | tee "$OPS_DARWIN_COMMAND_LOG"
+          python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          package = 'github.com/asheshgoplani/agent-deck/internal/procfd'
+          tables = {
+              'TestDarwinProcArgsParser': ['native', 'spaces_and_quotes', 'empty_interior', 'empty_final', 'tabs_and_newlines', 'node', 'relative_image', 'bare_image'],
+              'TestDarwinProcArgsAlignment': ['residue_' + str(n) for n in range(8)],
+              'TestDarwinProcArgsMalformed': ['short_header', 'zero_count', 'negative_count', 'excessive_count', 'empty_image', 'unterminated_image', 'missing_argv', 'missing_argument', 'unterminated_argument', 'oversize', 'bad_alignment_padding', 'truncated_alignment', 'empty_first_then_command', 'empty_first_then_environment'],
+              'TestNativeCommandImageCorrelation': ['stable', 'space_path', 'relative_embedded', 'embedded_not_authority', 'initial_error', 'initial_empty', 'relative', 'changed', 'final_error', 'deleted', 'argument_error', 'argument_invalid'],
+              'TestProcessCommandRejectsInvalidPIDs': [],
+              'TestDarwinCommandBoundedSysctl': ['complete', 'size_error', 'zero', 'short_size', 'oversize', 'read_error', 'expanded', 'short_read'],
+              'TestDarwinCommandLibcSmoke': [],
+          }
+          expected = {root for root in tables}
+          expected.update(root + '/' + child for root, children in tables.items() for child in children)
+          assert len(expected) == 57
+          events = [json.loads(line) for line in Path(os.environ['OPS_DARWIN_COMMAND_LOG']).read_text().splitlines()]
+          assert events and not any(event.get('Action') in ('fail', 'skip', 'build-fail') for event in events)
+          assert all(event.get('Package') == package for event in events if 'Test' in event)
+          assert {event['Test'] for event in events if 'Test' in event} == expected
+          for name in expected:
+              actions = [event['Action'] for event in events if event.get('Test') == name and event['Action'] != 'output']
+              assert actions == ['run', 'pass']
+          terminals = [event['Action'] for event in events if event.get('Package') == package and 'Test' not in event and event['Action'] in ('pass', 'fail', 'skip')]
+          assert terminals == ['pass']
+          print('Darwin native command observer: all57 named events passed once, package exited successfully')
+          PYCODE
+      - name: Verify macOS Codex owner fixtures
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export OPS_CODEX_OWNER_FIXTURE_LOG="$RUNNER_TEMP/codex-owner-fixtures-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.jsonl"
+          test ! -e "$OPS_CODEX_OWNER_FIXTURE_LOG"
+          go test -mod=readonly -count=1 -p=1 -timeout=120s -json \
+            -run '^(TestCodexAcceptanceGuardAcceptsFreshComposerThread|TestCodexShellNamedFixtureDoesNotOwnWriterLock|TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity|TestIssue2396_FirstTurnOutputIsBoundToItsConversation|TestIssue2400_ArchiveKeepsLiveCodexIdentity)$' \
+            ./cmd/agent-deck | tee "$OPS_CODEX_OWNER_FIXTURE_LOG"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          package = 'github.com/asheshgoplani/agent-deck/cmd/agent-deck'
+          expected = {
+              'TestCodexAcceptanceGuardAcceptsFreshComposerThread',
+              'TestCodexShellNamedFixtureDoesNotOwnWriterLock',
+              'TestCodexShellNamedFixtureDoesNotOwnWriterLock/ordinary',
+              "TestCodexShellNamedFixtureDoesNotOwnWriterLock/space_and_'_quote",
+              'TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity',
+              'TestIssue2396_FirstTurnOutputIsBoundToItsConversation',
+              'TestIssue2400_ArchiveKeepsLiveCodexIdentity',
+          }
+          events = [json.loads(line) for line in Path(os.environ['OPS_CODEX_OWNER_FIXTURE_LOG']).read_text().splitlines()]
+          assert events and not any(event.get('Action') in ('fail', 'skip', 'build-fail') for event in events)
+          assert all(event.get('Package') == package for event in events if 'Test' in event)
+          names = {event['Test'] for event in events if 'Test' in event}
+          assert names == expected, (names, expected)
+          for name in expected:
+              actions = [event['Action'] for event in events if event.get('Test') == name and event['Action'] != 'output']
+              assert actions == ['run', 'pass'], (name, actions)
+          terminals = [event['Action'] for event in events if event.get('Package') == package and 'Test' not in event and event['Action'] in ('pass', 'fail', 'skip')]
+          assert terminals == ['pass'], terminals
+          print('macOS Codex owner fixtures: all 7 named events passed once, package exited successfully')
+          PY
       - name: Retain macOS native SSH evidence
         if: always()
         uses: actions/upload-artifact@v7.0.1

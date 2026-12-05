@@ -39,6 +39,7 @@ type codexRolloutHead struct {
 	ID       string
 	Cwd      string
 	Subagent bool
+	Exec     bool
 	// UserThread: thread_source "user", no parent thread, not `codex exec`.
 	UserThread bool
 }
@@ -54,6 +55,10 @@ func readCodexRolloutHead(path string) (codexRolloutHead, bool) {
 	if !sc.Scan() {
 		return codexRolloutHead{}, false
 	}
+	return parseCodexRolloutHead(sc.Bytes())
+}
+
+func parseCodexRolloutHead(raw []byte) (codexRolloutHead, bool) {
 	var head struct {
 		Type    string `json:"type"`
 		Payload struct {
@@ -64,7 +69,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, bool) {
 			Source         json.RawMessage `json:"source"`
 		} `json:"payload"`
 	}
-	if json.Unmarshal(sc.Bytes(), &head) != nil || head.Type != "session_meta" {
+	if json.Unmarshal(raw, &head) != nil || head.Type != "session_meta" {
 		return codexRolloutHead{}, false
 	}
 	p := head.Payload
@@ -72,7 +77,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, bool) {
 	var source string
 	_ = json.Unmarshal(p.Source, &source)
 	user := !sub && p.ThreadSource == "user" && source != "exec"
-	return codexRolloutHead{ID: p.ID, Cwd: p.Cwd, Subagent: sub, UserThread: user}, true
+	return codexRolloutHead{ID: p.ID, Cwd: p.Cwd, Subagent: sub, Exec: source == "exec", UserThread: user}, true
 }
 
 func canonicalDir(p string) string {
