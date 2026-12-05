@@ -3724,10 +3724,10 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 		{name: "all probes fail", script: "exit 2\n", wantErr: true},
 		{
 			name:    "one failed probe makes a negative incomplete",
-			script:  "[ \"$4\" = 123 ] && exit 2\necho /dev/null\n",
+			script:  "[ \"$4\" = 123 ] && exit 2\nprintf 'p%s\\000\\nn/dev/null\\000\\n' \"$4\"\n",
 			wantErr: true,
 		},
-		{name: "all successful probes with no match", script: "echo /dev/null\n"},
+		{name: "all successful probes with no match", script: "printf 'p%s\\000\\nn/dev/null\\000\\n' \"$4\"\n"},
 		{
 			name:    "command failure refuses positive output",
 			script:  "echo /tmp/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl\nexit 2\n",
@@ -5065,7 +5065,8 @@ func TestQueryCodexSessionFromHostNative(t *testing.T) {
 	}
 
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
-	dir := filepath.Join(t.TempDir(), "sessions", "2026", "07", "01")
+	home := t.TempDir()
+	dir := filepath.Join(home, "sessions", "2026", "07", "01")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -5085,7 +5086,7 @@ func TestQueryCodexSessionFromHostNative(t *testing.T) {
 		_, _ = cmd.Process.Wait()
 	}()
 
-	inst := &Instance{}
+	inst := &Instance{runtimeCodexHome: home}
 	gotID, err := inst.queryCodexSessionFromHostNative([]int{cmd.Process.Pid})
 	if err != nil {
 		t.Fatalf("native probe failed to answer on darwin: %v", err)
@@ -5104,13 +5105,14 @@ func TestQueryCodexSessionFromHostNativeSemantics(t *testing.T) {
 	restore := procfdOpenVnodePaths
 	defer func() { procfdOpenVnodePaths = restore }()
 
-	inst := &Instance{}
+	home := t.TempDir()
+	inst := &Instance{runtimeCodexHome: home}
 
 	t.Run("extracts session ID from an open rollout path", func(t *testing.T) {
 		procfdOpenVnodePaths = func(int) ([]string, error) {
 			return []string{
 				"/dev/null",
-				"/Users/u/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl",
+				filepath.Join(home, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl"),
 			}, nil
 		}
 		gotID, err := inst.queryCodexSessionFromHostNative([]int{123})
@@ -5153,7 +5155,7 @@ func TestQueryCodexSessionFromHostNativeSemantics(t *testing.T) {
 	t.Run("partial scan failure refuses a positive path", func(t *testing.T) {
 		procfdOpenVnodePaths = func(int) ([]string, error) {
 			return []string{
-				"/Users/u/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl",
+				filepath.Join(home, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl"),
 			}, os.ErrPermission
 		}
 		gotID, err := inst.queryCodexSessionFromHostNative([]int{123})

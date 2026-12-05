@@ -57,6 +57,80 @@ func TestChainPreservesPublicationFailure(t *testing.T) {
 	}
 }
 
+func TestChainConnectionClose(t *testing.T) {
+	for _, kind := range []string{"complete", "incomplete", "close_error", "exchange_error", "both_errors"} {
+		t.Run(kind, func(t *testing.T) {
+			primary := errors.New("synthetic exchange failure")
+			closeFailure := errors.New("synthetic close failure")
+			wantPrimary := kind == "exchange_error" || kind == "both_errors"
+			wantClose := kind == "close_error" || kind == "both_errors"
+			exchanges, closes, publications := 0, 0, 0
+			done, err := exchangeThenClose(func() error {
+				closes++
+				if exchanges != 1 || publications != 0 {
+					t.Fatal("connection closed outside the exchange-publication boundary")
+				}
+				if wantClose {
+					return closeFailure
+				}
+				return nil
+			}, func() (bool, error) {
+				exchanges++
+				if wantPrimary {
+					return false, primary
+				}
+				return kind != "incomplete", nil
+			})
+			if err == nil && done {
+				publications++
+			}
+			if exchanges != 1 || closes != 1 || errors.Is(err, primary) != wantPrimary || errors.Is(err, closeFailure) != wantClose {
+				t.Fatal("exchange or close error was lost, or operation retried")
+			}
+			if wantClose && (!errors.Is(err, closed) || done) {
+				t.Fatal("late connection close failure admitted completion")
+			}
+			if (publications == 1) != (kind == "complete") {
+				t.Fatal("publication escaped connection settlement")
+			}
+		})
+	}
+}
+
+func TestChainActionThread(t *testing.T) {
+	for _, operation := range []string{"answer", "stop"} {
+		t.Run(operation, func(t *testing.T) {
+			for _, kind := range []string{"ready", "other", "missing"} {
+				t.Run(kind, func(t *testing.T) {
+					counts := map[string]int{"observe": 2, "answer": 0, "receipt": 0, "stop": 0}
+					originals := map[string]native.Request{}
+					request := native.Request{Operation: operation, CommandID: "synthetic-command", Expected: &native.Expected{NativeThreadID: "ready-thread"}}
+					if kind == "other" {
+						request.Expected.NativeThreadID = "other-thread"
+					} else if kind == "missing" {
+						request.Expected = nil
+					}
+					forwards := 0
+					original, err := admitRequest(request, "ready-thread", counts, originals)
+					if err == nil {
+						forwards++
+					}
+					if kind == "ready" {
+						if err != nil || original != nil || forwards != 1 || counts[operation] != 1 || len(originals) != 1 || originals[request.CommandID].Expected.NativeThreadID != "ready-thread" {
+							t.Fatal("ready-thread action was not admitted exactly once")
+						}
+					} else if !errors.Is(err, closed) || original != nil || forwards != 0 || counts["answer"] != 0 || counts["stop"] != 0 || len(originals) != 0 {
+						t.Fatal("unbound action counted or forwarded")
+					}
+					if counts["observe"] != 2 || counts["receipt"] != 0 {
+						t.Fatal("unrelated evidence changed")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestAcceptedConnectionKeepsOriginalCutoff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

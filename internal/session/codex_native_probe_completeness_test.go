@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,8 +12,9 @@ import (
 // per-PID observations, including a positive path accompanied by a read error.
 func TestCodexPlatformProbesRequireEveryOwnPID(t *testing.T) {
 	const thread = "22222222-2222-4222-8222-222222222222"
-	const other = "/home/u/.codex/sessions/2026/11/29/rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl"
-	const rollout = "/home/u/.codex/sessions/2026/11/29/rollout-2026-11-29T00-00-00-" + thread + ".jsonl"
+	home := t.TempDir()
+	other := filepath.Join(home, "sessions", "2026", "11", "29", "rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl")
+	rollout := filepath.Join(home, "sessions", "2026", "11", "29", "rollout-2026-11-29T00-00-00-"+thread+".jsonl")
 	failure := errors.New("synthetic incomplete descriptor scan")
 	for _, adapter := range []string{"native", "lsof", "procfd"} {
 		t.Run(adapter, func(t *testing.T) {
@@ -63,9 +65,9 @@ func TestCodexPlatformProbesRequireEveryOwnPID(t *testing.T) {
 					}
 					codexLsofOutput = func(pid int) ([]byte, error) {
 						paths, err := probe(pid)
-						return []byte(strings.Join(paths, "\n")), err
+						return codexLsofFixtureOutput(pid, paths), err
 					}
-					inst := &Instance{runtimeCodexHome: t.TempDir()}
+					inst := &Instance{runtimeCodexHome: home}
 					var got string
 					var err error
 					if adapter == "native" {
@@ -111,6 +113,8 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 			}
 			nativeFailure := errors.New("synthetic native refusal")
 			fallbackFailure := errors.New("synthetic fallback refusal")
+			home := t.TempDir()
+			rollout := filepath.Join(home, "sessions", "2026", "11", "29", "rollout-2026-11-29T00-00-00-22222222-2222-4222-8222-222222222222.jsonl")
 			nativeCalls, fallbackCalls := 0, 0
 			var sequence []string
 			procfdOpenVnodePaths = func(pid int) ([]string, error) {
@@ -129,11 +133,11 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 				fallbackCalls++
 				sequence = append(sequence, "lsof")
 				if mode == "both_incomplete" {
-					return []byte(containerProbeOwn), fallbackFailure
+					return codexLsofFixtureOutput(pid, []string{rollout}), fallbackFailure
 				}
-				return []byte(containerProbeOwn), nil
+				return codexLsofFixtureOutput(pid, []string{rollout}), nil
 			}
-			id, missing, err := (&Instance{runtimeCodexHome: t.TempDir()}).queryCodexSessionFromHostNativeOrLsof()
+			id, missing, err := (&Instance{runtimeCodexHome: home}).queryCodexSessionFromHostNativeOrLsof()
 			if nativeCalls != 1 || fallbackCalls != 1 || missing != "" {
 				t.Fatalf("unexpected probe sequence: native=%d fallback=%d missing=%q", nativeCalls, fallbackCalls, missing)
 			}
@@ -153,8 +157,9 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 
 func TestCodexNativeConflictStopsFallback(t *testing.T) {
 	const thread = "22222222-2222-4222-8222-222222222222"
-	const rollout = "/synthetic/sessions/2026/11/29/rollout-2026-11-29T00-00-00-" + thread + ".jsonl"
-	const other = "/synthetic/sessions/2026/11/29/rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl"
+	home := t.TempDir()
+	rollout := filepath.Join(home, "sessions", "2026", "11", "29", "rollout-2026-11-29T00-00-00-"+thread+".jsonl")
+	other := filepath.Join(home, "sessions", "2026", "11", "29", "rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl")
 	if extractCodexSessionIDFromPath(rollout) != thread || extractCodexSessionIDFromPath(other) != "33333333-3333-4333-8333-333333333333" {
 		t.Fatal("synthetic rollout paths must identify both distinct conversations")
 	}
@@ -202,13 +207,12 @@ func TestCodexNativeConflictStopsFallback(t *testing.T) {
 				lookups++
 				return "/synthetic/lsof", nil
 			}
-			codexLsofOutput = func(int) ([]byte, error) {
+			codexLsofOutput = func(pid int) ([]byte, error) {
 				fallbacks++
 				// A later scan sees only A after B's descriptor has closed.
-				return []byte(rollout), nil
+				return codexLsofFixtureOutput(pid, []string{rollout}), nil
 			}
-			inst := &Instance{CodexSessionID: thread, runtimeCodexHome: t.TempDir()}
-			home := inst.runtimeCodexHome
+			inst := &Instance{CodexSessionID: thread, runtimeCodexHome: home}
 			got, missing, err := inst.queryCodexSessionFromHostNativeOrLsof()
 			if got != tc.wantID || missing != "" || errors.Is(err, errCodexProbeAmbiguous) != tc.ambiguous {
 				t.Fatalf("probe = (%q, %q, %v), want ID=%q ambiguity=%v", got, missing, err, tc.wantID, tc.ambiguous)

@@ -863,74 +863,76 @@ func TestActiveSharedFiveSecondsCannotExtendUnderControlledLocalClock(t *testing
 func TestCapturedAdmissionIsRecheckedBeforeAnswerForward(t *testing.T) {
 	for _, kind := range []string{"unchanged", "equal-replacement", "changed", "pending", "clock-at-cutoff"} {
 		t.Run(kind, func(t *testing.T) {
-			root := privateStoreRoot(t)
-			store, err := openStore(root)
-			if err != nil {
-				t.Fatal("store")
-			}
-			defer store.close(nil)
-			name := "app-native-admission.json"
-			raw := []byte(`{"synthetic":true}`)
-			if os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
-				t.Fatal("admission fixture")
-			}
-			if _, err := store.read(name); err != nil {
-				t.Fatal("initial admission capture")
-			}
-			s, observe, response := fixture(t)
-			for i := 0; i < 2; i++ {
-				frame, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil)
-				if err != nil || done || len(frame) == 0 {
-					t.Fatal("observation setup")
+			synctest.Test(t, func(t *testing.T) {
+				root := privateStoreRoot(t)
+				store, err := openStore(root)
+				if err != nil {
+					t.Fatal("store")
 				}
-			}
-			request := answerFor(s, observe)
-			body := requestBytes(t, request)
-			cutoff, clock := s.activeSharedEnd(), s.sharedLast
-			s.sharedClock = func() (int64, error) { return clock, nil }
-			// The body and original admission have already been read. Replacement
-			// preserves the old inode under a second name, so inode reuse cannot
-			// accidentally make the negative fixture indistinguishable.
-			switch kind {
-			case "equal-replacement":
-				if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-admission")) != nil || os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
-					t.Fatal("replace admission")
+				defer store.close(nil)
+				name := "app-native-admission.json"
+				raw := []byte(`{"synthetic":true}`)
+				if os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+					t.Fatal("admission fixture")
 				}
-			case "changed":
-				if os.WriteFile(filepath.Join(root, name), []byte(`{"synthetic":false}`), 0600) != nil {
-					t.Fatal("change admission")
+				if _, err := store.read(name); err != nil {
+					t.Fatal("initial admission capture")
 				}
-			case "pending":
-				if os.WriteFile(filepath.Join(root, "."+name+".pending"), nil, 0600) != nil {
-					t.Fatal("pending admission")
+				s, observe, response := fixture(t)
+				for i := 0; i < 2; i++ {
+					frame, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil)
+					if err != nil || done || len(frame) == 0 {
+						t.Fatal("observation setup")
+					}
 				}
-			}
-			checks, forwards := 0, 0
-			forward := s.connectionForward(cutoff, func() error {
-				checks++
-				err := store.revalidate()
-				if kind == "clock-at-cutoff" {
-					clock = cutoff
+				request := answerFor(s, observe)
+				body := requestBytes(t, request)
+				cutoff, clock := s.activeSharedEnd(), s.sharedLast
+				s.sharedClock = func() (int64, error) { return clock, nil }
+				// The body and original admission have already been read. Replacement
+				// preserves the old inode under a second name, so inode reuse cannot
+				// accidentally make the negative fixture indistinguishable.
+				switch kind {
+				case "equal-replacement":
+					if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-admission")) != nil || os.WriteFile(filepath.Join(root, name), raw, 0600) != nil {
+						t.Fatal("replace admission")
+					}
+				case "changed":
+					if os.WriteFile(filepath.Join(root, name), []byte(`{"synthetic":false}`), 0600) != nil {
+						t.Fatal("change admission")
+					}
+				case "pending":
+					if os.WriteFile(filepath.Join(root, "."+name+".pending"), nil, 0600) != nil {
+						t.Fatal("pending admission")
+					}
 				}
-				return err
-			}, func(_ context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
-				forwards++
-				if prior != nil || !bytes.Equal(requestBytes(t, actual), body) {
-					t.Fatal("forwarded Answer changed")
+				checks, forwards := 0, 0
+				forward := s.connectionForward(cutoff, func() error {
+					checks++
+					err := store.revalidate()
+					if kind == "clock-at-cutoff" {
+						clock = cutoff
+					}
+					return err
+				}, func(_ context.Context, actual native.Request, prior *native.Request) (native.Response, error) {
+					forwards++
+					if prior != nil || !bytes.Equal(requestBytes(t, actual), body) {
+						t.Fatal("forwarded Answer changed")
+					}
+					return native.Response{}, native.ErrUncertain
+				})
+				frame, done, err := s.exchange(context.Background(), body, forward, nil)
+				if checks != 1 || done || frame != nil || s.recovered != nil {
+					t.Fatal("forwarding boundary not exercised")
 				}
-				return native.Response{}, native.ErrUncertain
+				if kind == "unchanged" {
+					if err != nil || forwards != 1 || !s.uncertain || s.failed {
+						t.Fatal("unchanged admission blocked Answer")
+					}
+				} else if !errors.Is(err, refused) || forwards != 0 || s.uncertain || !s.failed {
+					t.Fatal("changed admission or elapsed cutoff reached native")
+				}
 			})
-			frame, done, err := s.exchange(context.Background(), body, forward, nil)
-			if checks != 1 || done || frame != nil || s.recovered != nil {
-				t.Fatal("forwarding boundary not exercised")
-			}
-			if kind == "unchanged" {
-				if err != nil || forwards != 1 || !s.uncertain || s.failed {
-					t.Fatal("unchanged admission blocked Answer")
-				}
-			} else if !errors.Is(err, refused) || forwards != 0 || s.uncertain || !s.failed {
-				t.Fatal("changed admission or elapsed cutoff reached native")
-			}
 		})
 	}
 }
@@ -1197,8 +1199,23 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 							case "final-after-link":
 								replace(name)
 							case "content-after-link":
-								if os.WriteFile(filepath.Join(root, pending), []byte(`{"accepted":true}`), 0600) != nil {
+								changed := []byte(`{"accepted":true }`)
+								path := filepath.Join(root, pending)
+								before, err := os.Stat(path)
+								if err != nil || len(changed) != len(raw) || bytes.Equal(changed, raw) {
+									t.Fatal("same-size content fixture")
+								}
+								if os.WriteFile(path, changed, 0600) != nil || os.Chtimes(path, before.ModTime(), before.ModTime()) != nil {
 									t.Fatal("content change")
+								}
+								var current unix.Stat_t
+								if statAt(store.fd, pending, &current, atSymlinkNoFollow) != nil {
+									t.Fatal("content fixture stat")
+								}
+								expected := stamp(original)
+								expected.Links, expected.CTime = 2, current.Ctim
+								if stamp(current) != expected {
+									t.Fatal("content fixture changed a checked stamp field")
 								}
 								injected++
 							case "extra-link":
@@ -1678,35 +1695,37 @@ func TestResponseEncodingPreservesBoundedHTMLPayload(t *testing.T) {
 func TestConnectionSharedCutoffPrecedesNativeForward(t *testing.T) {
 	for _, kind := range []string{"before", "at", "after"} {
 		t.Run(kind, func(t *testing.T) {
-			s, _, request, response := prepared(t)
-			cutoff := s.activeSharedEnd()
-			clock := s.sharedLast
-			s.sharedClock = func() (int64, error) { return clock, nil }
-			calls, idleCalls := 0, 0
-			forward := s.connectionForward(cutoff, func() error { return nil }, func(context.Context, native.Request, *native.Request) (native.Response, error) {
-				calls++
-				return response, nil
-			})
-			frame, done, err := s.exchange(context.Background(), requestBytes(t, request), forward, func(string) error {
-				idleCalls++
-				clock = cutoff
+			synctest.Test(t, func(t *testing.T) {
+				s, _, request, response := prepared(t)
+				cutoff := s.activeSharedEnd()
+				clock := s.sharedLast
+				s.sharedClock = func() (int64, error) { return clock, nil }
+				calls, idleCalls := 0, 0
+				forward := s.connectionForward(cutoff, func() error { return nil }, func(context.Context, native.Request, *native.Request) (native.Response, error) {
+					calls++
+					return response, nil
+				})
+				frame, done, err := s.exchange(context.Background(), requestBytes(t, request), forward, func(string) error {
+					idleCalls++
+					clock = cutoff
+					if kind == "before" {
+						clock--
+					} else if kind == "after" {
+						clock++
+					}
+					return nil
+				})
+				if idleCalls != 1 || s.activeSharedEnd() <= cutoff {
+					t.Fatal("earlier connection cutoff fixture")
+				}
 				if kind == "before" {
-					clock--
-				} else if kind == "after" {
-					clock++
+					if err != nil || !done || len(frame) == 0 || calls != 1 || s.recovered == nil {
+						t.Fatal("in-budget connection refused")
+					}
+				} else if !errors.Is(err, refused) || done || frame != nil || calls != 0 || s.recovered != nil || !s.uncertain {
+					t.Fatal("expired connection reached native")
 				}
-				return nil
 			})
-			if idleCalls != 1 || s.activeSharedEnd() <= cutoff {
-				t.Fatal("earlier connection cutoff fixture")
-			}
-			if kind == "before" {
-				if err != nil || !done || len(frame) == 0 || calls != 1 || s.recovered == nil {
-					t.Fatal("in-budget connection refused")
-				}
-			} else if !errors.Is(err, refused) || done || frame != nil || calls != 0 || s.recovered != nil || !s.uncertain {
-				t.Fatal("expired connection reached native")
-			}
 		})
 	}
 }
@@ -2111,13 +2130,13 @@ func TestPollableAccept(t *testing.T) {
 		t.Fatal("pollable listener raw connection")
 	}
 	checkNonblocking := func() {
-		if err := raw.Control(func(fd uintptr) {
+		nonblocking := false
+		err := raw.Control(func(fd uintptr) {
 			flags, _, errno := unix.Syscall(unix.SYS_FCNTL, fd, unix.F_GETFL, 0)
-			if errno != 0 || flags&unix.O_NONBLOCK == 0 {
-				t.Error("listener became blocking")
-			}
-		}); err != nil {
-			t.Fatal("listener flags unavailable")
+			nonblocking = errno == 0 && flags&unix.O_NONBLOCK != 0
+		})
+		if err != nil || !nonblocking {
+			t.Fatal("listener flags unavailable or blocking")
 		}
 	}
 	checkNonblocking()

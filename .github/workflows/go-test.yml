@@ -140,6 +140,7 @@ jobs:
           unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/capture.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
             tests/eval/harness/runbounded.go tests/eval/harness/runbounded_test.go \
             tests/eval/harness/prepare.go tests/eval/harness/prepare_test.go tests/eval/session/select_flag_test.go \
+            internal/nativeprovider/proxy_linux.go internal/nativeprovider/proxy_linux_test.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
             internal/nativeprovider/testdata/native-chain-proxy/main.go \
@@ -147,6 +148,7 @@ jobs:
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
             internal/session/codex_live_rollout.go \
             internal/session/codex_live_thread_test.go \
+            internal/session/codex_status_home_test.go \
             internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
             internal/session/codex_host_probe_evidence_test.go \
             internal/session/codex_process_edge_probe_test.go internal/session/claude_response_alias_peer_test.go \

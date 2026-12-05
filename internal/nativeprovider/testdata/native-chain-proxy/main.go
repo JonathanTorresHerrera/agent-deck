@@ -208,6 +208,43 @@ func closeThenPublish(closeListener func() error, publishResult func() error) er
 	return publishResult()
 }
 
+// Completion is provisional until this accepted connection is closed once.
+// A close failure keeps the original exchange error discoverable and forbids
+// publication, including after the final Stop receipt was delivered.
+func exchangeThenClose(closeConnection func() error, exchange func() (bool, error)) (done bool, err error) {
+	defer func() {
+		if closeErr := closeConnection(); closeErr != nil {
+			done = false
+			err = errors.Join(closed, err, closeErr)
+		}
+	}()
+	return exchange()
+}
+
+func admitRequest(request native.Request, readyThread string, counts map[string]int, originals map[string]native.Request) (*native.Request, error) {
+	if _, ok := counts[request.Operation]; !ok {
+		return nil, closed
+	}
+	action := request.Operation == "answer" || request.Operation == "stop"
+	if action && (request.Expected == nil || request.Expected.NativeThreadID != readyThread) {
+		return nil, closed
+	}
+	counts[request.Operation]++
+	if action {
+		if len(originals) >= 2 || counts[request.Operation] != 1 {
+			return nil, closed
+		}
+		originals[request.CommandID] = request
+	} else if request.Operation == "receipt" {
+		previous, ok := originals[request.CommandID]
+		if !ok {
+			return nil, closed
+		}
+		return &previous, nil
+	}
+	return nil, nil
+}
+
 func run() error {
 	var admitted admission
 	var ready readiness
@@ -255,8 +292,7 @@ func run() error {
 			return closed
 		}
 		accepted := time.Now()
-		done, err := func() (bool, error) {
-			defer conn.Close()
+		done, err := exchangeThenClose(conn.Close, func() (bool, error) {
 			active, cancel, err := acceptedConnectionContext(context.Background(), accepted, conn.SetDeadline)
 			if err != nil {
 				return false, closed
@@ -274,22 +310,9 @@ func run() error {
 			if err != nil {
 				return false, closed
 			}
-			if _, ok := counts[request.Operation]; !ok {
-				return false, closed
-			}
-			counts[request.Operation]++
-			var original *native.Request
-			if request.Operation == "answer" || request.Operation == "stop" {
-				if len(originals) >= 2 || counts[request.Operation] != 1 {
-					return false, closed
-				}
-				originals[request.CommandID] = request
-			} else if request.Operation == "receipt" {
-				previous, ok := originals[request.CommandID]
-				if !ok {
-					return false, closed
-				}
-				original = &previous
+			original, err := admitRequest(request, ready.NativeThreadID, counts, originals)
+			if err != nil {
+				return false, err
 			}
 			response, err := proxy.Exchange(active, request, original)
 			if err != nil {
@@ -310,9 +333,9 @@ func run() error {
 				return false, closed
 			}
 			return evidence.delivered(request, response), nil
-		}()
+		})
 		if err != nil {
-			return closed
+			return err
 		}
 		if done {
 			if !evidence.passed(counts) {

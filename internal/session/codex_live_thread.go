@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // Codex (0.155+) creates a thread when the composer first appears, but writes
@@ -137,7 +138,16 @@ func (i *Instance) LiveCodexThreadID() string {
 	if err != nil {
 		return ""
 	}
-	id, _ := codexThreadIdentityFromPaths(paths, i.getCodexHomeDir())
+	home := i.getCodexHomeDir()
+	for _, path := range paths {
+		// Switch callers recognize foreign rollout IDs to detect conflicts.
+		// Status must additionally prove that the observed file belongs to
+		// the selected home before its ID can confirm this pane's thread.
+		if codexRolloutFileID(path) != "" && !codexPathInSessions(strings.TrimSuffix(path, " (deleted)"), home) {
+			return ""
+		}
+	}
+	id, _ := codexThreadIdentityFromPaths(paths, home)
 	return id
 }
 

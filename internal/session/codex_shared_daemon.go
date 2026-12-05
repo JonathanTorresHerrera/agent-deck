@@ -317,6 +317,11 @@ func codexProcessIntactArgvKind(argv []string) (codex, shared bool, err error) {
 // not a launcher's script or a native daemon command embedded in one prompt.
 // Only a confirmed package executable independently identifies a shared daemon.
 func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
+	if strings.TrimSpace(args) == "" {
+		// An executable name alone cannot distinguish an interactive owner from
+		// a daemon whose command text was unavailable.
+		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
+	}
 	argv := ArgvFromPS(comm, args)
 	if len(argv) > 0 {
 		switch strings.ToLower(filepath.Base(argv[0])) {
@@ -543,7 +548,7 @@ func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 		if codexThreadWriterLockPathRE.MatchString(path) && !strings.HasPrefix(path, lockDir) {
 			return nil
 		}
-		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
+		if codexRolloutFileID(path) != "" && !codexPathInSessions(strings.TrimSuffix(path, " (deleted)"), home) {
 			return nil
 		}
 		if id := codexOpenFileThreadInHome(path, home); id != "" && codexConversationFile(path, id, home) {
@@ -552,7 +557,7 @@ func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 	}
 	byThread := map[string][]string{}
 	for _, path := range shared {
-		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
+		if codexRolloutFileID(path) != "" && !codexPathInSessions(strings.TrimSuffix(path, " (deleted)"), home) {
 			return nil
 		}
 		if id := codexOpenFileThreadInHome(path, home); id != "" && codexConversationFile(path, id, home) {
@@ -614,6 +619,7 @@ func codexRolloutThreadInHome(path, home string) string {
 }
 
 func codexRolloutFileID(path string) string {
+	path = strings.TrimSuffix(path, " (deleted)")
 	name := "/sessions/alias/" + filepath.Base(path)
 	match := codexSessionIDPathPatternRE.FindStringSubmatch(name)
 	if len(match) == 2 && match[0] == name {

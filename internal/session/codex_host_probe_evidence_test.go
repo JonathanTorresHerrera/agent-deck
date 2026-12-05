@@ -27,6 +27,10 @@ func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
 		{"confirmed node script", "node /opt/bin/codex.js resume", "node", nil, 1, false, false, true},
 		{"recognized daemon stays excluded", "/opt/bin/codex app-server", "/opt/bin/codex", nil, 1, false, false, true},
 		{"unrelated executable", "/usr/bin/tail -f /tmp/rollout", "/usr/bin/tail", nil, 1, false, false, false},
+		{"blank_native_args", "", "/opt/bin/codex", nil, 1, false, false, true},
+		{"whitespace_native_args", " \t\n", "/opt/bin/codex", nil, 1, false, false, true},
+		{"blank_package_args", "", "/srv/app-server-daemon/bin/app-server", nil, 1, false, false, true},
+		{"blank_unrelated_args", "", "/usr/bin/tail", nil, 1, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reads := 0
@@ -42,6 +46,71 @@ func TestCodexPSProbeRequiresCommForPaneOwnership(t *testing.T) {
 				// comm proves the image, not script or daemon-command boundaries.
 				require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
 			}
+		})
+	}
+}
+
+func TestCodexPSBlankEvidenceRefusesOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, comm string
+	}{
+		{"native", "", "/opt/bin/codex"},
+		{"native_whitespace", " \t\n", "/opt/bin/codex"},
+		{"package", "", "/srv/app-server-daemon/bin/app-server"},
+		{"unrelated", "", "/usr/bin/tail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			id := uniqueSID(t)
+			rollout := f.rollout(t, id)
+			f.inst.CodexSessionID = id
+			beforeHome := f.inst.runtimeCodexHome
+			before, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			beforeInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			stubCodexPaneProcesses(t, nil, nil)
+			oldExists := codexPaneExists
+			t.Cleanup(func() { codexPaneExists = oldExists })
+			codexPaneExists = func(*Instance) bool { return true }
+			commReads, fileReads := 0, 0
+			probe := func() ([]codexPaneProcess, error) {
+				codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+					commReads++
+					return []byte(tc.comm), nil
+				})
+				if !codex {
+					return nil, err
+				}
+				return []codexPaneProcess{{pid: 101, shared: shared}}, err
+			}
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) { return probe() }
+			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				procs, err := probe()
+				var pids []int
+				for _, proc := range procs {
+					pids = append(pids, proc.pid)
+				}
+				return pids, err
+			}
+			codexProcessOpenFiles = func(int) ([]string, error) {
+				fileReads++
+				return []string{rollout, f.lock(id)}, nil
+			}
+			got, err := resolveCurrentCodexIdentity(f.inst, nil)
+			require.Error(t, err)
+			require.Empty(t, got, "blank command text cannot certify a cached binding")
+			require.Empty(t, f.inst.LiveCodexThreadID())
+			require.Positive(t, commReads)
+			require.Zero(t, fileReads, "blank command text must never admit process descriptors")
+			require.Equal(t, id, f.inst.CodexSessionID)
+			require.Equal(t, beforeHome, f.inst.runtimeCodexHome)
+			after, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			afterInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.True(t, os.SameFile(beforeInfo, afterInfo))
 		})
 	}
 }

@@ -32,6 +32,9 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	}
 	home := inst.getCodexHomeDir()
 	paths, probeErr := codexPaneOwnPaths(inst)
+	if probeErr != nil && len(paths) > 0 {
+		return "", fmt.Errorf("%w: incomplete own-process paths cannot be superseded by a cold snapshot: %w", errCodexIdentityConflict, probeErr)
+	}
 	if probeErr == nil {
 		liveHome, err := codexProcessHomeFromPaths(inst, paths)
 		if err != nil {
@@ -334,7 +337,7 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 		return false
 	}
 	head, ok := readCodexRolloutHead(expected)
-	if !ok || head.ID != id || head.Subagent || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir())) {
+	if !ok || head.ID != id || head.Subagent || head.Exec || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir())) {
 		return false
 	}
 	var conversationPaths []string
@@ -429,7 +432,18 @@ func codexObservedProcessHome(inst *Instance) (string, error) {
 		}
 		return "", fmt.Errorf("uncertain Codex session ID: incomplete Codex runtime home: process-owned evidence: %w", err)
 	}
-	return codexProcessHomeFromPaths(inst, paths)
+	home, err := codexProcessHomeFromPaths(inst, paths)
+	if err != nil {
+		return "", err
+	}
+	lockHome := home
+	if lockHome == "" {
+		lockHome = inst.getCodexHomeDir()
+	}
+	if err := codexOwnWriterLockHomeError(paths, lockHome); err != nil {
+		return "", err
+	}
+	return home, nil
 }
 
 // Errors distinguish incomplete or conflicting homes from absent rollout

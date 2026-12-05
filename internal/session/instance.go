@@ -3893,6 +3893,7 @@ func extractCodexSessionIDFromLsofOutput(output []byte) string {
 }
 
 var errCodexProbeAmbiguous = errors.New("codex process probe: multiple own conversations")
+var errCodexProbeForeignHome = errors.New("codex process probe: rollout is outside the selected home")
 
 // A complete probe can identify one conversation, never choose between two.
 // Repeated descriptors for the same conversation remain valid evidence.
@@ -3936,6 +3937,88 @@ func (i *Instance) acceptedCodexSessionIDFromOutput(output []byte) (string, erro
 	return selection.result(scanner.Err())
 }
 
+// Host rotation consumes the observed path, not an ID lookup that could find
+// a same-ID copy in the selected home. Keep the broader path recognizer used
+// by switch conflict detection separate from this selected-home boundary.
+func (i *Instance) acceptedCodexHostRollout(path string) (string, error) {
+	path = strings.TrimSuffix(path, " (deleted)")
+	id := codexRolloutFileID(path)
+	if id == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) || !codexPathInSessions(path, i.getCodexHomeDir()) {
+		return "", errCodexProbeForeignHome
+	}
+	return i.filterCodexProcessProbeCandidate(id), nil
+}
+
+// -F0n emits NUL-terminated PID/name fields, followed by a newline at each
+// process/file set boundary. Only p and n are requested; lsof always emits p.
+// Versions 4.88-4.93.2 also emit f even when it was not requested. Accept that
+// optional descriptor field, but never an incomplete or unassociated name set.
+// Names remain opaque until their full path is checked, including whitespace.
+func (i *Instance) acceptedCodexHostLsofOutput(output []byte, pid int) (string, error) {
+	if len(output) > 8*1024*1024 {
+		return "", errors.New("codex process probe: lsof output exceeds bound")
+	}
+	seenPID := false
+	processField, descriptorField, nameField := false, false, false
+	var selection codexProbeSelection
+	var probeErr error
+	for len(output) > 0 {
+		end := bytes.IndexByte(output, 0)
+		if end < 2 || end >= bufio.MaxScanTokenSize {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+		field := output[:end]
+		output = output[end+1:]
+		switch field[0] {
+		case 'p':
+			if seenPID || descriptorField || nameField || string(field[1:]) != strconv.Itoa(pid) {
+				return "", errors.New("codex process probe: unexpected lsof process identity")
+			}
+			seenPID = true
+			processField = true
+		case 'f':
+			if !seenPID || processField || descriptorField || nameField || len(field) > 32 {
+				return "", errors.New("codex process probe: unexpected lsof descriptor field")
+			}
+			for _, char := range field[1:] {
+				if char < '!' || char > '~' {
+					return "", errors.New("codex process probe: malformed lsof descriptor field")
+				}
+			}
+			descriptorField = true
+		case 'n':
+			if !seenPID || processField || nameField {
+				return "", errors.New("codex process probe: lsof path has no process identity")
+			}
+			nameField = true
+			id, err := i.acceptedCodexHostRollout(string(field[1:]))
+			probeErr = errors.Join(probeErr, err)
+			selection.observe(id)
+		default:
+			return "", errors.New("codex process probe: unexpected lsof field")
+		}
+		if len(output) == 0 {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+		if output[0] == '\n' {
+			if !processField && !nameField {
+				return "", errors.New("codex process probe: lsof file set has no name")
+			}
+			output = output[1:]
+			processField, descriptorField, nameField = false, false, false
+		} else if processField || nameField {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+	}
+	if !seenPID {
+		return "", errors.New("codex process probe: lsof result has no process identity")
+	}
+	return selection.result(probeErr)
+}
+
 // codexRotationFDTargets is the per-process observation seam. The
 // rotation path requires complete evidence from every own process before using
 // even an otherwise accepted rollout; a later unreadable FD may name a peer.
@@ -3973,11 +4056,11 @@ func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
 	}
 	var selection codexProbeSelection
 	for _, target := range targets {
-		if candidateID := extractCodexSessionIDFromPath(target); candidateID != "" {
-			selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
-		}
+		candidateID, candidateErr := i.acceptedCodexHostRollout(target)
+		err = errors.Join(err, candidateErr)
+		selection.observe(candidateID)
 	}
-	return selection.result(nil)
+	return selection.result(err)
 }
 
 // queryCodexSessionFromHostProcFD is the rotation probe. Only a complete scan
@@ -4022,7 +4105,9 @@ case "${1##*/}" in
 			daemon_flags=0
 			shift
 		done
-		if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
+		# A scriptless Node REPL is unrelated, but still needs the kernel
+		# runtime confirmation below before its descriptors can be excluded.
+		if [ "$#" -eq 0 ]; then printf 'unrelated-node\n'; exit 0; fi
 		case "$1" in
 			-e|--eval|-p|--print)
 				# These known Node modes do not identify a script owner. Keep
@@ -4288,8 +4373,9 @@ func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
 			continue
 		}
 		for _, path := range paths {
-			candidateID := extractCodexSessionIDFromPath(path)
-			selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
+			candidateID, candidateErr := i.acceptedCodexHostRollout(path)
+			probeErr = errors.Join(probeErr, candidateErr)
+			selection.observe(candidateID)
 		}
 	}
 	return selection.result(probeErr)
@@ -4303,7 +4389,7 @@ var codexLsofOutput = func(pid int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), codexLsofProbeTimeout)
 	defer cancel()
 	// #nosec G204 -- "lsof" is fixed; the dynamic argument is strconv.Itoa(int).
-	return exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid)).Output()
+	return exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid), "-F0n").Output()
 }
 
 func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, error) {
@@ -4324,7 +4410,7 @@ func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, er
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: lsof pid %d: %w", pid, err))
 			continue
 		}
-		sessionID, scanErr := i.acceptedCodexSessionIDFromOutput(out)
+		sessionID, scanErr := i.acceptedCodexHostLsofOutput(out, pid)
 		probeErr = errors.Join(probeErr, scanErr)
 		selection.observe(sessionID)
 	}
@@ -4368,7 +4454,7 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 	if nativeErr == nil {
 		return sessionID, "", nil
 	}
-	if errors.Is(nativeErr, errCodexProbeAmbiguous) {
+	if errors.Is(nativeErr, errCodexProbeAmbiguous) || errors.Is(nativeErr, errCodexProbeForeignHome) {
 		// A later compatibility scan cannot erase an observed ownership
 		// conflict merely because one descriptor closed between the scans.
 		return "", "", nativeErr

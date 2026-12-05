@@ -1150,18 +1150,10 @@ func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
 			id := uniqueSID(t)
-			rollout := writeRollout(t, f.home, id, f.inst.ProjectPath, "", "", time.Now())
-			// The shared writer intentionally uses a historical header. This
-			// case needs a conversation started inside this launch, so the
-			// unsupported-process refusal is reached after disk admission.
+			// Use a conversation started inside this launch so the unsupported
+			// process refusal is reached after disk admission.
 			started := time.Now().UTC()
-			header, err := os.ReadFile(rollout)
-			require.NoError(t, err)
-			const oldTimestamp = `"timestamp":"2026-09-23T07:59:36.742Z"`
-			require.Equal(t, 1, strings.Count(string(header), oldTimestamp))
-			header = []byte(strings.Replace(string(header), oldTimestamp,
-				fmt.Sprintf(`"timestamp":%q`, started.Format(time.RFC3339Nano)), 1))
-			require.NoError(t, os.WriteFile(rollout, header, 0o644))
+			rollout := switchRotationRollout(t, f.home, id, f.inst.ProjectPath, started)
 			require.Equal(t, started, codexRolloutStartedAt(rollout))
 			require.False(t, started.Before(f.inst.LastStartedAt))
 			candidates := codexUserRolloutsForCwd(f.home, f.inst.ProjectPath, f.inst.LastStartedAt, nil)

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -188,6 +189,101 @@ func framed(t *testing.T, value any) []byte {
 		t.Fatal(e)
 	}
 	return f
+}
+
+func TestSocketDeadline(t *testing.T) {
+	for _, kind := range []string{"context", "authority", "command", "wall_context", "elapsed_context", "elapsed_authority", "elapsed_command", "invalid_authority", "delayed_context", "no_authority"} {
+		t.Run(kind, func(t *testing.T) {
+			now := time.Now()
+			stamp := func(v time.Time) string { return v.UTC().Format("2006-01-02T15:04:05.000Z") }
+			authority := &Authority{epoch, stamp(now.Add(-2 * time.Second)), stamp(now.Add(14 * time.Minute)), stamp(now.Add(-time.Second)), stamp(now.Add(time.Hour))}
+			cutoff := now.Add(5 * time.Second)
+			want := cutoff
+			wantError := false
+			switch kind {
+			case "authority", "command":
+				expiry := now.Round(0).Add(2 * time.Second).Truncate(time.Millisecond)
+				if expiry != expiry.Round(0) {
+					t.Fatal("authority fixture must have no monotonic reading")
+				}
+				if kind == "authority" {
+					authority.ExpiresAt = stamp(expiry)
+				} else {
+					authority.CommandExpiresAt = stamp(expiry)
+				}
+				want = now.Add(expiry.Sub(now))
+			case "wall_context":
+				cutoff = cutoff.Round(0)
+				want = now.Add(cutoff.Sub(now))
+			case "elapsed_context":
+				cutoff, wantError = now, true
+			case "elapsed_authority":
+				authority.ExpiresAt, wantError = stamp(now), true
+			case "elapsed_command":
+				authority.CommandExpiresAt, wantError = stamp(now), true
+			case "invalid_authority":
+				authority.ExpiresAt, wantError = "invalid", true
+			case "delayed_context":
+				now, wantError = now.Add(6*time.Second), true
+			case "no_authority":
+				authority = nil
+			}
+			deadline, err := socketDeadline(now, cutoff, authority)
+			if wantError {
+				if !errors.Is(err, ErrClosed) || !deadline.IsZero() {
+					t.Fatal("expired or malformed cutoff admitted")
+				}
+				return
+			}
+			// == checks that the monotonic reading survived, not only equal
+			// wall time. The old wall-only authority assignment fails this.
+			if err != nil || deadline != want || deadline == deadline.Round(0) || deadline.Sub(now) > 5*time.Second || now.Add(5*time.Second).Before(deadline) {
+				t.Fatal("socket deadline lost the monotonic context cap")
+			}
+		})
+	}
+}
+
+func TestSocketDeadlineWriteCutoff(t *testing.T) {
+	for _, kind := range []string{"context", "authority", "command"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				stamp := func(v time.Time) string { return v.UTC().Format("2006-01-02T15:04:05.000Z") }
+				authority := &Authority{epoch, stamp(now.Add(-2 * time.Second)), stamp(now.Add(14 * time.Minute)), stamp(now.Add(-time.Second)), stamp(now.Add(time.Hour))}
+				if kind == "authority" {
+					authority.ExpiresAt = stamp(now.Add(time.Second))
+				} else if kind == "command" {
+					authority.CommandExpiresAt = stamp(now.Add(time.Second))
+				}
+				deadline, err := socketDeadline(now, now.Add(5*time.Second), authority)
+				if err != nil {
+					t.Fatal("socket deadline fixture")
+				}
+				client, peer := net.Pipe()
+				defer client.Close()
+				defer peer.Close()
+				if client.SetDeadline(deadline) != nil {
+					t.Fatal("arm socket deadline")
+				}
+				read := make(chan error, 1)
+				go func() {
+					var one [1]byte
+					_, err := io.ReadFull(peer, one[:])
+					read <- err
+				}()
+				if n, err := client.Write([]byte{1}); n != 1 || err != nil || <-read != nil {
+					t.Fatal("in-budget socket write refused")
+				}
+				time.Sleep(deadline.Sub(time.Now()))
+				// No context callback is installed: the socket's own deadline
+				// must reject this write without relying on scheduled cleanup.
+				if n, err := client.Write([]byte{2}); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("write escaped the exclusive socket cutoff")
+				}
+			})
+		})
+	}
 }
 
 func TestNativeProvider(t *testing.T) {
