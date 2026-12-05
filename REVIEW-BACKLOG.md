@@ -103,3 +103,42 @@ owned-process settlement are requirements for the parent consumer; this checkout
 does not establish that consumer's qualification. The child result remains
 provisional until those checks pass in the actual Native/App chain. Reading this
 file alone never establishes native/App or cleanup acceptance.
+
+### CodeRabbit review 6203111422 (batch 1 at `e42f71eb`, 2026-12-05)
+
+Every finding was checked against the code before any change. Fixed in this round:
+- #03 with #14, in `965c3759`
+- #10, in `7dd8193c`
+- #11 with #19, #20 and #02, in `af3dc1f0`
+- #16 with #07 and #08, in `d736edfa`
+- the test gaps #18, #21 and #26, in `1ecf7e28`
+
+The rest are recorded below. Of the findings rated Major, only #03 and #10 hold as Major. #02, #07 and #11 are Minor, and #08 is Trivial. #11 would be Major if upstream Codex can write a same-ID exec or subagent rollout, which was not verified.
+
+| Severity | Where | Finding | Leg | Verdict / next step |
+|---|---|---|---|---|
+| Minor | `internal/session/instance.go`: the cold-pane `CODEX_SESSION_ID` hint in the status pass, `SyncSessionIDsFromTmux` and `restart()` | A cold pane binds the environment hint without checking whether a peer already owns that ID. This predates the PR: the base bound the value unconditionally, and this PR narrowed it to cold panes. The status resolver, `SyncSessionIDsFromTmux` and `restart()` share the gap. | CodeRabbit 6203111422 #04 (rated Major) | **Follow-up.** Pass the cached peer IDs to the status resolver and veto them in all three places. Add a test with a peer-owned hint. |
+| Low | `internal/session/codex_subagent_gate.go`: `filterCodexProcessProbeCandidate` for container candidates | A container candidate is looked up by ID in the host's Codex home, and dropped if a host exec rollout has that ID. The container home is a separate directory and host sessions are not copied into it, so this needs an ID collision or a hand-made copy. | CodeRabbit 6203111422 #05 (rated Major) | **Follow-up.** Skip the host ID lookup for probe candidates; both probes already classify the observed path. |
+| Minor | `internal/session/codex_switch_home_alias_test.go`, `internal/session/codex_switch_own_home_test.go` | The tests pass the raw temp home. On a symlinked temp root (macOS `/var`) the pinned-home comparison refuses. CI runs the session shard on Linux only. | CodeRabbit 6203111422 #06 (rated Major) | **Test portability follow-up.** Pass `canonicalDir(f.home)` and add a test with a symlinked `TMPDIR`. Since `d736edfa`, tests that compare the runtime home with the raw temp home after a successful reconcile have the same macOS limit. |
+| Minor | `internal/session/instance.go`: async detection and status probes | `i.mu` is held across `docker exec`, `ps` and `pgrep` calls that have no deadline. The status pass did this before the PR; the PR's async path also holds it across the tmux ownership refresh. | CodeRabbit 6203111422 #09 (rated Major) | **Follow-up.** Bound those commands (`CommandContext` with `WaitDelay`), probe outside the lock, revalidate, then publish under `i.mu`. |
+| Minor | `tools/visualcheck/steps.go:602` | The attached shell must show exactly `$`, which depends on the host's login profile. The base already reported a golden DIFF for any other prompt; the PR makes it fail fast. CI hosts render `$`. | CodeRabbit 6203111422 #12 (rated Major) | **Follow-up.** Set `PS1` in `stepAttachShell` and add a test with a hostile login profile. |
+| Trivial | `internal/procfd/command_test.go` | The Darwin fixtures fail on a Windows host, where `filepath.IsAbs` rejects `/opt/...`. No CI job runs Windows, and production never reaches the parser there. | CodeRabbit 6203111422 #13 (rated Minor) | **Optional.** Use `path.IsAbs` in `validProcessImage`. |
+| Trivial | `cmd/agent-deck/issue2396_2400_codex_launch_identity_test.go:83-89` | The diagnostics share the fixture deadline, and FD 8 isn't asserted on success. Either can only cause a false failure or weaker fixture fidelity. | CodeRabbit 6203111422 #17, #23 | **No change.** |
+| Trivial | `internal/session/codex_switch_observation_consistency_test.go:268` | Local-time date directories can collide on a DST fall-back day. This can only cause a false failure. | CodeRabbit 6203111422 #22 (rated Minor) | **Optional.** Use fixed UTC dates. |
+| Trivial | `internal/session/codex_docker_daemon_probe_test.go:26` | Three tests copy the process writer, readlink spy and probe runner; the copies lack the shared fixture's deadline. | CodeRabbit 6203111422 #24 | **Follow-up.** Move them onto `newContainerOwnerProbeFixture`. |
+| Trivial | `internal/session/codex_probe_completeness_test.go:48` | The test name overstates its scope. | CodeRabbit 6203111422 #25 | **No change.** |
+| Trivial | `internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go:621-627` | The authority-expiry clip isn't exercised, because the test peer closes after reading. | CodeRabbit 6203111422 #27 | **Deferred.** `internal/nativeprovider` is unchanged in this round. Add a held-answer subtest to `internal/nativeprovider/proxy_linux_test.go` later. |
+| — | `internal/session/codex_docker_rollout.go:29` | A failed bounded read could publish metadata. | CodeRabbit 6203111422 #01 (rated Major) | **Won't fix.** A cut-short first line can't unmarshal as a `session_meta` object, so it never produces an exclusion. Counting `head -c`'s status would turn the normal SIGPIPE from `head -n 1` into a failure for any rollout larger than the pipe buffer. Optional: a framing test with a cut-short exec header. |
+| — | `internal/session/codex_live_thread.go:80` | A re-read could lose the first observed conflict. | CodeRabbit 6203111422 #15 (rated Minor) | **Won't fix.** The re-read returns the own thread only when the other rollout now reads as a matching exec or subagent child, which is the documented exclusion. Unreadable or contradictory headers still conflict. |
+
+Limits of this round's fixes:
+- **#02.** Status and bootstrap reuse the switch path's writer-lock check. They now also return no identity for an invalid or deleted lock name in the pane's own lock directory. For example, status is blank while Codex holds a lock file it has already unlinked.
+- **#07.** A successful reconcile now pins the physical Codex home, so a rolled-back source restarts with that path rather than the alias string.
+- **#08.** No test: nothing can be stubbed between the two header reads.
+- **#10.**
+  - The pane can still close during the disk scan after the presence check, as in the base.
+  - The retry when presence can't be determined has no test.
+  - If an instance is stopped and immediately started again, the first launch's detector serves the new pane, as before.
+- **#11.**
+  - The macOS probes don't mark deleted files, so the fix takes effect on Linux.
+  - A lone deleted rollout replaced by a same-ID exec file still yields no binding and no error, as before.
