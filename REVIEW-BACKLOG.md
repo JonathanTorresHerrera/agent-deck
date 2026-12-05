@@ -136,9 +136,28 @@ Limits of this round's fixes:
 - **#07.** A successful reconcile now pins the physical Codex home, so a rolled-back source restarts with that path rather than the alias string.
 - **#08.** No test: nothing can be stubbed between the two header reads.
 - **#10.**
-  - The pane can still close during the disk scan after the presence check, as in the base.
+  - Pane presence is read before and after the disk scan (`a291fec2`). Codex can still exit between the second read and publication. A stop cannot, because it waits for the same instance lock.
   - The retry when presence can't be determined has no test.
   - If an instance is stopped and immediately started again, the first launch's detector serves the new pane, as before.
 - **#11.**
   - The macOS probes don't mark deleted files, so the fix takes effect on Linux.
   - A lone deleted rollout replaced by a same-ID exec file still yields no binding and no error, as before.
+
+### Second-opinion review of the batch 1 fixes (`e42f71eb..611068b6`, 2026-12-05)
+
+Four reviewer legs read the fix range before it was pushed: Codex (gpt-5.5), Gemini 3.1 Pro, DeepSeek V4 Pro and Cursor Composer 2.5. DeepSeek reported no findings. Every other finding was checked against the code.
+
+Fixed or added:
+- **Fixed in `a291fec2` (Codex, Medium).** The launch could end during the startup disk scan, and the rollout the scan selected was still claimed.
+- **Added in `6af2358f` (Codex, Low).** `TestCodexFreshSwitchPreservesHomeConflict` has a new lock-only case. The report said the existing case was masked by its foreign rollout. That does not hold: with the writer-lock check disabled, both cases fail.
+
+Deferred:
+
+| Severity | Where | Finding | Leg | Verdict / next step |
+|---|---|---|---|---|
+| Low | `internal/session/instance.go`: `acceptedCodexHostRollout`, deleted paths | A deleted exec or subagent rollout that the pane still holds open is admitted by its filename ID. If it is the only rollout, it can bind the pane to that child. This predates `af3dc1f0`. For a deleted file, the old code read a header at a name that no longer exists, so it never classified a deleted child either. The caller still applies the same ID-keyed filter to the final candidate. One case changed: a deleted, known subagent child beside the user's rollout used to be filtered out. It now makes the probe ambiguous, so nothing binds. | Codex (rated High), Gemini (rated High), Cursor (rated Medium) | **Follow-up.** On Linux, read the header through the open descriptor (`/proc/<pid>/fd/<n>`), so a deleted child is classified by its own metadata. Add a test with a lone deleted exec child. |
+| Low | `internal/session/instance.go`: startup detection after a failed stop | `killInternal` publishes `StatusStopped` even when the tmux kill fails, so the pane can still be present, and detection keeps scanning. Detection can't use `Status` or the spawn generation, because `restart()` starts the detector before it publishes either. | Cursor (rated Medium) | **Follow-up.** Have a failed kill end the launch's detection explicitly, for example through a per-launch token. |
+
+Cursor's other findings do not hold:
+- Bootstrap evidence needs the pane's live process tree, so it cannot bind once the pane is gone. A live result with no thread means the process tree could not be read, and detection retries by design.
+- An empty own thread beside one user rollout requires that rollout to change between two reads, which is exactly what the `d736edfa` guard refuses.
