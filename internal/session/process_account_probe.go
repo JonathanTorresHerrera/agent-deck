@@ -372,8 +372,10 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[
 // later (lookForClaude), so the probe returns within about wait plus that
 // floor even when ps, pgrep, a read of /proc or a passwd lookup hangs: for
 // what an earlier look of the probe found, or ProcessAccountLookTimedOut. It
-// reads tmux, /proc and the passwd database and changes nothing; the only
-// process it may stop is a ps or pgrep of its own that outlives its look.
+// reads tmux, /proc and the passwd database and changes nothing. The only
+// processes it may stop are its own children that outlive their bound: a ps
+// or pgrep at the end of its look, and a tmux client at the end of tmux's own
+// timeout.
 //
 // It is PrepareProcessAccountProbe and then Observe, both on the calling
 // goroutine, so it may be called only where Prepare may: on the goroutine that
