@@ -429,7 +429,8 @@ func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 // any other relative value, or a relative launch dir that the process did not
 // get as it is, is unknown (relative_config_dir) and flagged.
 func TestProbeProcessAccount_ARelativeValueIsUnknown(t *testing.T) {
-	home, work, _ := probeAccountsFixture(t, "\n[profiles.rel.claude]\nconfig_dir = \"accounts/work\"\n")
+	home, work, _ := probeAccountsFixture(t, "\n[profiles.rel.claude]\nconfig_dir = \"accounts/work\"\n"+
+		"\n[profiles.dotclaude.claude]\nconfig_dir = \".claude\"\n\n[profiles.homeclaude.claude]\nconfig_dir = \"u/.claude\"\n")
 	probe := func(t *testing.T, account, value string) ProcessAccountVerdict {
 		t.Helper()
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
@@ -470,6 +471,21 @@ func TestProbeProcessAccount_ARelativeValueIsUnknown(t *testing.T) {
 			if v := probe(t, "rel", value); !v.Known || !v.Match || v.ExpectedConfigDir != "accounts/work" {
 				t.Fatalf("got %q: verdict = %+v; want a known match on the very dir it was launched with", value, v)
 			}
+		}
+	})
+	t.Run("the default dir under an empty or relative HOME that reads like the launch dir", func(t *testing.T) {
+		// The process got no CLAUDE_CONFIG_DIR, so it did not get the dir it
+		// was launched with: its default dir only reads the same.
+		for _, tc := range []struct{ account, home string }{{"dotclaude", ""}, {"homeclaude", "u"}} {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+				101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: environOf("HOME=" + tc.home)},
+			}})
+			v := ProbeProcessAccount(probeInstance(home, tc.account), 0)
+			want := filepath.Join(tc.home, ".claude")
+			if v.ExpectedConfigDir != want || v.EffectiveConfigDir != want || v.EffectiveSource != ProcessAccountEffectiveDefault {
+				t.Fatalf("HOME=%q: verdict = %+v; want the default dir %s, the same string as the launch dir", tc.home, v, want)
+			}
+			requireUnknown(t, v)
 		}
 	})
 }
