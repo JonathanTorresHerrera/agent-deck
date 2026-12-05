@@ -4370,8 +4370,10 @@ func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
 				sessionLog.Debug("codex_procfd_probe_failed", slog.Int("pid", pid), slog.Any("error", err))
 			}
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex native probe pid %d: %w", pid, err))
-			continue
 		}
+		// Partial paths cannot authorize a binding, but they can disprove it.
+		// Retain observed foreign-home or ambiguous evidence so a later lsof
+		// scan cannot erase it after the conflicting descriptor closes.
 		for _, path := range paths {
 			candidateID, candidateErr := i.acceptedCodexHostRollout(path)
 			probeErr = errors.Join(probeErr, candidateErr)

@@ -280,6 +280,105 @@ func TestCodexForeignNativeStopsFallback(t *testing.T) {
 	require.Zero(t, reads)
 }
 
+func TestCodexPartialNativeEvidence(t *testing.T) {
+	for _, mode := range []string{"foreign", "same_id_two_homes", "distinct_selected", "selected_direct", "selected_fallback", "empty_fallback", "selected_empty_fallback", "selected_failed_fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			bound, id, otherID := uniqueSID(t), uniqueSID(t), uniqueSID(t)
+			f.inst.CodexSessionID, f.inst.runtimeCodexHome = bound, f.home
+			f.inst.CodexDetectedAt = time.Now().Add(-time.Hour)
+			before, account := f.inst.CodexDetectedAt, f.inst.Account
+			selected, other := f.rollout(t, id), f.rollout(t, otherID)
+			foreign := writeRollout(t, t.TempDir(), id, f.inst.ProjectPath, "", "", time.Now())
+			require.Equal(t, id, f.inst.filterCodexProcessProbeCandidate(id))
+			require.Equal(t, otherID, f.inst.filterCodexProcessProbeCandidate(otherID))
+			require.True(t, codexPathInSessions(selected, f.home))
+			require.False(t, codexPathInSessions(foreign, f.home))
+			paths := []string{selected}
+			wantForeign, wantAmbiguous := false, false
+			switch mode {
+			case "foreign":
+				paths, wantForeign = []string{foreign}, true
+			case "same_id_two_homes":
+				paths, wantForeign = []string{selected, foreign}, true
+			case "distinct_selected":
+				paths, wantAmbiguous = []string{selected, other}, true
+			case "empty_fallback":
+				paths = nil
+			}
+			stubCodexPaneProcesses(t, []codexPaneProcess{{pid: 101}}, nil)
+			oldNative, oldLook, oldOutput := procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput
+			t.Cleanup(func() { procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput = oldNative, oldLook, oldOutput })
+			nativeFailure := errors.New("synthetic partial native scan")
+			fallbackFailure := errors.New("synthetic incomplete fallback")
+			var calls []string
+			procfdOpenVnodePaths = func(pid int) ([]string, error) {
+				require.Equal(t, 101, pid)
+				calls = append(calls, "native")
+				return paths, nativeFailure
+			}
+			codexLsofLookPath = func(name string) (string, error) {
+				require.Equal(t, "lsof", name)
+				calls = append(calls, "lookup")
+				return "/synthetic/lsof", nil
+			}
+			codexLsofOutput = func(pid int) ([]byte, error) {
+				require.Equal(t, 101, pid)
+				calls = append(calls, "lsof")
+				// The foreign or conflicting descriptor has closed by this
+				// later scan. Its disappearance cannot erase observed evidence.
+				if mode == "selected_empty_fallback" {
+					return codexLsofFixtureOutput(pid, nil), nil
+				}
+				if mode == "selected_failed_fallback" {
+					return codexLsofFixtureOutput(pid, []string{selected}), fallbackFailure
+				}
+				return codexLsofFixtureOutput(pid, []string{selected}), nil
+			}
+			storage := newTestStorage(t)
+			require.NoError(t, storage.Save([]*Instance{f.inst}))
+			var got, missing string
+			var err error
+			if mode == "selected_direct" {
+				got, err = f.inst.queryCodexSessionFromHostNative([]int{101})
+			} else {
+				got, missing, err = f.inst.queryCodexSessionFromHostNativeOrLsof()
+			}
+			wantFallback := !wantForeign && !wantAmbiguous && mode != "selected_direct"
+			wantCalls := []string{"native"}
+			if wantFallback {
+				wantCalls = append(wantCalls, "lookup", "lsof")
+			}
+			require.Equal(t, wantCalls, calls)
+			require.Empty(t, missing)
+			require.Equal(t, wantForeign, errors.Is(err, errCodexProbeForeignHome))
+			require.Equal(t, wantAmbiguous, errors.Is(err, errCodexProbeAmbiguous))
+			if !wantFallback || mode == "selected_failed_fallback" {
+				require.ErrorIs(t, err, nativeFailure)
+				require.Empty(t, got)
+			} else {
+				require.NoError(t, err)
+				if mode == "selected_empty_fallback" {
+					require.Empty(t, got, "partial native positives cannot survive a complete empty fallback")
+				} else {
+					require.Equal(t, id, got)
+				}
+			}
+			require.Equal(t, mode == "selected_failed_fallback", errors.Is(err, fallbackFailure))
+			require.Equal(t, bound, f.inst.CodexSessionID)
+			require.Equal(t, f.home, f.inst.runtimeCodexHome)
+			require.Equal(t, account, f.inst.Account)
+			require.Equal(t, before, f.inst.CodexDetectedAt)
+			require.NoError(t, storage.Save([]*Instance{f.inst}))
+			rows, _, loadErr := storage.LoadLite()
+			require.NoError(t, loadErr)
+			require.Len(t, rows, 1)
+			require.Equal(t, bound, rows[0].CodexSessionID)
+			require.Equal(t, account, rows[0].Account)
+		})
+	}
+}
+
 func TestCodexRotationHomePersistence(t *testing.T) {
 	for _, foreign := range []bool{false, true} {
 		name := "selected"
