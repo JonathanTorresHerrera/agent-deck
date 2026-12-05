@@ -42,11 +42,18 @@ func TestCodexSwitchCachedIdentityRequiresCompleteOrColdEvidence(t *testing.T) {
 			if tc.pidError {
 				pidErr = errors.New("synthetic incomplete process discovery")
 			}
-			stubCodexPaneOpenPaths(t, []string{currentPath}, fdErr)
+			paths := []string{currentPath}
+			if tc.want == "cached" {
+				// Independent absence can recover only an empty failed snapshot.
+				// A partial path remains conflicting even if a later PID scan is cold.
+				paths = nil
+			}
+			stubCodexPaneOpenPaths(t, paths, fdErr)
 			stubCodexPaneProcessPIDs(t, tc.pids, pidErr)
 			id, err := resolveCurrentCodexIdentity(f.inst, nil)
 			if tc.want == "" {
 				require.ErrorContains(t, err, "uncertain Codex session ID")
+				require.ErrorIs(t, err, errCodexIdentityConflict)
 				require.ErrorIs(t, err, fdErr)
 				require.Empty(t, id)
 				storage := newTestStorage(t)

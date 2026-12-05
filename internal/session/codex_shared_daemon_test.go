@@ -370,6 +370,10 @@ func TestCodexSharedDaemon_HomeDriftIncompleteProbeNeverBinds(t *testing.T) {
 			require.Empty(t, codexProcessHome(f.inst))
 			id, err := resolveCurrentCodexIdentity(f.inst, nil)
 			require.ErrorContains(t, err, "uncertain Codex session ID")
+			if failedProbe == "own-files" {
+				require.ErrorIs(t, err, errCodexIdentityConflict)
+				require.ErrorIs(t, err, probeErr)
+			}
 			require.Empty(t, id)
 			require.Empty(t, f.inst.CodexSessionID)
 		})

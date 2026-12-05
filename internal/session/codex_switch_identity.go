@@ -33,7 +33,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	home := inst.getCodexHomeDir()
 	paths, probeErr := codexPaneOwnPaths(inst)
 	if probeErr != nil && len(paths) > 0 {
-		return "", fmt.Errorf("%w: incomplete own-process paths cannot be superseded by a cold snapshot: %w", errCodexIdentityConflict, probeErr)
+		return "", fmt.Errorf("%w: uncertain Codex session ID: incomplete own-process paths cannot be superseded by a cold snapshot: %w", errCodexIdentityConflict, probeErr)
 	}
 	if probeErr == nil {
 		liveHome, err := codexProcessHomeFromPaths(inst, paths)
