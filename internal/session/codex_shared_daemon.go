@@ -389,14 +389,10 @@ func codexPSValueMayHideDaemon(args []string) bool {
 }
 
 // codexProcessPSProbe is the actual fallback decision, with only the second
-// ps read injected. Both pane and shared ownership need comm because a lossy
-// executable prefix can look exactly like a Codex path, even with daemon flags.
+// ps read injected. Both ownership and a complete negative need comm: args
+// may contain only a basename, or an overwritten argv[0], hiding a package
+// executable. Missing comm must not certify that the pane is cold.
 func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, shared bool, err error) {
-	codex, shared, err = codexProcessPSKind("", args)
-	if !strings.Contains(strings.ToLower(args), "codex") &&
-		!strings.Contains(filepath.ToSlash(args), "/app-server-daemon/") {
-		return codex, shared, err
-	}
 	comm, commErr := readComm()
 	if commErr != nil || strings.TrimSpace(string(comm)) == "" {
 		return false, false, errors.New("codex process probe: incomplete ps executable identity")
@@ -547,13 +543,19 @@ func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 		if codexThreadWriterLockPathRE.MatchString(path) && !strings.HasPrefix(path, lockDir) {
 			return nil
 		}
-		if id := codexOpenFileThread(path, lockDir); id != "" && codexConversationFile(path, id, home) {
+		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
+			return nil
+		}
+		if id := codexOpenFileThreadInHome(path, home); id != "" && codexConversationFile(path, id, home) {
 			return nil
 		}
 	}
 	byThread := map[string][]string{}
 	for _, path := range shared {
-		if id := codexOpenFileThread(path, lockDir); id != "" && codexConversationFile(path, id, home) {
+		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
+			return nil
+		}
+		if id := codexOpenFileThreadInHome(path, home); id != "" && codexConversationFile(path, id, home) {
 			byThread[id] = append(byThread[id], path)
 		}
 	}
@@ -597,6 +599,43 @@ func codexOpenFileThread(path, lockDir string) string {
 	return ""
 }
 
+// A descriptor resolves a symlinked sessions directory to its physical name.
+// Filename-only identity is allowed only inside the resolved target directory;
+// normal /sessions/ paths retain their identity for cross-home conflict checks.
+func codexRolloutThreadInHome(path, home string) string {
+	if id := extractCodexSessionIDFromPath(path); id != "" {
+		return id
+	}
+	id := codexRolloutFileID(path)
+	if id == "" || !codexPathInSessions(path, home) {
+		return ""
+	}
+	return id
+}
+
+func codexRolloutFileID(path string) string {
+	name := "/sessions/alias/" + filepath.Base(path)
+	match := codexSessionIDPathPatternRE.FindStringSubmatch(name)
+	if len(match) == 2 && match[0] == name {
+		return match[1]
+	}
+	return ""
+}
+
+func codexPathInSessions(path, home string) bool {
+	dir := canonicalDir(filepath.Join(ExpandPath(home), "sessions"))
+	relative, err := filepath.Rel(dir, canonicalDir(path))
+	return err == nil && !filepath.IsAbs(relative) && relative != "." && relative != ".." &&
+		!strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func codexOpenFileThreadInHome(path, home string) string {
+	if id := codexRolloutThreadInHome(path, home); id != "" {
+		return id
+	}
+	return codexOpenFileThread(path, codexWriterLockDir(home))
+}
+
 // Keep the existing UUID grammar without requiring the resolved directory to
 // retain its original name. Matching the whole filename rejects suffix data.
 func codexWriterLockFileID(path string) string {
@@ -614,13 +653,25 @@ func codexWriterLockFileID(path string) string {
 // fresh composer holds only its lock; a rollout mid-write) counts, so it can
 // never hide a second conversation.
 func codexConversationFile(path, id, home string) bool {
-	var meta codexThreadMeta
-	if extractCodexSessionIDFromPath(path) != "" {
-		meta = readCodexRolloutThreadMeta(path)
-	} else {
-		meta, _ = codexThreadMetaForSession(id, home)
+	rollout := path
+	if codexRolloutThreadInHome(path, home) == "" {
+		lockHome := home
+		dir := filepath.Dir(path)
+		if canonicalDir(dir) != canonicalDir(codexWriterLockDir(home)) {
+			if filepath.Base(dir) != "thread-writer-locks" {
+				return true // A resolved lock of unknown origin cannot be excluded.
+			}
+			lockHome = filepath.Dir(dir)
+		}
+		rollout = codexRolloutPathInHome(id, lockHome)
 	}
-	return !meta.valid || (!meta.Exec && meta.ThreadSource != "subagent")
+	// Metadata can exclude evidence only when this actual file names the
+	// observed ID. The ID-only cache cannot establish its home or provenance.
+	head, ok := readCodexRolloutHead(rollout)
+	if !ok || head.ID != id {
+		return true
+	}
+	return !head.Exec && !head.Subagent
 }
 
 // codexPaneExists reports whether the instance's tmux pane exists. Test seam.

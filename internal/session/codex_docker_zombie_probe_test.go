@@ -2,6 +2,7 @@ package session
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ func TestCodexDockerEmptyCmdlineRequiresConfirmedZombie(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newContainerOwnerProbeFixture(t)
+			containerProbeEmptyXargs(t)
 			f.writeProcess(t, "100", nil, containerProbeRider)
 			if err := os.WriteFile(filepath.Join(f.root, "100", "cmdline"), []byte(tc.cmdline), 0o600); err != nil {
 				t.Fatal(err)
@@ -52,6 +54,39 @@ func TestCodexDockerEmptyCmdlineRequiresConfirmedZombie(t *testing.T) {
 			}
 		})
 	}
+}
+
+// GNU xargs invokes its command for empty input; BSD xargs can also discard
+// empty NUL records. Model both cases explicitly, preserving the empty argv
+// elements. Records with nonempty text still pass through the real decoder.
+// Bash's NUL-aware read does not interpret argument text on either CI platform.
+func containerProbeEmptyXargs(t *testing.T) {
+	t.Helper()
+	realXargs, err := exec.LookPath("xargs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	const script = `#!/bin/bash
+[ "$1" = -0 ] || exit 1
+shift
+values=()
+while IFS= read -r -d '' value; do values+=("$value"); done
+if [ -n "$value" ]; then values+=("$value"); fi
+nonempty=0
+for value in "${values[@]}"; do
+	if [ -n "$value" ]; then nonempty=1; fi
+done
+if [ "$nonempty" -eq 0 ]; then
+	exec "$@" "${values[@]}"
+fi
+printf '%s\0' "${values[@]}" | "$PROBE_REAL_XARGS" -0 "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "xargs"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROBE_REAL_XARGS", realXargs)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // The real Docker probe entry point receives only a fixed synthetic command's

@@ -145,6 +145,7 @@ jobs:
             internal/nativeprovider/testdata/native-chain-proxy/main.go \
             internal/nativeprovider/testdata/native-chain-proxy/main_test.go \
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
+            internal/session/codex_live_rollout.go \
             internal/session/codex_live_thread_test.go \
             internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
             internal/session/codex_host_probe_evidence_test.go \
@@ -156,6 +157,7 @@ jobs:
             internal/session/codex_switch_identity_test.go \
             internal/session/codex_switch_home_alias_test.go \
             internal/session/codex_switch_observation_consistency_test.go \
+            internal/session/codex_identity_snapshot_test.go \
             internal/session/account_switch_test.go internal/session/harness_switch_failure_test.go \
             internal/session/codex_status_pass_regression_test.go internal/session/claude_response_peer_recovery_test.go \
             internal/session/claude_response_moved_project_test.go \

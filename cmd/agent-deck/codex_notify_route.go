@@ -24,9 +24,10 @@ import (
 //   - daemon: Codex's shared app-server. Its environment names whichever TUI
 //     started it and says nothing about the thread. Only the session store
 //     can: the event goes to the one session bound to the thread, or nowhere.
-//   - unconfirmed: a Codex-like executable has an unsupported name. It may
-//     be a daemon, so it also requires a stored binding, without env fallback.
-//   - unknown: the parent could not be read or is not Codex. The store
+//   - unconfirmed: a Codex-like executable has an unsupported name, or PS
+//     evidence is incomplete. It may be a daemon, so it requires a stored
+//     binding, without env fallback.
+//   - unknown: a non-PS parent observation failed or the parent is not Codex. The store
 //     decides when it can; otherwise the event keeps its old destination
 //     without evidence, so it can bootstrap an unbound session but never move
 //     a bound one.
@@ -68,8 +69,9 @@ var codexNotifyProcs = struct {
 var codexNotifySourceOf = classifyCodexNotifySource
 
 // classifyCodexNotifySource walks up from the notify's parent through
-// wrappers such as env or sh to the first Codex process. A read error, a
-// non-Codex parent or a chain longer than a few wrappers is unknown.
+// wrappers such as env or sh to the first Codex process. Incomplete PS
+// observations are unconfirmed; other read errors, a non-Codex parent or
+// a chain longer than a few wrappers are unknown.
 func classifyCodexNotifySource() codexNotifySource {
 	pid := codexNotifyProcs.parent()
 	for hop := 0; hop < 4 && pid > 1; hop++ {
@@ -140,15 +142,23 @@ func processArgv(pid int) ([]string, error) {
 	} else if _, statErr := os.Stat("/proc/self/cmdline"); statErr == nil {
 		return nil, err
 	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	comm, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+	return codexNotifyReadPS(func(field string) ([]byte, error) {
+		// #nosec G204 -- fixed ps command, integer PID, and the two fields below.
+		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", field).Output()
+	})
+}
+
+// A failed PS observation is not a complete unrelated-process observation.
+// Keep that distinction through classification so inherited environment IDs
+// cannot bypass the stored-owner requirement when either read fails.
+func codexNotifyReadPS(read func(string) ([]byte, error)) ([]string, error) {
+	comm, err := read("comm=")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(session.ErrCodexPSArgvUncertain, err)
 	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	args, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	args, err := read("args=")
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(session.ErrCodexPSArgvUncertain, err)
 	}
 	return codexNotifyArgvFromPS(string(comm), string(args))
 }

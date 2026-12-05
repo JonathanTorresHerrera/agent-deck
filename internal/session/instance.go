@@ -4033,7 +4033,15 @@ case "${1##*/}" in
 					case "$arg" in *[cC][oO][dD][eE][xX]*|*/app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
 				done
 				printf 'unrelated-node\n'; exit 0 ;;
-			''|-*) printf 'incomplete\n'; exit 0 ;;
+			'') printf 'incomplete\n'; exit 0 ;;
+			-*)
+				# Unknown Node options cannot establish a Codex owner. With
+				# no Codex/package marker anywhere, a confirmed Node image
+				# can still exclude this unrelated process without its FDs.
+				for arg in "$@"; do
+					case "$arg" in *[cC][oO][dD][eE][xX]*|*/app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
+				done
+				printf 'unrelated-node\n'; exit 0 ;;
 			*/app-server-daemon/*) printf 'shared-node\n'; exit 0 ;;
 		esac
 		case "${1##*/}" in
@@ -4424,18 +4432,24 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 			_ = i.tmuxSession.SetEnvironment("CODEX_SESSION_ID", id)
 		}
 		return ""
+	} else if errors.Is(err, errCodexIdentityConflict) {
+		// A later narrower process scan or stale environment must not erase
+		// the confirmed conflict or publish a different binding.
+		return ""
 	}
 	envSessionID := ""
 
-	// 1. Try to read from tmux environment first (authoritative if set)
+	// 1. Retain the tmux value as a hint unless independent process discovery
+	// proves the pane cold. A live or incompletely observed pane cannot publish
+	// an environment candidate after its own identity resolver refused it.
 	if i.tmuxSession != nil {
 		if sessionID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && sessionID != "" && !i.shouldRejectCodexSubagentRebind(sessionID) {
 			envSessionID = sessionID
-			if i.CodexSessionID != sessionID {
+			if pids, err := codexPaneProcessPIDs(i); err == nil && len(pids) == 0 {
 				i.CodexSessionID = sessionID
+				i.CodexDetectedAt = time.Now()
+				i.recordCodexOwnership(sessionID)
 			}
-			i.CodexDetectedAt = time.Now()
-			i.recordCodexOwnership(i.CodexSessionID)
 		}
 	}
 
@@ -9308,12 +9322,6 @@ func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (s
 	})
 
 	for _, c := range candidates {
-		// The caller checked the original binding before recovery. A later
-		// candidate needs its own check: same-project mtimes (including the
-		// whole-second persisted start boundary) are not session ownership.
-		if i.claudeResponseCandidateBelongsToPeer(c.id, peers) {
-			continue
-		}
 		// Issue #2299: this scan exists to recover THIS instance's own
 		// conversation after it rolls over (/clear or compaction), not to
 		// adopt some other session's transcript that merely lives in the
@@ -9326,6 +9334,12 @@ func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (s
 		// means "unknown" and does not filter, preserving prior recovery
 		// behavior for those records.
 		if !i.LastStartedAt.IsZero() && c.mod.Before(i.LastStartedAt) {
+			continue
+		}
+		// The caller checked the original binding before recovery. A later
+		// candidate needs its own check: same-project mtimes (including the
+		// whole-second persisted start boundary) are not session ownership.
+		if i.claudeResponseCandidateBelongsToPeer(c.id, peers) {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(projectDir, c.id+".jsonl"))

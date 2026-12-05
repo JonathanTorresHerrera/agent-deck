@@ -39,6 +39,7 @@ type codexRolloutHead struct {
 	ID       string
 	Cwd      string
 	Subagent bool
+	Exec     bool
 	// UserThread: thread_source "user", no parent thread, not `codex exec`.
 	UserThread bool
 }
@@ -72,7 +73,7 @@ func readCodexRolloutHead(path string) (codexRolloutHead, bool) {
 	var source string
 	_ = json.Unmarshal(p.Source, &source)
 	user := !sub && p.ThreadSource == "user" && source != "exec"
-	return codexRolloutHead{ID: p.ID, Cwd: p.Cwd, Subagent: sub, UserThread: user}, true
+	return codexRolloutHead{ID: p.ID, Cwd: p.Cwd, Subagent: sub, Exec: source == "exec", UserThread: user}, true
 }
 
 func canonicalDir(p string) string {

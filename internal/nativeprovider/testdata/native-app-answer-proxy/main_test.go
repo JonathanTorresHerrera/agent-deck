@@ -1156,15 +1156,13 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 					if os.WriteFile(filepath.Join(root, target), raw, 0600) != nil {
 						t.Fatal("equal-byte replacement")
 					}
-					if target == pending {
-						if statAt(store.fd, target, &replacement, atSymlinkNoFollow) != nil || replacement.Dev == original.Dev && replacement.Ino == original.Ino {
-							t.Fatal("replacement must have a distinct inode")
-						}
-						var err error
-						replacementBytes, err = os.ReadFile(filepath.Join(root, target))
-						if err != nil || !bytes.Equal(replacementBytes, raw) {
-							t.Fatal("replacement body fixture")
-						}
+					if statAt(store.fd, target, &replacement, atSymlinkNoFollow) != nil || replacement.Dev == original.Dev && replacement.Ino == original.Ino {
+						t.Fatal("replacement must have a distinct inode")
+					}
+					var err error
+					replacementBytes, err = os.ReadFile(filepath.Join(root, target))
+					if err != nil || !bytes.Equal(replacementBytes, raw) {
+						t.Fatal("replacement body fixture")
 					}
 					injected++
 				}
@@ -1235,6 +1233,13 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 						got, e := os.ReadFile(filepath.Join(root, pending))
 						if e != nil || !bytes.Equal(got, replacementBytes) || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || after.Dev != replacement.Dev || after.Ino != replacement.Ino {
 							t.Fatal("rollback changed the replacement pending record")
+						}
+					}
+					if kind == "final-after-link" {
+						var after unix.Stat_t
+						got, e := os.ReadFile(filepath.Join(root, name))
+						if e != nil || !bytes.Equal(got, replacementBytes) || statAt(store.fd, name, &after, atSymlinkNoFollow) != nil || after.Dev != replacement.Dev || after.Ino != replacement.Ino {
+							t.Fatal("rollback changed the replacement final record")
 						}
 					}
 				}
@@ -1475,19 +1480,38 @@ func TestOriginalBindingRejectsNumericMissingDuplicateAndLegacyClockShape(t *tes
 }
 
 func TestPrivateStoreRootDoesNotInheritSymlinkedTempBase(t *testing.T) {
-	base := privateStoreRoot(t)
+	// Do not initialize testing's temporary parent before setting either base.
+	base, err := os.MkdirTemp("/tmp", "nap-base-")
+	if err != nil {
+		t.Fatal("controlled temporary base")
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(base); err != nil {
+			t.Error("controlled temporary base cleanup")
+		}
+	})
 	link := filepath.Join(base, "temp-link")
 	if os.Symlink("/tmp", link) != nil {
 		t.Fatal("controlled temp symlink")
 	}
 	t.Setenv("TMPDIR", link)
+	t.Setenv("GOTMPDIR", link)
 	root := privateStoreRoot(t)
 	store, err := openStore(root)
 	if err != nil {
 		t.Fatal("explicit private base rejected")
 	}
 	defer store.close(nil)
-	if other, err := openStore(filepath.Join(link, filepath.Base(root))); err == nil {
+	alias := filepath.Join(link, filepath.Base(root))
+	actual, err := os.Stat(root)
+	if err != nil {
+		t.Fatal("private root fixture")
+	}
+	aliased, err := os.Stat(alias)
+	if err != nil || !os.SameFile(actual, aliased) {
+		t.Fatal("negative alias must resolve to the same private root")
+	}
+	if other, err := openStore(alias); err == nil {
 		other.close(nil)
 		t.Fatal("symlinked ancestor accepted")
 	}
@@ -2082,9 +2106,6 @@ func TestPollableAccept(t *testing.T) {
 		t.Fatal("owned listener duplicate")
 	}
 	defer file.Close()
-	if file.SetReadDeadline(time.Now().Add(time.Second)) != nil {
-		t.Fatal("pollable listener deadline")
-	}
 	raw, err := file.SyscallConn()
 	if err != nil {
 		t.Fatal("pollable listener raw connection")
@@ -2126,6 +2147,9 @@ func TestPollableAccept(t *testing.T) {
 		return accepted, address, err
 	}
 	s, _, _ := fixture(t)
+	if file.SetReadDeadline(time.Now().Add(5*time.Second)) != nil {
+		t.Fatal("pollable listener deadline")
+	}
 	conn, end, cutoff, err := s.acceptConnection(context.Background(), raw.Read, acceptOps{accept: accept, convert: net.FileConn, close: (*os.File).Close})
 	if err != nil || conn == nil || end.IsZero() || cutoff != int64(105*time.Second) || attempts != 2 || client == nil {
 		t.Fatal("actual pollable listener acceptance")

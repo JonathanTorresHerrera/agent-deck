@@ -146,20 +146,13 @@ func (i *Instance) LiveCodexThreadID() string {
 // not turn shared confirmation into own-process authority. The second result
 // reports ambiguity between observed thread IDs.
 func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
-	lockDir := filepath.Join(ExpandPath(home), "thread-writer-locks")
-	if resolved, err := filepath.EvalSymlinks(lockDir); err == nil {
-		lockDir = resolved
-	}
-	lockDir += string(filepath.Separator)
 	owned := ""
 	for _, path := range paths {
-		id := codexOpenFileThread(path, lockDir)
-		if extractCodexSessionIDFromPath(path) != "" {
-			if head, ok := readCodexRolloutHead(path); ok && head.Subagent {
-				continue
-			}
+		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
+			return "", true // A resolved rollout of unknown origin is not absence.
 		}
-		if id == "" || CodexSubagentThread(id, home) {
+		id := codexOpenFileThreadInHome(path, home)
+		if id == "" || !codexConversationFile(path, id, home) {
 			continue
 		}
 		if owned != "" && owned != id {

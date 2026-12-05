@@ -54,6 +54,8 @@ func TestCodexPSUnconfirmedDaemonCannotBootstrap(t *testing.T) {
 		{"confirmed reader", "/opt/bin/codex tools/read-rollout app-server", "/opt/bin/codex tools/read-rollout", false},
 		{"confirmed daemon", "/opt/bin/codex app-server", "/opt/bin/codex", false},
 		{"confirmed package daemon", "/srv/packages/app-server-daemon/bin/server --listen", "/srv/packages/app-server-daemon/bin/server", true},
+		{"package_basename", "app-server --listen unix://", "/srv/packages/app-server-daemon/bin/app-server", true},
+		{"basename_missing_comm", "app-server --listen unix://", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)

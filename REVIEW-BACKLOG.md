@@ -7,7 +7,7 @@ Each finding below records the reviewer leg and its disposition. Historical defe
 | Severity | Where | Finding | Leg | Verdict / next step |
 |---|---|---|---|---|
 | Low | `internal/session/codex_switch_identity.go`, disk branch of `resolveCurrentCodexIdentityInHome` (called by `resolveCurrentCodexIdentity`) | The resolver first inspects owned open files. When the disk scan finds exactly one candidate, a matching `ownThread` returns immediately. On a nonmatch it calls `codexPaneProcessPIDs` directly; only empty own identity plus a completed no-process result permits the disk candidate. The earlier `liveCodexBootstrapEvidence` measurement target and probe-before-match order are historical. Platform and fallback costs have not been measured; no fixed extra-fork count is established. | DeepSeek (rated Medium); corrected by CodeRabbit PR #29 comments 4795419744 and 4806769432 | **Performance follow-up; the ownership guard remains necessary.** Measure the matching-own fast path and nonmatching PID-probe path separately before proposing reuse, preserving probe completeness, current ownership and refusal behavior. |
-| — | `resolveCurrentCodexIdentity`, disk branch, unbound instances | An **unbound** session can still bootstrap onto a sibling's thread in the same project. This happens when that thread starts after this launch and before the session's own first turn. The gap is older than the daemon: the disk branch never reads writer locks, so TUI-mode panes are exposed before their first turn too. | Codex (design pass), Grok (design pass) | **Real; it is not this PR's change, and it is documented in PR #26.** Next step: give a fresh TUI-mode pane its writer-lock evidence before the disk branch. Riders have no evidence of their own at bootstrap: their pane holds nothing, and #25 drops daemon notifies for unbound threads. They need a design decision. |
+| — | `resolveCurrentCodexIdentity`, disk branch, unbound instances | Own writer-lock evidence is checked before disk fallback: a readable matching rollout can establish the own thread, and an unresolved or conflicting lock prevents adopting a different candidate. The remaining window is after launch but before the process probe sees the pane's Codex process: an unbound instance with no own thread and a complete no-process result can adopt the single newer user rollout in its cwd. Visible or incomplete process evidence refuses that unmatched candidate. | Codex (design pass), Grok (design pass); narrowed by CodeRabbit PR #29 comment 4808879541 | **Bootstrap design follow-up.** Evaluate whether an unbound pane must wait for positive own-process or writer-lock evidence instead of adopting a disk candidate during that launch window. Preserve current lock handling and matching-own recovery. Riders with no own evidence also need an explicit bootstrap design; #25 drops daemon notifications for unbound threads. |
 
 ### Re-review of `fc8ebeca..2c590363` (the classifier fix cd8c7a3f and this file, 2026-11-27)
 
@@ -81,3 +81,20 @@ The direct Eval fallback still shares the outer Go watchdog, and actual private
 App/end-to-end evidence remains open. The review's TruffleHog exit 1 on three
 named and five unspecified files is an incomplete scan, not a clean result or
 a reported secret; five configuration warnings also remain separate.
+
+### Component publication ordering (review 6200277962, comment 4808879510)
+
+The Answer component file can become readable before its publication descriptor,
+store and namespace descriptors finish closing. Both listener handles close first.
+The component's `status: passed` covers its exchange checks only: its existing
+`unclaimed.childProcessSettled` and `unclaimed.parentCleanupVerified` fields stay
+false. Terminal acceptance additionally requires the parent's successful-exit and
+owned-process settlement checks. A late close error makes the child exit nonzero;
+the existing fault tests retain that failure and keep the component ineligible
+through the pending marker. Already readable bytes alone cannot establish acceptance.
+
+The review correctly identified the early readability, and acknowledged that the
+parent checks prevent false acceptance. Comments now state this boundary explicitly.
+The existing protocol keeps terminal acceptance in the parent; this child result
+remains provisional. Reading this file alone never establishes native/App or
+cleanup acceptance.

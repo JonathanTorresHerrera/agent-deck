@@ -277,7 +277,7 @@ func TestCodexSharedDaemon_HomeDriftRefusesOwnWriterLock(t *testing.T) {
 					require.Equal(t, rider, codexOpenFileThread(shared[0], codexWriterLockDir(changedHome)), "rollout recognition alone does not establish pane ownership")
 					if metadata == "subagent-in-changed-home" {
 						writeRollout(t, changedHome, host, f.inst.ProjectPath, uniqueSID(t), "", time.Now().Add(-48*time.Hour))
-						require.False(t, codexConversationFile(ownLock, host, changedHome), "unrelated metadata must not erase the own-lock fence")
+						require.True(t, codexConversationFile(ownLock, host, changedHome), "only the actual old-home metadata may exclude its own lock")
 					}
 
 					require.Empty(t, f.inst.codexSharedDaemonEvidence([]string{ownLock}, shared))
@@ -1015,7 +1015,7 @@ func TestCodexProcessPSProbeRecoversOrdinarySpacedExecutable(t *testing.T) {
 		{"spaced package executable", "/srv/Agent Home/packages/app-server-daemon/bin/server --listen unix://", "/srv/Agent Home/packages/app-server-daemon/bin/server", nil, true, true, true, false},
 		{"confirmed ordinary comm", "/opt/bin/codex resume", "/opt/bin/codex", nil, true, true, false, false},
 		{"confirmed daemon comm", "/opt/bin/codex app-server", "/opt/bin/codex", nil, true, false, false, true},
-		{"unrelated fast path", "/bin/sh -c read", "", nil, false, false, false, false},
+		{"unrelated fast path", "/bin/sh -c read", "/bin/sh", nil, true, false, false, false},
 		{"comm denied", "/Users/First Last/tools/codex resume", "", os.ErrPermission, true, false, false, true},
 		{"comm empty", "/Users/First Last/tools/codex resume", "", nil, true, false, false, true},
 		{"spaced script remains unresolved", "node /Users/First Middle Last/tools/codex.js resume", "node", nil, true, false, false, true},
@@ -1047,6 +1047,8 @@ func TestCodexPSExecutableEvidence(t *testing.T) {
 		{"native_owner", "/opt/bin/codex", "/opt/bin/codex resume", true, false, false},
 		{"native_exe_owner", "/opt/bin/codex.exe", "/opt/bin/codex.exe resume", true, false, false},
 		{"package_daemon", "/opt/app-server-daemon/bin/codex-real", "/opt/app-server-daemon/bin/codex-real app-server", true, true, false},
+		{"package_basename", "/srv/packages/app-server-daemon/bin/app-server", "app-server --listen unix://", true, true, false},
+		{"package_overwritten_argv", "/srv/packages/app-server-daemon/bin/app-server", "worker --listen unix://", true, true, false},
 		{"unrelated_data", "/usr/bin/less", "/usr/bin/less /tmp/codex-real app-server", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1068,6 +1070,77 @@ func TestCodexPSExecutableEvidence(t *testing.T) {
 				require.NoError(t, argvErr)
 				require.Equal(t, ArgvFromPS(tc.comm, tc.args), argv)
 			}
+		})
+	}
+}
+
+func TestCodexPSCommNotCold(t *testing.T) {
+	for _, tc := range []struct {
+		name, args, comm string
+		readErr          error
+		cold             bool
+	}{
+		{"package_basename", "app-server --listen unix://", "/srv/packages/app-server-daemon/bin/app-server", nil, false},
+		{"unreadable_basename", "worker --listen unix://", "", os.ErrPermission, false},
+		{"empty_comm", "worker --listen unix://", "", nil, false},
+		{"confirmed_unrelated", "worker --listen unix://", "/usr/bin/worker", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			id := uniqueSID(t)
+			rollout := f.rollout(t, id)
+			f.inst.CodexSessionID = id
+			beforeHome := f.inst.runtimeCodexHome
+			before, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			beforeInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			stubCodexPaneProcesses(t, nil, nil)
+			oldExists := codexPaneExists
+			t.Cleanup(func() { codexPaneExists = oldExists })
+			codexPaneExists = func(*Instance) bool { return true }
+			commReads, fileReads := 0, 0
+			probe := func() ([]codexPaneProcess, error) {
+				codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+					commReads++
+					return []byte(tc.comm), tc.readErr
+				})
+				if !codex {
+					return nil, err
+				}
+				return []codexPaneProcess{{pid: 101, shared: shared}}, err
+			}
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) { return probe() }
+			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				procs, err := probe()
+				var pids []int
+				for _, proc := range procs {
+					pids = append(pids, proc.pid)
+				}
+				return pids, err
+			}
+			codexProcessOpenFiles = func(int) ([]string, error) {
+				fileReads++
+				return []string{rollout, f.lock(id)}, nil
+			}
+			got, err := resolveCurrentCodexIdentity(f.inst, nil)
+			if tc.cold {
+				require.NoError(t, err)
+				require.Equal(t, id, got, "completed unrelated observations retain safe cold recovery")
+			} else {
+				require.Error(t, err)
+				require.Empty(t, got, "a daemon or unread kernel identity cannot certify a cold cached binding")
+			}
+			require.Positive(t, commReads)
+			require.Zero(t, fileReads, "the shared process cannot supply own descriptors")
+			require.Equal(t, id, f.inst.CodexSessionID)
+			require.Equal(t, beforeHome, f.inst.runtimeCodexHome)
+			after, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			afterInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.True(t, os.SameFile(beforeInfo, afterInfo))
 		})
 	}
 }

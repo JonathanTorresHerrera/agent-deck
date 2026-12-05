@@ -475,6 +475,83 @@ func TestCodexNotify_LossyPSRequiresStoredBinding(t *testing.T) {
 	})
 }
 
+func TestCodexNotifyPSFailure(t *testing.T) {
+	for _, field := range []string{"comm=", "args="} {
+		t.Run(field, func(t *testing.T) {
+			testCodexNotifyRequiresStoredBinding(t, func() ([]string, error) {
+				calls := []string{}
+				cause := errors.New("synthetic ps read refused")
+				argv, err := codexNotifyReadPS(func(got string) ([]byte, error) {
+					calls = append(calls, got)
+					if got == field {
+						return nil, cause
+					}
+					if got != "comm=" {
+						t.Fatalf("unexpected observation after failed read: %q", got)
+					}
+					return []byte("/srv/packages/app-server-daemon/bin/server"), nil
+				})
+				wantCalls := 1
+				if field == "args=" {
+					wantCalls = 2
+				}
+				if len(calls) != wantCalls || calls[0] != "comm=" || calls[len(calls)-1] != field {
+					t.Fatalf("PS observations = %v, want comm then the failed field", calls)
+				}
+				if argv != nil || !errors.Is(err, session.ErrCodexPSArgvUncertain) || !errors.Is(err, cause) {
+					t.Fatalf("failed observation lost typed uncertainty or cause: %v, %v", argv, err)
+				}
+				return argv, err
+			})
+		})
+	}
+}
+
+func TestCodexNotifyPSComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm, args string
+		want             codexNotifySource
+	}{
+		{"pane", "/opt/bin/codex", "codex resume thread", codexNotifyFromPane},
+		{"package_basename", "/srv/packages/app-server-daemon/bin/app-server", "app-server --listen unix://", codexNotifyFromDaemon},
+		{"unrelated", "/usr/bin/python3", "python3 worker.py", codexNotifyFromUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := codexNotifyProcs
+			t.Cleanup(func() { codexNotifyProcs = previous })
+			codexNotifyProcs.parent = func() int { return 100 }
+			calls := []string{}
+			codexNotifyProcs.argv = func(pid int) ([]string, error) {
+				if pid != 100 {
+					t.Fatalf("unexpected parent PID: %d", pid)
+				}
+				return codexNotifyReadPS(func(field string) ([]byte, error) {
+					calls = append(calls, field)
+					switch field {
+					case "comm=":
+						return []byte(tc.comm), nil
+					case "args=":
+						return []byte(tc.args), nil
+					default:
+						t.Fatalf("unexpected PS field: %q", field)
+						return nil, errors.New("unexpected field")
+					}
+				})
+			}
+			codexNotifyProcs.ppid = func(int) (int, error) {
+				t.Fatal("complete source classification must not inherit ancestor authority")
+				return 0, errors.New("unexpected parent lookup")
+			}
+			if got := classifyCodexNotifySource(); got != tc.want {
+				t.Fatalf("classification = %v, want %v", got, tc.want)
+			}
+			if len(calls) != 2 || calls[0] != "comm=" || calls[1] != "args=" {
+				t.Fatalf("PS observation order = %v", calls)
+			}
+		})
+	}
+}
+
 func TestCodexNotifyUnresolvedNode(t *testing.T) {
 	for _, tc := range []struct {
 		name string

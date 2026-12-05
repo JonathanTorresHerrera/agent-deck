@@ -991,6 +991,9 @@ func (s *scenario) idle(store *store, digest string) error {
 func (s *scenario) component(protocol string) map[string]any {
 	v := map[string]any{"protocol": protocol, "pid": os.Getpid(), "uid": os.Geteuid(), "nativePid": s.ready.PID, "bindingSha256": s.ready.BindingSHA256, "binding": s.ready.Binding, "source": s.ready.Source, "incarnation": s.ready.Incarnation, "epoch": s.ready.Epoch, "nativeThreadId": s.ready.NativeThreadID, "limits": fixedLimits, "scenarioEndMonotonicNs": s.ready.ScenarioEndMonotonicNS, "timeNamespace": s.ready.TimeNamespace}
 	if protocol == "ops-native-app-answer-proxy-v1" {
+		// This is a provisional component result, not terminal acceptance.
+		// The parent must also verify successful process exit and settlement;
+		// the unclaimed fields below deliberately remain false in this record.
 		v["status"] = "passed"
 		v["actionCommitment"] = s.commitment
 		v["receipt"] = s.recovered
@@ -1215,6 +1218,9 @@ func run() (err error) {
 			if store.revalidate() != nil || s.fence(ctx) != nil {
 				return refused
 			}
+			// Both listener handles are closed. Publication, store and namespace
+			// descriptors settle afterward; a close failure makes run fail and
+			// prevents the parent from accepting this component record.
 			if e = store.publish("app-proxy-answer.json", s.component("ops-native-app-answer-proxy-v1"), end); e != nil {
 				return e
 			}
