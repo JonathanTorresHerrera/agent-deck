@@ -61,7 +61,7 @@ func TestStopWithOptionsTimeoutKillsThrowawayPane(t *testing.T) {
 	if err := inst.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = inst.StopWithOptions(StopOptions{Force: true}) })
+	t.Cleanup(func() { _, _ = inst.StopWithOptions(StopOptions{Force: true}); inst.waitForFastDeathWatchers() })
 	// The throwaway pane has no Claude composer. Exit submission is withheld,
 	// then the bounded timeout must invoke the synchronous kill path.
 	inst.Tool = "claude"

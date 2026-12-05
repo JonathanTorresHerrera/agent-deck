@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 func dividerIndex(h *Home) int {
@@ -328,6 +329,14 @@ func TestSkipDividerNavigationGlidesPast(t *testing.T) {
 }
 
 func TestCycleGroupViewPreservesRemoteSessionSelection(t *testing.T) {
+	// The t key saves the view mode in the profile, and this test leaves it on
+	// active-on-top: give it a profile of its own, so later tests do not start
+	// in that mode.
+	setXDGTestHome(t)
+	// NewHome makes its database the global one when none is set: put the
+	// global back before this test's home is removed.
+	prevDB := statedb.GetGlobal()
+	t.Cleanup(func() { statedb.SetGlobal(prevDB) })
 	home, _ := buildTwoGroupHome(t)
 	setOnlySessionRunning(t, home, "a1")
 	addRemoteFixture(home)

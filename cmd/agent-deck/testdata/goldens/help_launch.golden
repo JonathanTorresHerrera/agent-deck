@@ -8,6 +8,12 @@ prompt refuses it, and so does a Claude pane that tmux can't confirm. The
 command then says "started, message not sent" and exits 1 (with --json,
 "message_sent" is false).
 
+If the new Claude process runs on another account than the one it was
+launched with, launch exits 1 with PROCESS_ACCOUNT_MISMATCH, but the session
+is started, running and saved, and the initial message is not sent. Don't
+launch a replacement: stop the session and start it again, or switch it to
+the account it runs on (session switch-account).
+
 Arguments:
   [path]    Project directory (default: group default_path, then global default_path,
             then the group's most recent session path, then current directory)

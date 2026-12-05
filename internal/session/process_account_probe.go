@@ -2,13 +2,19 @@ package session
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -35,6 +41,12 @@ const (
 	ProcessAccountNotRunning = "not_running"
 	// ProcessAccountNoPane: the pane's process tree could not be read.
 	ProcessAccountNoPane = "no_pane"
+	// ProcessAccountLookTimedOut: no look at the pane returned within the
+	// probe's bound, and no earlier look of this probe had: its look was given
+	// up (a ps, pgrep, read of /proc or passwd lookup that hangs, or a walk the
+	// bound cut short), or the pane's last look was still out. The pane may well
+	// exist; what runs in it is not known.
+	ProcessAccountLookTimedOut = "look_timed_out"
 	// ProcessAccountNoClaudeProcess: no process in the pane was Claude itself
 	// within the wait (a shell or a wrapper may still be starting it).
 	ProcessAccountNoClaudeProcess = "no_claude_process"
@@ -47,8 +59,10 @@ const (
 	// ProcessAccountScratchSourceUnknown: the process runs in this session's
 	// worker scratch, but the profile the scratch mirrors cannot be told.
 	ProcessAccountScratchSourceUnknown = "scratch_source_unknown"
-	// ProcessAccountNoHome: Claude runs on its default dir and the home that
-	// default is under cannot be resolved.
+	// ProcessAccountNoHome: Claude runs on its default dir with no HOME in its
+	// environment, and the passwd database has no home for the user it runs as
+	// (no entry, or the lookup failed), so there is no home to put ~/.claude
+	// under.
 	ProcessAccountNoHome = "no_home"
 	// ProcessAccountWSLENVUntranslated: WSLENV hands a Windows Claude started
 	// from WSL CLAUDE_CONFIG_DIR without /p or /l, so it gets the Linux path
@@ -59,6 +73,12 @@ const (
 	// backslashes). Claude on Linux reads it as a relative path, and which dir
 	// a Windows process makes of it cannot be told from here.
 	ProcessAccountWindowsFormConfigDir = "windows_form_config_dir"
+	// ProcessAccountRelativeConfigDir: the process got a relative
+	// CLAUDE_CONFIG_DIR other than the dir it was launched with, it runs on its
+	// default dir under an empty or relative home, or the dir it is held to is
+	// relative. Claude reads a relative dir from its own working directory,
+	// which the probe does not read, so the two cannot be compared.
+	ProcessAccountRelativeConfigDir = "relative_config_dir"
 	// ProcessAccountNoExpectedDir: the dir agent-deck launches the session
 	// with, or the account dir behind its worker scratch, cleans to nothing
 	// (a config dir of only blanks), so there is no dir to hold the process
@@ -75,7 +95,9 @@ const (
 const (
 	// ProcessAccountEffectiveFromEnv: CLAUDE_CONFIG_DIR in its environment.
 	ProcessAccountEffectiveFromEnv = "env"
-	// ProcessAccountEffectiveDefault: unset, so Claude's default ~/.claude.
+	// ProcessAccountEffectiveDefault: unset, so Claude's default ~/.claude,
+	// under the home node gives it: the HOME in its own environment, or with
+	// none there, the home of the user it runs as in the passwd database.
 	ProcessAccountEffectiveDefault = "default"
 	// ProcessAccountEffectiveWindowsDefault: a Windows Claude started from WSL
 	// that WSLENV gave no CLAUDE_CONFIG_DIR, so the Windows side's own default.
@@ -131,20 +153,22 @@ func ObservedProcessAccount(v ProcessAccountVerdict) ProcessAccountVerdict {
 
 // ProcessAccountUnverified reports a running session whose Claude process's
 // config dir could not be verified. Either the probe could not read the pane,
-// the Claude process or that process's environment, or the process got a dir
-// the probe cannot hold it to from here: a worker scratch whose account cannot
-// be told, a dir handed to a Windows Claude untranslated, or one written the
-// Windows way. Every other unknown is by design (nothing to compare, or no way
-// to compare from here), and a compared verdict is never unverified. Observers
-// pass the verdict they may state (ObservedProcessAccount), so the account
-// audit and the TUI flag the same sessions.
+// the Claude process or that process's environment, no look at the pane
+// returned in time, or the process got a dir the probe cannot hold it to from
+// here: a worker scratch whose account cannot be told, a dir handed to a
+// Windows Claude untranslated, one written the Windows way, or a relative one.
+// Every other unknown is by design (nothing to compare, or no way to compare
+// from here), and a compared verdict is never unverified. Observers pass the
+// verdict they may state (ObservedProcessAccount), so the account audit and
+// the TUI flag the same sessions.
 func ProcessAccountUnverified(v ProcessAccountVerdict) bool {
 	if v.Known {
 		return false
 	}
 	switch v.Reason {
-	case ProcessAccountNoPane, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
-		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir:
+	case ProcessAccountNoPane, ProcessAccountLookTimedOut, ProcessAccountNoClaudeProcess, ProcessAccountEnvironUnreadable,
+		ProcessAccountScratchSourceUnknown, ProcessAccountWSLENVUntranslated, ProcessAccountWindowsFormConfigDir,
+		ProcessAccountRelativeConfigDir:
 		return true
 	}
 	return false
@@ -203,16 +227,34 @@ func accountsLabel(accounts []string) string {
 	return "accounts " + strings.Join(accounts, ", ")
 }
 
-// processClaudeEnv is all the probe keeps of a process's environment.
+// processClaudeEnv is all the probe keeps of a process's environment. For a
+// Claude that got neither CLAUDE_CONFIG_DIR nor HOME, UserHome is the home of
+// the user it runs as in the passwd database, the home node gives it then
+// (processAccountUserHome, read in findClaudeProcess).
 type processClaudeEnv struct {
-	ConfigDir    string
-	ConfigDirSet bool
-	WSLENV       string
+	ConfigDir     string
+	ConfigDirSet  bool
+	WSLENV        string
+	Home          string
+	HomeSet       bool
+	UserHome      string
+	UserHomeFound bool
 }
 
 // processAccountPollInterval is how often the probe looks for Claude while it
 // waits.
 const processAccountPollInterval = 100 * time.Millisecond
+
+// processAccountLookFloor is the least time a look at the pane gets before the
+// probe gives it up (lookForClaude), also when the wait is shorter or has run
+// out: reading the process tree and Claude's environment takes a moment even
+// when nothing is wrong.
+const processAccountLookFloor = 2 * time.Second
+
+// processAccountCommandWaitDelay is the WaitDelay of the probe's ps and pgrep:
+// once the look's context has ended and the command is killed, how long Wait
+// waits on its pipes before it closes them.
+const processAccountCommandWaitDelay = 100 * time.Millisecond
 
 // processAccountProbe is the probe the spawn paths and the audit call. A var so
 // tests can supply verdicts without processes.
@@ -236,7 +278,8 @@ var processAccountProcFS = procFSReadable
 var processAccountSessionAlive = tmuxSessionExists
 
 // processAccountPaneTree lists the processes of a tmux session's Claude pane
-// on the server at a socket, shallowest first (claudePaneProcessTreePIDs).
+// on the server at a socket, shallowest first, within the context's deadline
+// (claudePaneProcessTreePIDs).
 var processAccountPaneTree = claudePaneProcessTreePIDs
 
 // processAccountArgv, processAccountExe and processAccountEnviron read one
@@ -246,6 +289,60 @@ var processAccountArgv = readProcArgv
 var processAccountExe = readProcExe
 
 var processAccountEnviron = readProcClaudeEnviron
+
+// processAccountUserHome reads the home of the user a process runs as from the
+// passwd database (readProcUserHome).
+var processAccountUserHome = readProcUserHome
+
+// processAccountSys is the probe's view of the system for one look, taken from
+// the vars above on the goroutine that starts the look. A look that is given up
+// runs on with the functions it started with.
+type processAccountSys struct {
+	paneTree func(context.Context, *tmux.Session, string) ([]int, error)
+	argv     func(int) ([]string, error)
+	exe      func(int) (string, error)
+	environ  func(int) (processClaudeEnv, error)
+	userHome func(int) (string, error)
+}
+
+// claudeLook is what one look at a pane found (findClaudeProcess). cutShort
+// says the look's context had ended when it returned with no Claude found:
+// the bound may have killed its ps or pgrep, so what the walk found is not the
+// pane's process tree.
+type claudeLook struct {
+	pid      int
+	windows  bool
+	env      processClaudeEnv
+	reason   string
+	final    bool
+	cutShort bool
+}
+
+// lookResult says how a look ended (lookForClaude).
+type lookResult int
+
+const (
+	// lookDone: the look returned by its bound.
+	lookDone lookResult = iota
+	// lookAbandoned: it did not, or its walk was cut short, and it was given
+	// up.
+	lookAbandoned
+	// lookBusy: the pane's last look was still out, so none started.
+	lookBusy
+)
+
+// processAccountLooks holds the panes that have a look out, by tmux socket and
+// session name. A look that was given up stays out until it returns, and no
+// other look at that pane starts meanwhile, so a pane that never answers holds
+// one goroutine however often it is probed.
+var processAccountLooks sync.Map
+
+// processAccountLookContext gives a look the context its ps and pgrep run
+// under, which ends at by (lookForClaude). A var so tests can end it before the
+// look is given up.
+var processAccountLookContext = func(by time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), by)
+}
 
 // windowsDefaultClaudeDir matches a Windows user's default Claude dir as seen
 // from WSL, under any automount root (/mnt/ by default, or a configured one).
@@ -262,13 +359,23 @@ var windowsDefaultClaudeDir = regexp.MustCompile(`(?i)^(?:/[^/]+)*/[a-z]/users/[
 // first pane of its first window (claudePaneProcessTreePIDs): the outermost
 // process that is Claude itself (classifyClaudeProcess), never a wrapper,
 // because /proc/<pid>/environ is the environment a process was exec'd with and
-// a wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR and
-// WSLENV are read.
+// a wrapper's later changes are not in its own. Only CLAUDE_CONFIG_DIR,
+// WSLENV and HOME are read, and, for a Claude with neither CLAUDE_CONFIG_DIR
+// nor HOME, the home of the user it runs as in the passwd database, which node
+// gives it as its home then.
 //
 // The verdict is unknown, never a failure, when there is nothing to compare or
 // no way to look (see the ProcessAccount* reasons). wait bounds the time spent
 // polling for the Claude process, every processAccountPollInterval; 0 looks
-// once. It reads tmux and /proc and changes nothing.
+// once. Each look runs on a goroutine of its own and is given up as unknown at
+// the end of the wait, or processAccountLookFloor after it started if that is
+// later (lookForClaude), so the probe returns within about wait plus that
+// floor even when ps, pgrep, a read of /proc or a passwd lookup hangs: for
+// what an earlier look of the probe found, or ProcessAccountLookTimedOut. It
+// reads tmux, /proc and the passwd database and changes nothing. The only
+// processes it may stop are its own children that outlive their bound: a ps
+// or pgrep at the end of its look, and a tmux client at the end of tmux's own
+// timeout.
 //
 // It is PrepareProcessAccountProbe and then Observe, both on the calling
 // goroutine, so it may be called only where Prepare may: on the goroutine that
@@ -372,18 +479,43 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 	cfg, _ := LoadUserConfig()
 	v.ExpectedAccounts = claudeAccountsWithConfigDir(cfg, expectedAccountDir)
 
+	sys := processAccountSys{
+		paneTree: processAccountPaneTree,
+		argv:     processAccountArgv,
+		exe:      processAccountExe,
+		environ:  processAccountEnviron,
+		userHome: processAccountUserHome,
+	}
 	deadline := time.Now().Add(wait)
+	lastReason := ""
 	for {
-		pid, windows, env, reason, final := findClaudeProcess(p.tmuxSession, p.tmuxSocket)
-		v.PID = pid
-		if reason == "" {
-			v.judge(p.id, cfg, expectedAccountDir, windows, env)
+		by := deadline
+		if floor := time.Now().Add(processAccountLookFloor); floor.After(by) {
+			by = floor
+		}
+		look, result := lookForClaude(sys, p.tmuxSession, p.tmuxSocket, by)
+		switch result {
+		case lookAbandoned:
+			// Unknown, for what the last look that returned found, or, with
+			// none returned yet, for the look that timed out: the pane may
+			// exist, so it is not reported as one that could not be read.
+			v.Reason = cmp.Or(lastReason, ProcessAccountLookTimedOut)
+			return v
+		case lookBusy:
+			// As if this look had found what the last one did, or had timed
+			// out.
+			look = claudeLook{pid: v.PID, reason: cmp.Or(lastReason, ProcessAccountLookTimedOut)}
+		}
+		v.PID = look.pid
+		if look.reason == "" {
+			v.judge(p.id, cfg, expectedAccountDir, look.windows, look.env)
 			return v
 		}
-		if final || !time.Now().Before(deadline) {
-			v.Reason = reason
+		if look.final || !time.Now().Before(deadline) {
+			v.Reason = look.reason
 			return v
 		}
+		lastReason = look.reason
 		pause := processAccountPollInterval
 		if left := time.Until(deadline); left < pause {
 			pause = left
@@ -398,7 +530,10 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 // scratch it was launched with: a scratch path names no account, and the
 // record can resolve elsewhere after the scratch was built. Any other dir is
 // its own account dir. An empty expected account dir names no dir, so it never
-// proves a match or a mismatch: the verdict is then unknown.
+// proves a match or a mismatch: the verdict is then unknown. Neither does a
+// relative dir, which Claude reads from its own working directory: only the
+// very dir the process was launched with, as it got it in CLAUDE_CONFIG_DIR,
+// matches it (sameDirAsWritten).
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
 	// trims nothing, so neither does this. It is only cleaned below.
@@ -434,10 +569,17 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 		}
 		return
 	default:
-		// Claude's own default. The home is this process's: the deck and the
-		// panes it starts run as the same user.
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
+		// Claude's own default: ~/.claude under the home node's os.homedir()
+		// gives it. That is the HOME in its own environment, which a wrapper or
+		// another user can set to another dir than the deck's, taken as it is,
+		// empty or relative too. With no HOME there, it is the home of the user
+		// Claude runs as in the passwd database, as libuv looks it up. A home
+		// that is empty or relative makes the dir relative, judged as such below.
+		home, found := env.Home, env.HomeSet
+		if !found {
+			home, found = env.UserHome, env.UserHomeFound
+		}
+		if !found {
 			v.Reason = ProcessAccountNoHome
 			return
 		}
@@ -447,16 +589,32 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 	effectiveAccountDir, sourceKnown, inScratch := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
-	case !inScratch && v.ExpectedConfigDir != "" && sameConfigDir(v.EffectiveConfigDir, v.ExpectedConfigDir):
+	// A relative dir is the launch dir only as the very value the process got
+	// in CLAUDE_CONFIG_DIR. Claude's default dir under an empty or relative
+	// HOME is not that dir, even when it reads the same.
+	case !inScratch && v.ExpectedConfigDir != "" && sameDirAsWritten(v.EffectiveConfigDir, v.ExpectedConfigDir) &&
+		(filepath.IsAbs(v.EffectiveConfigDir) || v.EffectiveSource == ProcessAccountEffectiveFromEnv):
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
 	case expectedAccountDir == "":
 		v.Reason = ProcessAccountNoExpectedDir
+	case !filepath.IsAbs(effectiveAccountDir) || !filepath.IsAbs(expectedAccountDir):
+		v.Reason = ProcessAccountRelativeConfigDir
 	default:
 		v.Known = true
 		v.Match = sameConfigDir(effectiveAccountDir, expectedAccountDir)
 	}
+}
+
+// sameDirAsWritten is sameConfigDir for dirs that may be relative. A relative
+// dir names a dir under the working directory of the process that reads it,
+// not the probe's, so it is the same dir only as the same cleaned string.
+func sameDirAsWritten(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return filepath.IsAbs(a) && filepath.IsAbs(b) && sameConfigDir(a, b)
 }
 
 // scratchAccountDir maps a config dir inside the worker scratch of the session
@@ -465,9 +623,11 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 // dir. A scratch of another session is not mapped: a process running there
 // runs in the wrong place whatever it mirrors. sourceKnown is false for a
 // scratch whose source cannot be told. inScratch reports that dir is in this
-// session's scratch, where only the source can prove an account.
+// session's scratch, where only the source can prove an account. A relative
+// dir is never taken for the scratch: it is not read from the probe's working
+// directory.
 func scratchAccountDir(id, dir string) (accountDir string, sourceKnown, inScratch bool) {
-	if !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
+	if !filepath.IsAbs(dir) || !dirWithin(dir, WorkerScratchConfigDirFor(id)) {
 		return dir, true, false
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, scratchSourceMarker)); err == nil {
@@ -509,28 +669,80 @@ func claudeConfigDirExportSkipped(command, title, groupPath string) bool {
 	return !customCommand && claudeCommandForSession(title, groupPath) != "claude"
 }
 
+// lookForClaude looks at the Claude pane of the tmux session ts on the server at
+// socket once (findClaudeProcess), on a goroutine of its own, and gives the
+// look up at by. ps and pgrep run under a context that ends at by as well, so
+// one that hangs is killed then. A look that returns once that context has
+// ended, with no Claude found, is given up too: its walk may have stopped at the
+// kill, so what it found is not the pane's process tree. A read of /proc cannot
+// be cancelled: a look stuck in one is left to return when it can, and until it
+// does the pane gets no other look (processAccountLooks).
+func lookForClaude(sys processAccountSys, ts *tmux.Session, socket string, by time.Time) (claudeLook, lookResult) {
+	key := socket + "\x00"
+	if ts != nil {
+		key += ts.Name
+	}
+	if _, busy := processAccountLooks.LoadOrStore(key, struct{}{}); busy {
+		return claudeLook{}, lookBusy
+	}
+	ctx, cancel := processAccountLookContext(by)
+	defer cancel()
+	done := make(chan claudeLook, 1)
+	go func() {
+		var l claudeLook
+		l.pid, l.windows, l.env, l.reason, l.final = findClaudeProcess(ctx, sys, ts, socket)
+		l.cutShort = ctx.Err() != nil && (l.reason == ProcessAccountNoPane || l.reason == ProcessAccountNoClaudeProcess)
+		processAccountLooks.Delete(key) // before the send: the next look finds the pane free
+		done <- l
+	}()
+	timer := time.NewTimer(time.Until(by))
+	defer timer.Stop()
+	var got claudeLook
+	select {
+	case got = <-done:
+	case <-timer.C:
+		select {
+		case got = <-done:
+		default:
+			return claudeLook{}, lookAbandoned
+		}
+	}
+	if got.cutShort {
+		return claudeLook{}, lookAbandoned
+	}
+	return got, lookDone
+}
+
 // findClaudeProcess reads the process tree of the Claude pane of the tmux
 // session ts on the server at socket once, and returns the outermost Claude
 // process with the config variables of its environment. A non-empty reason says
 // what is missing; final says waiting cannot help.
-func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
-	pids, _ := processAccountPaneTree(ts, socket)
+func findClaudeProcess(ctx context.Context, sys processAccountSys, ts *tmux.Session, socket string) (pid int, windows bool, env processClaudeEnv, reason string, final bool) {
+	pids, _ := sys.paneTree(ctx, ts, socket)
 	if len(pids) == 0 {
 		return 0, false, env, ProcessAccountNoPane, true
 	}
 	for _, p := range pids {
-		argv, err := processAccountArgv(p)
+		argv, err := sys.argv(p)
 		if err != nil {
 			continue // gone since the tree was read
 		}
-		exe, _ := processAccountExe(p)
+		exe, _ := sys.exe(p)
 		claude, win := classifyClaudeProcess(argv, exe)
 		if !claude {
 			continue
 		}
-		procEnv, err := processAccountEnviron(p)
+		procEnv, err := sys.environ(p)
 		if err != nil {
 			return p, win, processClaudeEnv{}, ProcessAccountEnvironUnreadable, false
+		}
+		if !win && procEnv.ConfigDir == "" && !procEnv.HomeSet {
+			// Claude runs on its default dir, and node gives it no HOME but
+			// the home of its user in the passwd database (judge). Looked up
+			// here, within the look's bound.
+			if home, err := sys.userHome(p); err == nil {
+				procEnv.UserHome, procEnv.UserHomeFound = home, true
+			}
 		}
 		return p, win, procEnv, "", false
 	}
@@ -545,6 +757,8 @@ func findClaudeProcess(ts *tmux.Session, socket string) (pid int, windows bool, 
 //   - A Windows program is Claude only as claude.exe, any case.
 //   - Otherwise argv[0] is claude (the native binary, or Node's process
 //     title), or node or bun runs a claude script or the claude-code package.
+//     The script is the first argument that is neither an option nor the
+//     value of one (runtimeValueOptions).
 //
 // A shell script named claude is not Claude: its argv[0] is the shell.
 func classifyClaudeProcess(argv []string, exe string) (claude, windows bool) {
@@ -570,14 +784,26 @@ func classifyClaudeProcess(argv []string, exe string) (claude, windows bool) {
 	}
 	switch base {
 	case "node", "nodejs", "bun":
-		for _, arg := range argv[1:] {
+		for i := 1; i < len(argv); i++ {
+			arg := argv[i]
 			if strings.HasPrefix(arg, "-") {
+				if runtimeValueOptions[arg] {
+					i++ // its value, never the script
+				}
 				continue
 			}
 			return pathBase(arg) == "claude" || strings.Contains(arg, "/@anthropic-ai/claude-code/"), false
 		}
 	}
 	return false, false
+}
+
+// runtimeValueOptions are the node and bun options, before the script, whose
+// value is the next argument: a module to preload or a loader, or bun's working
+// directory. Written --opt=value, an option carries its own value.
+var runtimeValueOptions = map[string]bool{
+	"-r": true, "--require": true, "--import": true, "--loader": true, "--experimental-loader": true,
+	"--preload": true, "--cwd": true,
 }
 
 // pathBase is the last element of a path written with / or \.
@@ -629,9 +855,9 @@ func windowsFormPath(value string) bool {
 	return c >= 'a' && c <= 'z'
 }
 
-// parseClaudeEnviron keeps CLAUDE_CONFIG_DIR and WSLENV from a NUL-separated
-// environment and drops everything else. The first of a repeated variable
-// wins, as for getenv.
+// parseClaudeEnviron keeps CLAUDE_CONFIG_DIR, WSLENV and HOME from a
+// NUL-separated environment and drops everything else. The first of a
+// repeated variable wins, as for getenv.
 func parseClaudeEnviron(data []byte) processClaudeEnv {
 	var env processClaudeEnv
 	seenWSLENV := false
@@ -648,6 +874,10 @@ func parseClaudeEnviron(data []byte) processClaudeEnv {
 		case "WSLENV":
 			if !seenWSLENV {
 				env.WSLENV, seenWSLENV = string(value), true
+			}
+		case "HOME":
+			if !env.HomeSet {
+				env.Home, env.HomeSet = string(value), true
 			}
 		}
 	}
@@ -670,8 +900,9 @@ func tmuxSessionExists(ts *tmux.Session) bool {
 // tmux session ts on the server at socket: the first pane of its first window,
 // the pane a send to Claude types into (tmux.Session.PinForSend). A shell or
 // another Claude that a person runs in another window or pane of the session
-// is not the session's process.
-func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
+// is not the session's process. The tree is read within ctx
+// (processTreeWithin).
+func claudePaneProcessTreePIDs(ctx context.Context, ts *tmux.Session, socket string) ([]int, error) {
 	if !tmuxSessionExists(ts) {
 		return nil, errors.New("process account probe: tmux session is unavailable")
 	}
@@ -687,7 +918,82 @@ func claudePaneProcessTreePIDs(ts *tmux.Session, socket string) ([]int, error) {
 	if len(panePIDs) == 0 {
 		return nil, paneErr
 	}
-	return paneProcessTreePIDs(panePIDs, paneErr)
+	return processTreeWithin(ctx, panePIDs, paneErr)
+}
+
+// processTreeWithin is paneProcessTreePIDs with ps and pgrep under ctx: the
+// pane PIDs and every descendant, parents before their children, from one ps
+// snapshot, or else from pgrep asked for each process's children. When ctx
+// ends, the ps or pgrep running is killed (exec.CommandContext kills that one
+// process, never a group), its pipes are closed at most
+// processAccountCommandWaitDelay later, and no other is started: the PIDs found
+// so far are returned with the error.
+func processTreeWithin(ctx context.Context, panePIDs []int, paneErr error) ([]int, error) {
+	procTable, psErr := commandWithin(ctx, "ps", "-eo", "pid=,ppid=").Output()
+	if psErr == nil {
+		pids, treeErr := collectProcessTreePIDsFromTable(panePIDs, procTable)
+		if treeErr == nil {
+			return pids, paneErr
+		}
+		psErr = treeErr
+	}
+
+	// Fallback for where ps output is unavailable or unexpected, as in
+	// paneProcessTreePIDs: breadth first, so the PIDs found are the shallowest.
+	var (
+		pids     []int
+		pgrepErr error
+	)
+	seen := make(map[int]bool)
+	var queue []int
+	for _, pid := range panePIDs {
+		if !seen[pid] {
+			seen[pid] = true
+			queue = append(queue, pid)
+		}
+	}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			pids = append(pids, queue...) // found, their children not asked for
+			pgrepErr = errors.Join(pgrepErr, err)
+			break
+		}
+		parent := queue[0]
+		queue = queue[1:]
+		pids = append(pids, parent)
+		childrenRaw, err := commandWithin(ctx, "pgrep", "-P", strconv.Itoa(parent)).Output()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+				continue // pgrep uses exit 1 when the process has no children.
+			}
+			pgrepErr = errors.Join(pgrepErr, fmt.Errorf("process account probe: pgrep children of %d: %w", parent, err))
+			continue
+		}
+		children, parseErr := parsePositivePIDs(childrenRaw, "pgrep")
+		pgrepErr = errors.Join(pgrepErr, parseErr)
+		for _, child := range children {
+			if !seen[child] {
+				seen[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	if pgrepErr != nil {
+		pgrepErr = errors.Join(fmt.Errorf("process account probe: ps: %w", psErr), pgrepErr)
+	}
+	return pids, errors.Join(paneErr, pgrepErr)
+}
+
+// commandWithin is the probe's ps or pgrep: killed when ctx ends (only that
+// process: os/exec's default Cancel), with processAccountCommandWaitDelay as
+// its WaitDelay, so Wait never waits on its pipes past that.
+func commandWithin(ctx context.Context, name string, args ...string) *exec.Cmd {
+	// #nosec G204 -- name is "ps" or "pgrep", fixed by the callers, and the
+	// arguments are fixed flags and strconv.Itoa(int), never external input.
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = processAccountCommandWaitDelay
+	return cmd
 }
 
 // readProcArgv reads /proc/<pid>/cmdline. A process that rewrote its title
@@ -716,4 +1022,43 @@ func readProcClaudeEnviron(pid int) (processClaudeEnv, error) {
 		return processClaudeEnv{}, err
 	}
 	return parseClaudeEnviron(data), nil
+}
+
+// readProcUserHome returns the home of the user a process runs as, from the
+// passwd database: the home node's os.homedir() falls back to when HOME is
+// unset, which libuv looks up for the effective uid. A build without cgo reads
+// /etc/passwd only.
+func readProcUserHome(pid int) (string, error) {
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return "", err
+	}
+	uid, err := procStatusEffectiveUID(status)
+	if err != nil {
+		return "", err
+	}
+	u, err := user.LookupId(uid)
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
+// procStatusEffectiveUID returns the effective uid from the Uid line of a
+// /proc/<pid>/status, which lists the real, effective, saved and filesystem
+// uids in that order.
+func procStatusEffectiveUID(status []byte) (string, error) {
+	for _, line := range strings.Split(string(status), "\n") {
+		ids, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		if fields := strings.Fields(ids); len(fields) >= 2 {
+			if _, err := strconv.ParseUint(fields[1], 10, 32); err == nil {
+				return fields[1], nil
+			}
+		}
+		break
+	}
+	return "", errors.New("process account probe: no effective uid in the process status")
 }

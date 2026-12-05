@@ -261,6 +261,12 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 		fmt.Println("command then says \"started, message not sent\" and exits 1 (with --json,")
 		fmt.Println("\"message_sent\" is false).")
 		fmt.Println()
+		fmt.Println("If the new Claude process runs on another account than the one it was")
+		fmt.Println("launched with, launch exits 1 with PROCESS_ACCOUNT_MISMATCH, but the session")
+		fmt.Println("is started, running and saved, and the initial message is not sent. Don't")
+		fmt.Println("launch a replacement: stop the session and start it again, or switch it to")
+		fmt.Println("the account it runs on (session switch-account).")
+		fmt.Println()
 		fmt.Println("Arguments:")
 		fmt.Println("  [path]    Project directory (default: group default_path, then global default_path,")
 		fmt.Println("            then the group's most recent session path, then current directory)")
@@ -1011,8 +1017,10 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	newInstance.RecordTelemetryCreate(telemetry.ViaCLILaunch)
 
 	// Capture session ID from tmux
-	if messageErr != nil {
-		// Not PostStartSync: to close Claude's resume picker, it can press Enter.
+	if messageErr != nil || newInstance.ProcessAccountMismatch() != nil {
+		// Not PostStartSync: to close Claude's resume picker, it can press
+		// Enter, and nothing is pressed in a session whose message was stopped
+		// or whose Claude process runs on another account.
 		newInstance.WaitForClaudeSession(3 * time.Second)
 	} else {
 		newInstance.PostStartSync(3 * time.Second)

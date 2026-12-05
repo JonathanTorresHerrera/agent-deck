@@ -90,6 +90,12 @@ func TestProcessAccountLine(t *testing.T) {
 			"not verified (config dir passed to Windows untranslated)", processAccountToneDim, true},
 		{"config dir written the Windows way", unknown(session.ProcessAccountWindowsFormConfigDir),
 			"not verified (config dir written the Windows way)", processAccountToneDim, true},
+		{"config dir is relative", unknown(session.ProcessAccountRelativeConfigDir),
+			"not verified (config dir is relative)", processAccountToneDim, true},
+		// Given up at the probe's bound, or the pane's last look still out: the
+		// pane may well exist, so the line does not say it could not be read.
+		{"look that did not finish", unknown(session.ProcessAccountLookTimedOut),
+			"not verified (check did not finish in time)", processAccountToneDim, true},
 		{"not running", unknown(session.ProcessAccountNotRunning), "", processAccountToneNormal, false},
 		{"ambient", unknown(session.ProcessAccountAmbient), "", processAccountToneNormal, false},
 		{"a reason added later", unknown("some_new_reason"), "", processAccountToneNormal, false},

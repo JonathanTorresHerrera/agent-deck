@@ -22,7 +22,7 @@ import (
 // query_only (no migrations, no WAL checkpoint), config is only parsed,
 // transcript homes are only listed — transcript contents are never read — and
 // running processes are only looked at (tmux pane list, /proc). --log appends
-// to its own file.
+// to its own file, and makes an existing one 0600 if its mode is broader.
 func handleSessionAuditAccounts(profile string, args []string) {
 	fs := flag.NewFlagSet("session audit-accounts", flag.ExitOnError)
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
@@ -43,6 +43,11 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		fmt.Println()
 		fmt.Println("Nothing is written to the registry or to any session: the registry is opened read-only, transcripts")
 		fmt.Println("are only listed and running processes are only looked at. --log appends to its own file.")
+		fmt.Println()
+		fmt.Println("--log creates a missing file with mode 0600. An existing regular file whose mode is broader than")
+		fmt.Println("0600 is made 0600 before anything is appended, with a note on stderr; if that fails, the command")
+		fmt.Println("fails. A path that is not a regular file (a pipe, a terminal) keeps its mode. /dev/stdout counts")
+		fmt.Println("as what it points to: redirected to a regular file, that file is made 0600 too.")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -129,10 +134,31 @@ type processAccountLogLine struct {
 // appendProcessAccountLog appends one JSON line per audited session to path:
 // verdict match, mismatch or unknown (with the reason). Each line is one write
 // to a file opened for appending, so runs never interleave inside a line.
+//
+// The lines name each session's account and config dirs, so the file is kept
+// private: a missing one is created with mode 0600, and an existing regular
+// file whose mode is broader than 0600 is made 0600 before anything is
+// appended, with a note on stderr. If that fails, nothing is appended. A path
+// that is not a regular file (a pipe, a terminal) keeps its mode. /dev/stdout
+// counts as what it points to: redirected to a regular file, that file is made
+// 0600 too.
 func appendProcessAccountLog(path string, rows []session.AccountAuditRow, now time.Time) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open --log file: %w", err)
+	}
+	// The open file is checked and changed, not whatever path names by now.
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("check --log file: %w", err)
+	}
+	if perm := fi.Mode().Perm(); fi.Mode().IsRegular() && perm&^0o600 != 0 {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("--log file has mode %04o and could not be made 0600: %w", perm, err)
+		}
+		fmt.Fprintf(os.Stderr, "Note: --log file %s had mode %04o; it is now 0600\n", path, perm)
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	for _, r := range rows {

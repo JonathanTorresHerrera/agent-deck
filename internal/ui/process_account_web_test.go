@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 )
 
 // uiProcessAccountHome gives the test its own HOME that configures the
@@ -43,17 +44,7 @@ func uiProcessAccountHome(t *testing.T) (work, personal string) {
 	}
 	session.ClearUserConfigCache()
 	t.Cleanup(session.ClearUserConfigCache)
-	var keep []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.HasPrefix(dir, home) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "claude")); err == nil {
-			continue
-		}
-		keep = append(keep, dir)
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	testutil.SetPathWithoutClaude(t, home)
 	if err := os.WriteFile(filepath.Join(home, ".local", "bin", "claude"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

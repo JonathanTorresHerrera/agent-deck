@@ -73,6 +73,9 @@ func runTestMain(m *testing.M) int {
 	// checks. Their production workers are unrelated to those assertions and
 	// must not outlive each test.
 	homeBackgroundWorkersEnabled = false
+	// NewHome's startup log maintenance reads HOME and the XDG dirs, so it
+	// must not outlive the test either: NewHome waits for it.
+	awaitStartupLogMaintenance = func(done <-chan struct{}) { <-done }
 	// The remote-session startup cache is per-profile persistent state, and
 	// every test here shares the one _test profile. Left on, a test that pumps
 	// a remoteSessionsFetchedMsg writes a snapshot that every later NewHome()

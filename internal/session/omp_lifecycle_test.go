@@ -24,7 +24,7 @@ func TestOMPLifecycle_LaunchSendRestart(t *testing.T) {
 	// TUI/Web preset creation persists this literal built-in command. The
 	// configured executable and flags must still be authoritative.
 	inst.Command = "omp"
-	t.Cleanup(func() { _ = inst.Kill() })
+	t.Cleanup(func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() })
 
 	if err := inst.Start(); err != nil {
 		t.Fatalf("Start(): %v", err)

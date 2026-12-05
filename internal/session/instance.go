@@ -5479,7 +5479,8 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 	// The new process replaced the one the last account check described, so
 	// that verdict goes here and not earlier: a call refused or failed before
 	// it spawned replaced nothing, and the process it found still runs. The
-	// start and restart bodies drop it at each spawn.
+	// start and restart bodies drop it at each spawn, and a restart also drops
+	// it once it has stopped the old process, even if its own spawn then fails.
 	i.processAccount.Store(nil)
 
 	// gen AND the wake channel are both produced here, in the caller, so no
@@ -10834,8 +10835,11 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 				i.recordPrepareFailure(i.resumeSourceFailureLabel(), err)
 				return err
 			}
+			i.processAccount.Store(nil) // the stopped process's verdict (see startSpawnLocked)
 		} else if killErr := i.tmuxSession.Kill(); killErr != nil {
 			mcpLog.Warn("restart_kill_old_session_failed", slog.String("error", killErr.Error()))
+		} else {
+			i.processAccount.Store(nil) // the stopped process's verdict (see startSpawnLocked)
 		}
 	}
 
@@ -11098,6 +11102,8 @@ func (i *Instance) RestartFresh() error {
 	if i.tmuxSession != nil && i.tmuxSession.Exists() {
 		if killErr := i.tmuxSession.Kill(); killErr != nil {
 			mcpLog.Warn("restart_fresh_kill_old_session_failed", slog.String("error", killErr.Error()))
+		} else {
+			i.processAccount.Store(nil) // the stopped process's verdict (see startSpawnLocked)
 		}
 	}
 

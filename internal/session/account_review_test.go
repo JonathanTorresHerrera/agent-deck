@@ -57,7 +57,7 @@ func TestAccountReviewFallbackShellRestartKeepsTypedCommandAccount(t *testing.T)
 	inst := NewInstanceWithTool("account-shell", home, "shell")
 	inst.Account = "saved"
 	inst.Command = "true"
-	t.Cleanup(func() { _ = inst.Kill() })
+	t.Cleanup(func() { _ = inst.Kill(); inst.waitForFastDeathWatchers() })
 	require.NoError(t, inst.Start())
 	require.False(t, inst.GetTmuxSession().RunCommandAsInitialProcess)
 	for _, restart := range []bool{false, true} {

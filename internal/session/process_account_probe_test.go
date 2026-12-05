@@ -1,11 +1,14 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,11 +22,13 @@ import (
 // starts a process or a tmux server.
 
 // fakeProcess is one row of the fake process table. A nil env means the
-// process's environment cannot be read.
+// process's environment cannot be read. userHome is the home of the user it
+// runs as in the passwd database; empty, that user has no entry.
 type fakeProcess struct {
-	argv []string
-	exe  string
-	env  *processClaudeEnv
+	argv     []string
+	exe      string
+	env      *processClaudeEnv
+	userHome string
 }
 
 // fakeProcessTable is what the probe sees through its seams. tree answers the
@@ -42,14 +47,14 @@ func staticTree(pids ...int) func(int) ([]int, error) {
 func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 	t.Helper()
 	prevProcFS, prevAlive, prevTree := processAccountProcFS, processAccountSessionAlive, processAccountPaneTree
-	prevArgv, prevExe, prevEnv := processAccountArgv, processAccountExe, processAccountEnviron
+	prevArgv, prevExe, prevEnv, prevUserHome := processAccountArgv, processAccountExe, processAccountEnviron, processAccountUserHome
 	t.Cleanup(func() {
 		processAccountProcFS, processAccountSessionAlive, processAccountPaneTree = prevProcFS, prevAlive, prevTree
-		processAccountArgv, processAccountExe, processAccountEnviron = prevArgv, prevExe, prevEnv
+		processAccountArgv, processAccountExe, processAccountEnviron, processAccountUserHome = prevArgv, prevExe, prevEnv, prevUserHome
 	})
 	processAccountProcFS = func() bool { return true }
 	processAccountSessionAlive = func(*tmux.Session) bool { return ft.alive }
-	processAccountPaneTree = func(*tmux.Session, string) ([]int, error) {
+	processAccountPaneTree = func(context.Context, *tmux.Session, string) ([]int, error) {
 		ft.treeCalls++
 		if ft.tree == nil {
 			return nil, fmt.Errorf("no pane")
@@ -77,10 +82,24 @@ func installFakeProcessTable(t *testing.T, ft *fakeProcessTable) {
 		}
 		return *p.env, nil
 	}
+	processAccountUserHome = func(pid int) (string, error) {
+		p, ok := ft.procs[pid]
+		if !ok || p.userHome == "" {
+			return "", os.ErrNotExist
+		}
+		return p.userHome, nil
+	}
 }
 
 func envWith(configDir string) *processClaudeEnv {
 	return &processClaudeEnv{ConfigDir: configDir, ConfigDirSet: true}
+}
+
+// environOf is what the probe keeps of an environment of these KEY=value
+// entries, read as parseClaudeEnviron reads /proc/<pid>/environ.
+func environOf(entries ...string) *processClaudeEnv {
+	env := parseClaudeEnviron([]byte(strings.Join(entries, "\x00") + "\x00"))
+	return &env
 }
 
 // probeAccountsFixture configures two accounts with their own Claude config
@@ -144,7 +163,7 @@ func TestProbeProcessAccount_UnsetConfigDirIsTheDefaultHome(t *testing.T) {
 	t.Run("an explicit account elsewhere is a mismatch", func(t *testing.T) {
 		home, _, _ := probeAccountsFixture(t, "")
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-			101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+			101: {argv: []string{"claude"}, env: environOf("HOME=" + home)},
 		}})
 		v := ProbeProcessAccount(probeInstance(home, "work"), 0)
 		if !v.Known || v.Match || v.EffectiveSource != ProcessAccountEffectiveDefault || v.EffectiveConfigDir != filepath.Join(home, ".claude") {
@@ -159,10 +178,82 @@ func TestProbeProcessAccount_UnsetConfigDirIsTheDefaultHome(t *testing.T) {
 		}
 		writeConductorConfig(t, home, fmt.Sprintf("[profiles.work.claude]\nconfig_dir = %q\n", dflt))
 		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
-			101: {argv: []string{"claude"}, env: &processClaudeEnv{}},
+			101: {argv: []string{"claude"}, env: environOf("HOME=" + home)},
 		}})
 		if v := ProbeProcessAccount(probeInstance(home, "work"), 0); !v.Known || !v.Match {
 			t.Fatalf("verdict = %+v; want a known match", v)
+		}
+	})
+}
+
+// Claude's default dir is ~/.claude under the home node's os.homedir() gives
+// it. That is the HOME in Claude's own environment, which need not be the
+// deck's: a wrapper or another user can start Claude with another one. With no
+// HOME there, as after a wrapper that strips the environment, it is the home
+// of the user Claude runs as in the passwd database. An empty or relative HOME
+// is taken as it is, so the dir is relative to Claude's working directory:
+// unknown and flagged, as a relative CLAUDE_CONFIG_DIR is. Only a user with no
+// passwd entry leaves Claude without a home: unknown, not flagged.
+func TestProbeProcessAccount_DefaultDirIsUnderClaudesOwnHome(t *testing.T) {
+	home := setupConductorTest(t) // the deck's HOME
+	other := t.TempDir()          // the home Claude gets
+	elsewhere := t.TempDir()      // a passwd home that is not Claude's
+	deckDefault, otherDefault := filepath.Join(home, ".claude"), filepath.Join(other, ".claude")
+	for _, dir := range []string{deckDefault, otherDefault} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConductorConfig(t, home, fmt.Sprintf("[profiles.work.claude]\nconfig_dir = %q\n\n[profiles.alt.claude]\nconfig_dir = %q\n", deckDefault, otherDefault))
+	probe := func(t *testing.T, account string, env *processClaudeEnv, userHome string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, env: env, userHome: userHome},
+		}})
+		return ProbeProcessAccount(probeInstance(home, account), 0)
+	}
+	noHome := environOf("PATH=/usr/bin")
+
+	for _, tc := range []struct {
+		name     string
+		account  string
+		env      *processClaudeEnv
+		userHome string
+		match    bool
+	}{
+		{"another HOME: the default dir under it matches", "alt", environOf("HOME=" + other), elsewhere, true},
+		{"another HOME: the deck's own default dir is a mismatch", "work", environOf("HOME=" + other), elsewhere, false},
+		{"the first of a repeated HOME", "alt", environOf("HOME="+other, "HOME="+home), elsewhere, true},
+		{"no HOME: the default dir under its user's home matches", "alt", noHome, other, true},
+		{"no HOME: the deck's own default dir is a mismatch", "work", noHome, other, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := probe(t, tc.account, tc.env, tc.userHome)
+			if !v.Known || v.Match != tc.match || v.EffectiveSource != ProcessAccountEffectiveDefault || v.EffectiveConfigDir != otherDefault {
+				t.Fatalf("verdict = %+v; want known, match %v, on %s: the default dir under the home node gives Claude, not the deck's", v, tc.match, otherDefault)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  *processClaudeEnv
+	}{
+		{"an empty HOME", environOf("HOME=")},
+		{"a relative HOME", environOf("HOME=u")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Its user's passwd home is the deck's, the expected dir's: falling back
+			// to it, as node does only with HOME unset, would make this a match.
+			if v := probe(t, "work", tc.env, home); v.Known || v.Reason != ProcessAccountRelativeConfigDir || !ProcessAccountUnverified(v) {
+				t.Fatalf("verdict = %+v; want unknown (%s) and flagged: under a relative home, Claude's default dir is relative to its working directory", v, ProcessAccountRelativeConfigDir)
+			}
+		})
+	}
+
+	t.Run("no HOME, and no passwd entry for its user", func(t *testing.T) {
+		if v := probe(t, "work", noHome, ""); v.Known || v.Reason != ProcessAccountNoHome || ProcessAccountUnverified(v) {
+			t.Fatalf("verdict = %+v; want unknown (%s), not flagged: Claude has no home to put its default dir under", v, ProcessAccountNoHome)
 		}
 	})
 }
@@ -288,9 +379,12 @@ func TestProbeProcessAccount_ValuesItCannotReadAsADirAreUnknown(t *testing.T) {
 }
 
 // Claude takes CLAUDE_CONFIG_DIR as it got it: it expands no ~ and no $VAR,
-// and trims nothing. The probe compares that value, only cleaned, so a value
-// that names the expected dir once expanded or trimmed names another dir.
-// probeAccountsFixture puts the work account's dir at ~/accounts/work.
+// and trims nothing. The probe takes that value, only cleaned, so a value
+// that names the expected dir only once expanded or trimmed is not that dir.
+// An absolute one names another dir. A relative one (a leading ~, $VAR or
+// blank) names a dir under Claude's working directory, which the probe does
+// not read: unknown, and flagged. probeAccountsFixture puts the work
+// account's dir at ~/accounts/work.
 func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 	home, work, _ := probeAccountsFixture(t, "")
 	t.Setenv("PROBE_EMPTY", "")
@@ -301,16 +395,22 @@ func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 		}})
 		return ProbeProcessAccount(probeInstance(home, "work"), 0)
 	}
+	t.Run("a variable set to nothing", func(t *testing.T) {
+		value := work + "${PROBE_EMPTY}"
+		v := probe(t, value)
+		if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(value) {
+			t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(value), work)
+		}
+	})
 	for _, tc := range []struct{ name, value string }{
 		{"a tilde", "~/accounts/work"},
 		{"a variable", "$HOME/accounts/work"},
-		{"a variable set to nothing", work + "${PROBE_EMPTY}"},
 		{"surrounding spaces", " " + work + " "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := probe(t, tc.value)
-			if !v.Known || v.Match || v.EffectiveConfigDir != filepath.Clean(tc.value) {
-				t.Fatalf("verdict = %+v; want a known mismatch on %q as Claude got it, not on %s", v, filepath.Clean(tc.value), work)
+			if v.Known || v.Reason != "relative_config_dir" || !ProcessAccountUnverified(v) || v.EffectiveConfigDir != filepath.Clean(tc.value) {
+				t.Fatalf("verdict = %+v; want unknown (relative_config_dir) and flagged, on %q as Claude got it: a relative dir, not %s", v, filepath.Clean(tc.value), work)
 			}
 		})
 	}
@@ -318,6 +418,74 @@ func TestProbeProcessAccount_ComparesTheValueAsClaudeGotIt(t *testing.T) {
 		v := probe(t, strings.Replace(work, "/accounts/", "//accounts/", 1)+"/")
 		if !v.Known || !v.Match || v.EffectiveConfigDir != work {
 			t.Fatalf("verdict = %+v; want a known match on %s", v, work)
+		}
+	})
+}
+
+// A relative dir names a dir under the working directory of the process that
+// reads it. The probe does not read Claude's, and resolving the dir from its
+// own could land on the expected dir or miss it. So a relative value is the
+// expected dir only when it is the very dir the session was launched with;
+// any other relative value, or a relative launch dir that the process did not
+// get as it is, is unknown (relative_config_dir) and flagged.
+func TestProbeProcessAccount_ARelativeValueIsUnknown(t *testing.T) {
+	home, work, _ := probeAccountsFixture(t, "\n[profiles.rel.claude]\nconfig_dir = \"accounts/work\"\n"+
+		"\n[profiles.dotclaude.claude]\nconfig_dir = \".claude\"\n\n[profiles.homeclaude.claude]\nconfig_dir = \"u/.claude\"\n")
+	probe := func(t *testing.T, account, value string) ProcessAccountVerdict {
+		t.Helper()
+		installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+			101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: envWith(value)},
+		}})
+		return ProbeProcessAccount(probeInstance(home, account), 0)
+	}
+	requireUnknown := func(t *testing.T, v ProcessAccountVerdict) {
+		t.Helper()
+		if v.Known || v.Match || v.Reason != "relative_config_dir" || !ProcessAccountUnverified(v) {
+			t.Fatalf("verdict = %+v; want unknown (relative_config_dir) and flagged: a relative dir is not resolved from the probe's working directory", v)
+		}
+	}
+
+	t.Run("a link from the probe's working directory to the expected dir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Symlink(work, filepath.Join(dir, "acct")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(dir)
+		requireUnknown(t, probe(t, "work", "acct"))
+	})
+	t.Run("the expected dir's path from the probe's working directory", func(t *testing.T) {
+		t.Chdir(home)
+		requireUnknown(t, probe(t, "work", "accounts/work"))
+	})
+	t.Run("a path that names nothing from the probe's working directory", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		requireUnknown(t, probe(t, "work", "accounts/work"))
+	})
+	t.Run("a relative launch dir and an absolute value", func(t *testing.T) {
+		t.Chdir(home)
+		requireUnknown(t, probe(t, "rel", work))
+	})
+	t.Run("the relative dir the session was launched with matches", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		for _, value := range []string{"accounts/work", "./accounts//work/"} {
+			if v := probe(t, "rel", value); !v.Known || !v.Match || v.ExpectedConfigDir != "accounts/work" {
+				t.Fatalf("got %q: verdict = %+v; want a known match on the very dir it was launched with", value, v)
+			}
+		}
+	})
+	t.Run("the default dir under an empty or relative HOME that reads like the launch dir", func(t *testing.T) {
+		// The process got no CLAUDE_CONFIG_DIR, so it did not get the dir it
+		// was launched with: its default dir only reads the same.
+		for _, tc := range []struct{ account, home string }{{"dotclaude", ""}, {"homeclaude", "u"}} {
+			installFakeProcessTable(t, &fakeProcessTable{alive: true, tree: staticTree(101), procs: map[int]fakeProcess{
+				101: {argv: []string{"claude"}, exe: "/usr/local/bin/claude", env: environOf("HOME=" + tc.home)},
+			}})
+			v := ProbeProcessAccount(probeInstance(home, tc.account), 0)
+			want := filepath.Join(tc.home, ".claude")
+			if v.ExpectedConfigDir != want || v.EffectiveConfigDir != want || v.EffectiveSource != ProcessAccountEffectiveDefault {
+				t.Fatalf("HOME=%q: verdict = %+v; want the default dir %s, the same string as the launch dir", tc.home, v, want)
+			}
+			requireUnknown(t, v)
 		}
 	})
 }
@@ -681,6 +849,22 @@ func TestClassifyClaudeProcess(t *testing.T) {
 		{[]string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, "/usr/bin/node", true, false},
 		{[]string{"node", "--max-old-space-size=8192", "/home/u/.local/bin/claude"}, "", true, false},
 		{[]string{"node", "/srv/app/server.js"}, "", false, false},
+		// The value of a node or bun option that takes one is never the
+		// script, however it is named.
+		{[]string{"node", "--require", "/opt/bin/claude", "/opt/wrapper.js"}, "", false, false},
+		{[]string{"node", "-r", "/home/u/.local/bin/claude", "/srv/app/server.js"}, "", false, false},
+		{[]string{"node", "--import", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"node", "--loader", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"node", "--experimental-loader", "/home/u/.local/bin/claude", "/srv/app/server.mjs"}, "", false, false},
+		{[]string{"bun", "--preload", "/home/u/.bun/bin/claude", "/srv/app/main.ts"}, "", false, false},
+		{[]string{"bun", "--cwd", "/home/u/src/claude", "run", "x.ts"}, "", false, false},
+		// So the script after such an option is the one that counts.
+		{[]string{"node", "-r", "/opt/hook.js", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, "", true, false},
+		{[]string{"node", "--require", "/opt/hook.js", "/home/u/.local/bin/claude"}, "", true, false},
+		{[]string{"bun", "--cwd", "/home/u/src", "/home/u/.bun/bin/claude"}, "", true, false},
+		// An option written with = carries its own value.
+		{[]string{"node", "--require=/opt/hook.js", "/home/u/.local/bin/claude"}, "", true, false},
+		{[]string{"node", "--require=/opt/bin/claude", "/opt/wrapper.js"}, "", false, false},
 		{[]string{"claude-dbx"}, "", false, false},
 		{nil, "", false, false},
 	}
@@ -719,14 +903,19 @@ func TestWSLENVPasses(t *testing.T) {
 	}
 }
 
-// The environ reader keeps the two variables the probe needs and nothing else.
+// The environ reader keeps the variables the probe needs, CLAUDE_CONFIG_DIR,
+// WSLENV and HOME (Claude's default dir is under it), and nothing else.
 func TestParseClaudeEnvironKeepsOnlyTheConfigVariables(t *testing.T) {
 	env := parseClaudeEnviron([]byte("HOME=/home/u\x00API_TOKEN=s3cr3t-value\x00CLAUDE_CONFIG_DIR=/cfg/work\x00WSLENV=CLAUDE_CONFIG_DIR/p\x00"))
 	if env.ConfigDir != "/cfg/work" || !env.ConfigDirSet || env.WSLENV != "CLAUDE_CONFIG_DIR/p" {
 		t.Fatalf("parsed = %+v", env)
 	}
-	if s := fmt.Sprintf("%+v", env); strings.Contains(s, "s3cr3t") || strings.Contains(s, "/home/u") {
+	s := fmt.Sprintf("%+v", env)
+	if strings.Contains(s, "s3cr3t") {
 		t.Fatalf("parsed = %s; it kept a variable the probe does not need", s)
+	}
+	if !strings.Contains(s, "/home/u") {
+		t.Fatalf("parsed = %s; it dropped HOME, which Claude's default dir is under", s)
 	}
 	if unset := parseClaudeEnviron([]byte("HOME=/home/u\x00")); unset.ConfigDirSet {
 		t.Fatalf("parsed = %+v; CLAUDE_CONFIG_DIR was not set", unset)
@@ -773,6 +962,35 @@ func TestProcReadersOnARealProcess(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprintf("%+v", env), "s3cr3t") {
 		t.Fatalf("readProcClaudeEnviron = %+v; it kept a variable the probe does not need", env)
+	}
+	// The child runs as this test's effective user, so its home is that user's
+	// in the passwd database, or none where that user has no entry.
+	want, wantErr := "", error(nil)
+	if u, err := user.LookupId(strconv.Itoa(os.Geteuid())); err == nil {
+		want = u.HomeDir
+	} else {
+		wantErr = err
+	}
+	if home, err := readProcUserHome(pid); home != want || (err == nil) != (wantErr == nil) {
+		t.Fatalf("readProcUserHome = %q, %v; want %q (lookup error %v)", home, err, want, wantErr)
+	}
+}
+
+// The home node falls back to with no HOME is the effective user's (libuv
+// looks up geteuid()): the second id on the Uid line of /proc/<pid>/status.
+func TestProcessAccountUserHome_ReadsTheEffectiveUID(t *testing.T) {
+	for _, tc := range []struct{ name, status, uid string }{
+		{"the effective one of the four", "Name:\tclaude\nUid:\t1000\t1001\t1002\t1003\nGid:\t100\t100\t100\t100\n", "1001"},
+		{"no Uid line", "Name:\tclaude\nGid:\t100\t100\t100\t100\n", ""},
+		{"a Uid line with one id", "Uid:\t1000\n", ""},
+		{"an id that is no uid", "Uid:\t1000\t-1\t1000\t1000\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, err := procStatusEffectiveUID([]byte(tc.status))
+			if uid != tc.uid || (err == nil) != (tc.uid != "") {
+				t.Fatalf("procStatusEffectiveUID = %q, %v; want %q", uid, err, tc.uid)
+			}
+		})
 	}
 }
 

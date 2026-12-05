@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/testutil"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -48,17 +49,7 @@ func processAccountSpawnFixture(t *testing.T, standIn string) (inst *Instance, w
 	skipIfNoTmuxBinary(t)
 	home, work, personal := probeAccountsFixture(t, "")
 	t.Setenv("AGENTDECK_ACCOUNT", "")
-	var keep []string
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" || strings.HasPrefix(dir, home) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "claude")); err == nil {
-			continue
-		}
-		keep = append(keep, dir)
-	}
-	t.Setenv("PATH", strings.Join(keep, string(os.PathListSeparator)))
+	testutil.SetPathWithoutClaude(t, home)
 	localBin := filepath.Join(home, ".local", "bin")
 	if err := os.MkdirAll(localBin, 0o755); err != nil {
 		t.Fatal(err)
@@ -93,9 +84,11 @@ func inputBoxKeyLog(t *testing.T, dir string) (lines, keyLog string) {
 	return lines, keyLog
 }
 
-// readKeyLog waits for the stand-in to start logging keys, then returns what
-// the pane was sent.
-func readKeyLog(t *testing.T, keyLog string) string {
+// readKeyLog returns what inst's pane was sent before the call. Once the
+// stand-in logs keys, it sends a control the way agent-deck types a message
+// and waits until the control reaches the log: anything sent to the pane
+// before it is in the log by then.
+func readKeyLog(t *testing.T, inst *Instance, keyLog string) string {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -107,12 +100,18 @@ func readKeyLog(t *testing.T, keyLog string) string {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond) // for bytes sent just before the call
-	data, err := os.ReadFile(keyLog)
-	if err != nil {
-		t.Fatal(err)
+	const control = "key-log-barrier-2d8c"
+	if err := inst.GetTmuxSession().SendKeysAndEnter(control); err != nil {
+		t.Fatalf("SendKeysAndEnter: %v", err)
 	}
-	return string(data)
+	var keys string
+	assertKeysArrive(t, func() string {
+		data, _ := os.ReadFile(keyLog)
+		keys = string(data)
+		return keys
+	}, control+"\r")
+	before, _, _ := strings.Cut(keys, control)
+	return before
 }
 
 // processAccountEvents returns the lifecycle events that record a process
@@ -223,7 +222,7 @@ func TestProcessAccountSpawn_StartWithMessageTypesNothingIntoAMismatchedSession(
 
 			err := inst.StartWithMessage(tc.message)
 
-			if typed := readKeyLog(t, keyLog); strings.Contains(typed, marker) {
+			if typed := readKeyLog(t, inst, keyLog); strings.Contains(typed, marker) {
 				t.Errorf("the message was typed into the session: %q", typed)
 			}
 			if tc.message == "" {
