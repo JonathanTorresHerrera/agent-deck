@@ -99,6 +99,9 @@ func classifyCodexNotifySource() codexNotifySource {
 		}
 		next, err := codexNotifyProcs.ppid(pid)
 		if err != nil {
+			if errors.Is(err, session.ErrCodexPSArgvUncertain) {
+				return codexNotifyFromUnconfirmed
+			}
 			return codexNotifyFromUnknown
 		}
 		pid = next
@@ -131,7 +134,7 @@ func isNotifyWrapperArgv(argv []string) bool {
 	return false
 }
 
-// processArgv reads a process's argv: /proc on Linux, ps elsewhere.
+// processArgv reads /proc argv when available; unsupported PS fallback is uncertain.
 func processArgv(pid int) ([]string, error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
 		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
@@ -142,12 +145,21 @@ func processArgv(pid int) ([]string, error) {
 	} else if _, statErr := os.Stat("/proc/self/cmdline"); statErr == nil {
 		return nil, err
 	}
-	return codexNotifyReadPS(func(field string) ([]byte, error) {
+	return codexNotifyPSFallback(func(field string) ([]byte, error) {
 		// #nosec G204 -- fixed ps command, integer PID, and the two fields below.
 		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", field).Output()
 	})
 }
 
+// codexNotifyPSFallback is the production fallback admission boundary.
+// The field reader is a synthetic seam, never an independent source of authority.
+func codexNotifyPSFallback(_ func(string) ([]byte, error)) ([]string, error) {
+	// Unsupported PS observations must reach binding-only routing, never the
+	// pane or unknown paths that can trust an inherited environment.
+	return nil, session.ErrCodexPSArgvUncertain
+}
+
+// codexNotifyReadPS is a synthetic layout reader, not production admission.
 // A failed PS observation is not a complete unrelated-process observation.
 // Keep that distinction through classification so inherited environment IDs
 // cannot bypass the stored-owner requirement when either read fails.
@@ -188,12 +200,23 @@ func processParentPID(pid int) (int, error) {
 		}
 		return strconv.Atoi(fields[1])
 	}
-	// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "ppid=").Output()
+	return codexNotifyParentFromPS(func() ([]byte, error) {
+		// #nosec G204 -- "ps" is a fixed binary; the only argument is strconv.Itoa(int).
+		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "ppid=").Output()
+	})
+}
+
+// A failed parent observation must retain PS provenance just like argv reads.
+func codexNotifyParentFromPS(read func() ([]byte, error)) (int, error) {
+	out, err := read()
 	if err != nil {
-		return 0, err
+		return 0, errors.Join(session.ErrCodexPSArgvUncertain, err)
 	}
-	return strconv.Atoi(strings.TrimSpace(string(out)))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || pid <= 0 {
+		return 0, errors.Join(session.ErrCodexPSArgvUncertain, err)
+	}
+	return pid, nil
 }
 
 // codexThreadLookup reads which sessions the stores bind a thread to. Test

@@ -570,6 +570,11 @@ func TestCodexNotifyUnresolvedNode(t *testing.T) {
 
 func testCodexNotifyRequiresStoredBinding(t *testing.T, readArgv func() ([]string, error)) {
 	t.Helper()
+	testCodexNotifyRequiresStoredBindingWithParent(t, readArgv, nil)
+}
+
+func testCodexNotifyRequiresStoredBindingWithParent(t *testing.T, readArgv func() ([]string, error), readParent func() (int, error)) {
+	t.Helper()
 	for _, mode := range []string{"unbound environment", "bound environment", "bound thread owner", "no store", "missing payload thread"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCodexRouteFixture(t, codexNotifyFromUnknown)
@@ -602,6 +607,9 @@ func testCodexNotifyRequiresStoredBinding(t *testing.T, readArgv func() ([]strin
 				t.Fatal("an unconfirmed Codex source must not acquire trust from its ancestor")
 				return 0, errors.New("unexpected parent lookup")
 			}
+			if readParent != nil {
+				codexNotifyProcs.ppid = func(int) (int, error) { return readParent() }
+			}
 			codexNotifySourceOf = classifyCodexNotifySource
 			if got := classifyCodexNotifySource(); got != codexNotifyFromUnconfirmed {
 				t.Fatalf("source = %v, want unconfirmed rather than pane or env-compatible unknown", got)
@@ -620,6 +628,17 @@ func testCodexNotifyRequiresStoredBinding(t *testing.T, readArgv func() ([]strin
 				payload = `{"type":"agent-turn-complete"}`
 			}
 			f.notify(envID, payload)
+			if readParent != nil {
+				if err := f.storage.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := session.NewStorageWithProfile("codex_route")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = reopened.Close() })
+				f.storage = reopened
+			}
 			if rec := f.record(envID); rec != nil {
 				t.Fatalf("unconfirmed source filed under inherited environment: %+v", rec)
 			}

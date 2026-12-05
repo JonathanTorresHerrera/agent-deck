@@ -3252,9 +3252,16 @@ func (i *Instance) DetectCodexSession() {
 // Session ID is a UUID that can be extracted from the filename
 // Since Codex has no "session list" command, we scan the filesystem
 func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr error) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.resolveCodexDetectionCandidateLocked(sessionID, probeErr)
+}
+
+// Caller holds i.mu across observation, selection and publication.
+func (i *Instance) resolveCodexDetectionCandidateLocked(sessionID string, probeErr error) string {
 	sessionID = i.filterCodexProcessProbeCandidate(sessionID)
 	if sessionID == "" && probeErr == nil {
-		if threadID, live := i.liveCodexBootstrapEvidence(); live {
+		if threadID, live := i.liveCodexBootstrapEvidenceLocked(); live {
 			i.recordCodexOwnership(threadID)
 			return threadID
 		}
@@ -3276,6 +3283,20 @@ func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr err
 	return sessionID
 }
 
+// One bounded attempt shares the same lock as live binding readers. The probe
+// argument is the existing production adapter and a synthetic CI seam.
+func (i *Instance) detectCodexSessionAttempt(probe func() (string, string, error)) (string, error, *tmux.Session) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	sessionID, _, probeErr := probe()
+	sessionID = i.resolveCodexDetectionCandidateLocked(sessionID, probeErr)
+	if sessionID != "" {
+		i.CodexSessionID = sessionID
+		i.CodexDetectedAt = time.Now()
+	}
+	return sessionID, probeErr, i.tmuxSession
+}
+
 func (i *Instance) detectCodexSessionAsync() {
 	// Brief wait for Codex to initialize
 	time.Sleep(1 * time.Second)
@@ -3288,15 +3309,11 @@ func (i *Instance) detectCodexSessionAsync() {
 			time.Sleep(delay)
 		}
 
-		sessionID, _, probeErr := i.queryCodexSessionFromProcessFiles()
-		sessionID = i.resolveCodexDetectionCandidate(sessionID, probeErr)
+		sessionID, probeErr, pane := i.detectCodexSessionAttempt(i.queryCodexSessionFromProcessFiles)
 		if sessionID != "" {
-			i.CodexSessionID = sessionID
-			i.CodexDetectedAt = time.Now()
-
-			// Store in tmux environment for restart
-			if i.tmuxSession != nil {
-				if err := i.tmuxSession.SetEnvironment("CODEX_SESSION_ID", sessionID); err != nil {
+			// Store in tmux environment after releasing the binding lock.
+			if pane != nil {
+				if err := pane.SetEnvironment("CODEX_SESSION_ID", sessionID); err != nil {
 					sessionLog.Warn("codex_set_env_failed", slog.String("error", err.Error()))
 				}
 			}
@@ -3646,9 +3663,18 @@ func (i *Instance) PaneProcessTreePIDs() ([]int, error) {
 // non-nil error means the returned process forest may be incomplete. Its
 // error strings are prefixed "codex process probe" for historical reasons
 // (its first caller); it is not codex-specific — see PaneProcessTreePIDs.
+var codexTmuxSessionPresence = (*tmux.Session).ProbeExists
+
 func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
-	if i.tmuxSession == nil || !i.tmuxSession.Exists() {
+	if i.tmuxSession == nil {
 		return nil, errors.New("codex process probe: tmux session is unavailable")
+	}
+	exists, err := codexTmuxSessionPresence(i.tmuxSession)
+	if err != nil {
+		return nil, fmt.Errorf("codex process probe: tmux presence is unknown: %w", err)
+	}
+	if !exists {
+		return nil, nil // Exact, completed absence permits cached cold recovery.
 	}
 
 	target := i.tmuxSession.Name
@@ -3948,6 +3974,14 @@ func (i *Instance) acceptedCodexHostRollout(path string) (string, error) {
 	}
 	if !filepath.IsAbs(path) || !codexPathInSessions(path, i.getCodexHomeDir()) {
 		return "", errCodexProbeForeignHome
+	}
+	if head, ok := readCodexRolloutHead(path); ok {
+		if head.ID != "" && head.ID != id {
+			return "", fmt.Errorf("%w: rollout header differs from its observed filename", errCodexIdentityConflict)
+		}
+		if head.ID == id && (head.Exec || head.Subagent) {
+			return "", nil
+		}
 	}
 	return i.filterCodexProcessProbeCandidate(id), nil
 }
@@ -4464,7 +4498,7 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 	if nativeErr == nil {
 		return sessionID, "", nil
 	}
-	if errors.Is(nativeErr, errCodexProbeAmbiguous) || errors.Is(nativeErr, errCodexProbeForeignHome) {
+	if errors.Is(nativeErr, errCodexProbeAmbiguous) || errors.Is(nativeErr, errCodexProbeForeignHome) || errors.Is(nativeErr, errCodexIdentityConflict) {
 		// A later compatibility scan cannot erase an observed ownership
 		// conflict merely because one descriptor closed between the scans.
 		return "", "", nativeErr
@@ -4477,9 +4511,35 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 	if sessionID != "" && nativeSelection.id != "" && sessionID != nativeSelection.id {
 		return "", "", errors.Join(nativeErr, errCodexProbeAmbiguous)
 	}
-	// A complete compatibility scan may supersede an unsupported native scan.
-	// Empty fallback evidence remains absence, never permission to bind another ID.
+	// Only wholly unsupported native observation can be replaced by empty
+	// compatibility evidence. A partial observation must not unlock disk recovery.
+	if sessionID == "" && (nativeSelection.id != "" || !codexNativeUnsupportedOnly(nativeErr)) {
+		return "", "", nativeErr
+	}
 	return sessionID, "", nil
+}
+
+func codexNativeUnsupportedOnly(err error) bool {
+	if err == procfd.ErrUnsupported {
+		return true
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := wrapped.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !codexNativeUnsupportedOnly(cause) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return codexNativeUnsupportedOnly(wrapped.Unwrap())
+	default:
+		return false
+	}
 }
 
 // ConsumeCodexRestartWarning returns and clears any pending Codex restart warning.
@@ -4517,8 +4577,23 @@ func (i *Instance) updateCodexSession(excludeIDs map[string]bool, forceProbe boo
 	return i.updateCodexSessionForPass(excludeIDs, forceProbe, nil, false)
 }
 
+// Host process absence says nothing about a sandbox's container. An empty
+// container FD result is also not proof that its Codex process is absent.
+func (i *Instance) codexEnvironmentHintCanBind() bool {
+	if i.IsSandboxed() {
+		return false
+	}
+	pids, err := codexPaneProcessPIDs(i)
+	return err == nil && len(pids) == 0
+}
+
 // statusLocked is true only when called from updateStatus with i.mu held.
 func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forceProbe bool, pass *StatusUpdatePass, statusLocked bool) string {
+	if !statusLocked {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		statusLocked = true
+	}
 	if !IsCodexCompatible(i.Tool) {
 		return ""
 	}
@@ -4545,7 +4620,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	if i.tmuxSession != nil {
 		if sessionID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && sessionID != "" && !i.shouldRejectCodexSubagentRebind(sessionID) {
 			envSessionID = sessionID
-			if pids, err := codexPaneProcessPIDs(i); err == nil && len(pids) == 0 {
+			if i.codexEnvironmentHintCanBind() {
 				i.CodexSessionID = sessionID
 				i.CodexDetectedAt = time.Now()
 				i.recordCodexOwnership(sessionID)
@@ -4599,7 +4674,11 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	if !i.shouldScanCodexSession(allowUnscoped) {
 		return missingProbeDep
 	}
-	if threadID, live := i.liveCodexBootstrapEvidence(); live {
+	bootstrap := i.liveCodexBootstrapEvidence
+	if statusLocked {
+		bootstrap = i.liveCodexBootstrapEvidenceLocked
+	}
+	if threadID, live := bootstrap(); live {
 		if threadID != "" {
 			i.CodexSessionID = threadID
 			i.CodexDetectedAt = time.Now()
@@ -8784,8 +8863,15 @@ func (i *Instance) claudeResponsePathBelongsToPeer(candidate, path string, peers
 	if len(peers) == 0 || candidate == i.ClaudeSessionID || path == "" {
 		return false
 	}
+	info, _ := os.Stat(path)
+	return i.claudeResponseFileBelongsToPeer(candidate, path, info, peers)
+}
+
+func (i *Instance) claudeResponseFileBelongsToPeer(candidate, path string, info os.FileInfo, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == i.ClaudeSessionID || path == "" {
+		return false
+	}
 	configDir := GetClaudeConfigDir()
-	info, infoErr := os.Stat(path)
 	for _, peer := range peers {
 		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) ||
 			!IsClaudeCompatible(peer.Tool) || !peer.TranscriptIsResolvableLocally() || peer.ClaudeSessionID == "" {
@@ -8800,11 +8886,39 @@ func (i *Instance) claudeResponsePathBelongsToPeer(candidate, path string, peers
 		if peerPath == path {
 			return true
 		}
-		if peerInfo, err := os.Stat(peerPath); err == nil && infoErr == nil && os.SameFile(info, peerInfo) {
+		if peerInfo, err := os.Stat(peerPath); err == nil && info != nil && os.SameFile(info, peerInfo) {
 			return true
 		}
 	}
 	return false
+}
+
+// The candidate is opened once; the peer check and content read use its
+// captured identity. A retargeted name cannot substitute a peer transcript.
+var claudeRecoveryOpen = os.Open
+
+func (i *Instance) readClaudeRecoveryCandidate(candidate, path string, peers []*Instance) ([]byte, error) {
+	file, err := claudeRecoveryOpen(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("Claude recovery candidate is not a regular file")
+	}
+	if i.claudeResponseFileBelongsToPeer(candidate, path, info, peers) {
+		return nil, errors.New("Claude recovery candidate belongs to a peer")
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("Claude recovery candidate changed during observation")
+	}
+	return data, nil
 }
 
 // recoverClaudeResponseFromOwnPane checks the proposed identity before either
@@ -8821,18 +8935,18 @@ func (i *Instance) recoverClaudeResponseFromOwnPane(sessionID string, peers []*I
 	if i.claudeResponsePathBelongsToPeer(sessionID, path, peers) {
 		return nil
 	}
+	var recovered *ResponseOutput
+	if path != "" {
+		data, err := i.readClaudeRecoveryCandidate(sessionID, path, peers)
+		if err != nil {
+			return nil
+		}
+		recovered, _ = parseClaudeLastAssistantMessage(data, filepath.Base(path))
+	}
 	i.ClaudeSessionID = sessionID
 	// #1815: own pane env — weak vouch.
 	i.noteClaudeSessionIDFromOwnPane()
 	i.ClaudeDetectedAt = time.Now()
-	if path == "" {
-		return nil
-	}
-	// Read the checked path rather than performing another global-ID lookup.
-	recovered, err := readClaudeLastResponseAtPath(path)
-	if err != nil {
-		return nil
-	}
 	return recovered
 }
 
@@ -9447,7 +9561,7 @@ func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (s
 		if i.claudeResponsePathBelongsToPeer(c.id, candidatePath, peers) {
 			continue
 		}
-		data, err := os.ReadFile(candidatePath)
+		data, err := i.readClaudeRecoveryCandidate(c.id, candidatePath, peers)
 		if err != nil {
 			continue
 		}

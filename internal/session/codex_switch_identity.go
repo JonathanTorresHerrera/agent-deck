@@ -47,7 +47,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			return "", err
 		}
 	}
-	if requiredHome != "" && canonicalDir(home) != canonicalDir(requiredHome) {
+	if requiredHome != "" && canonicalDir(home) != requiredHome {
 		return "", fmt.Errorf("%w: Codex runtime home changed during identity observation; refusing to pair thread and home", errCodexIdentityConflict)
 	}
 	cwd := canonicalDir(inst.EffectiveWorkingDir())
@@ -86,7 +86,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 		if ownThread != "" {
 			path := codexRolloutPathInHome(ownThread, home)
 			head, ok := readCodexRolloutHead(path)
-			if ok && head.ID == ownThread && head.UserThread && !excluded[ownThread] && canonicalDir(head.Cwd) == cwd {
+			if ok && codexPathInSessions(path, home) && head.ID == ownThread && head.UserThread && !excluded[ownThread] && canonicalDir(head.Cwd) == cwd {
 				return ownThread, nil
 			}
 		}
@@ -133,7 +133,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 		noteCodexDiskMoveRefused(inst, candidates[0])
 		// Retaining the cached binding is safe for status, but it does not
 		// establish which thread an account switch may export or resume.
-		return "", fmt.Errorf("uncertain Codex session ID: live pane has a newer rollout without process-owned evidence; refusing to guess")
+		return "", fmt.Errorf("%w: uncertain Codex session ID: live pane has a newer rollout without process-owned evidence; refusing to guess", errCodexIdentityConflict)
 	}
 	if inst.CodexSessionID != "" {
 		if ownThread != inst.CodexSessionID {
@@ -145,9 +145,9 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			pids, err := codexPaneProcessPIDs(inst)
 			if ownThread != "" || err != nil || len(pids) > 0 {
 				if probeErr != nil {
-					return "", fmt.Errorf("uncertain Codex session ID: incomplete process-owned evidence; refusing cached switch identity: %w", probeErr)
+					return "", fmt.Errorf("%w: uncertain Codex session ID: incomplete process-owned evidence; refusing cached switch identity: %w", errCodexIdentityConflict, probeErr)
 				}
-				return "", fmt.Errorf("uncertain Codex session ID: no matching own-process evidence; refusing cached switch identity")
+				return "", fmt.Errorf("%w: uncertain Codex session ID: no matching own-process evidence; refusing cached switch identity", errCodexIdentityConflict)
 			}
 		}
 		path := codexRolloutPathInHome(inst.CodexSessionID, home)
@@ -155,7 +155,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			head, ok := readCodexRolloutHead(path)
 			// Legacy files selected by exact filename may omit header ID/cwd/source.
 			// A contradictory explicit ID or subagent is still rejected.
-			if ok && (head.ID == "" || head.ID == inst.CodexSessionID) && !head.Subagent && (head.Cwd == "" || canonicalDir(head.Cwd) == cwd) && !excluded[inst.CodexSessionID] {
+			if ok && codexPathInSessions(path, home) && (head.ID == "" || head.ID == inst.CodexSessionID) && !head.Subagent && (head.Cwd == "" || canonicalDir(head.Cwd) == cwd) && !excluded[inst.CodexSessionID] {
 				return inst.CodexSessionID, nil
 			}
 		}
@@ -168,6 +168,9 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 func codexSwitchThreadFromPaths(paths []string, home, cwd string, excluded map[string]bool) (string, error) {
 	var conversationPaths []string
 	for _, path := range paths {
+		if codexKnownChildRollout(path) {
+			continue
+		}
 		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
 			return "", fmt.Errorf("%w: unresolved own rollout origin", errCodexIdentityConflict)
 		}
@@ -283,10 +286,12 @@ func reconcileCodexSwitchBinding(inst *Instance, storage *Storage) error {
 	if home != "" {
 		inst.runtimeCodexHome = home
 	}
+	// Capture the physical first home now, before a configured alias can move.
+	pinnedHome := canonicalDir(inst.getCodexHomeDir())
 	if _, err := codexSwitchThreadFromPaths(paths, inst.getCodexHomeDir(), canonicalDir(inst.EffectiveWorkingDir()), excluded); err != nil {
 		return err
 	}
-	id, err := resolveCurrentCodexIdentityInHome(inst, excluded, inst.getCodexHomeDir())
+	id, err := resolveCurrentCodexIdentityInHome(inst, excluded, pinnedHome)
 	if err != nil {
 		return err
 	}
@@ -355,7 +360,7 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 		return false
 	}
 	expected := codexRolloutPathInHome(id, home)
-	if expected == "" {
+	if expected == "" || !codexPathInSessions(expected, home) {
 		return false
 	}
 	head, ok := readCodexRolloutHead(expected)
@@ -364,6 +369,9 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 	}
 	var conversationPaths []string
 	for _, path := range paths {
+		if codexKnownChildRollout(path) {
+			continue
+		}
 		if codexRolloutFileID(path) != "" && codexRolloutThreadInHome(path, home) == "" {
 			return false
 		}
@@ -420,7 +428,7 @@ func codexOwnWriterLockHomeError(paths []string, home string) error {
 			lockHome = filepath.Dir(dir)
 		}
 		rollout := codexRolloutPathInHome(id, lockHome)
-		if head, ok := readCodexRolloutHead(rollout); ok && head.ID == id {
+		if head, ok := readCodexRolloutHead(rollout); ok && codexPathInSessions(rollout, lockHome) && head.ID == id {
 			if head.Subagent || head.Exec {
 				continue
 			}
@@ -475,6 +483,9 @@ func codexObservedProcessHome(inst *Instance) (string, []string, error) {
 func codexProcessHomeFromPaths(inst *Instance, paths []string) (string, error) {
 	home := ""
 	for _, path := range paths {
+		if codexKnownChildRollout(path) {
+			continue
+		}
 		fileID := codexRolloutThreadInHome(path, inst.getCodexHomeDir())
 		if fileID == "" {
 			if codexRolloutFileID(path) != "" {

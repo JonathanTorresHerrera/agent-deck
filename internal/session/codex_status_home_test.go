@@ -353,16 +353,12 @@ func TestCodexPartialNativeEvidence(t *testing.T) {
 			require.Empty(t, missing)
 			require.Equal(t, wantForeign, errors.Is(err, errCodexProbeForeignHome))
 			require.Equal(t, wantAmbiguous, errors.Is(err, errCodexProbeAmbiguous))
-			if !wantFallback || mode == "selected_failed_fallback" {
+			if !wantFallback || mode == "selected_failed_fallback" || mode == "selected_empty_fallback" {
 				require.ErrorIs(t, err, nativeFailure)
 				require.Empty(t, got)
 			} else {
 				require.NoError(t, err)
-				if mode == "selected_empty_fallback" {
-					require.Empty(t, got, "partial native positives cannot survive a complete empty fallback")
-				} else {
-					require.Equal(t, id, got)
-				}
+				require.Equal(t, id, got)
 			}
 			require.Equal(t, mode == "selected_failed_fallback", errors.Is(err, fallbackFailure))
 			require.Equal(t, bound, f.inst.CodexSessionID)

@@ -201,7 +201,7 @@ func TestCodexSharedAdmissionRejectsIncompleteOwnRefresh(t *testing.T) {
 }
 
 func TestCodexFailedSharedScanRefreshesOwnLock(t *testing.T) {
-	for _, mode := range []string{"rotated", "new-process", "process-refresh-error", "descriptor-refresh-error", "no-shared"} {
+	for _, mode := range []string{"rotated", "new-process", "process-refresh-error", "descriptor-refresh-error", "empty-shared", "no-shared"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
 			oldID, currentID, daemonID := uniqueSID(t), uniqueSID(t), uniqueSID(t)
@@ -247,6 +247,9 @@ func TestCodexFailedSharedScanRefreshesOwnLock(t *testing.T) {
 					lock, err = os.OpenFile(f.lock(currentID), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 					require.NoError(t, err)
 					swapped = true
+					if mode == "empty-shared" {
+						return nil, nil
+					}
 					return shared, daemonFailure
 				}
 				wantPID := 100

@@ -148,6 +148,10 @@ jobs:
             internal/session/codex_live_thread.go internal/session/issue2394_codex_foreign_rollout_test.go \
             internal/session/codex_live_rollout.go \
             internal/session/codex_live_thread_test.go \
+            internal/session/codex_ps_fallback_admission_test.go \
+            internal/session/codex_review_identity_admission_test.go \
+            internal/session/instance_identity_review_regression_test.go \
+            internal/session/claude_response_open_handle_test.go \
             internal/session/codex_status_home_test.go \
             internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
             internal/session/codex_host_probe_evidence_test.go \
@@ -173,6 +177,8 @@ jobs:
             internal/ui/runtime_health_perf_test.go \
             cmd/agent-deck/codex_fresh_composer_send_test.go \
             cmd/agent-deck/codex_notify_route.go cmd/agent-deck/codex_notify_route_test.go \
+            cmd/agent-deck/codex_notify_ps_fallback_test.go \
+            cmd/agent-deck/codex_notify_parent_ps_test.go \
             cmd/agent-deck/testmain_test.go cmd/agent-deck/testdata/codex-owner/main.go \
             cmd/agent-deck/tmux_preflight_cli_test.go \
             cmd/agent-deck/issue2394_codex_foreign_identity_test.go \

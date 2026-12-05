@@ -171,7 +171,8 @@ func ArgvFromPS(comm, args string) []string {
 // unrelated unreadable process. Notification routing must retain this refusal.
 var ErrCodexPSArgvUncertain = errors.New("codex process probe: uncertain ps argument boundaries")
 
-// CodexArgvFromPS preserves the ownership classifier's uncertainty when ps
+// CodexArgvFromPS parses supplied columns; it cannot establish their coherence.
+// It preserves the layout classifier's uncertainty when ps
 // cannot reconstruct a Codex command. It does not claim intact argv: callers
 // may only use its supported unambiguous layouts or retain this refusal.
 func CodexArgvFromPS(comm, args string) ([]string, error) {
@@ -427,8 +428,8 @@ func codexPSValueMayHideDaemon(args []string) bool {
 	return false
 }
 
-// codexProcessPSProbe is the actual fallback decision, with only the second
-// ps read injected. Both ownership and a complete negative need comm: args
+// codexProcessPSProbe classifies supplied PS layout fixtures. It does not
+// establish a coherent production observation. Both layout results need comm: args
 // may contain only a basename, or an overwritten argv[0], hiding a package
 // executable. Missing comm must not certify that the pane is cold.
 func codexProcessPSProbe(args string, readComm func() ([]byte, error)) (codex, shared bool, err error) {
@@ -459,7 +460,7 @@ func codexProcessProcKind(raw []byte, readExecutable func() (string, error)) (co
 	image := strings.ToLower(filepath.Base(executable))
 	launcher := strings.ToLower(filepath.Base(argv[0]))
 	if launcher == "node" || launcher == "nodejs" {
-		if image != "node" && image != "nodejs" {
+		if codexDaemonPackagePath(executable) || (image != "node" && image != "nodejs") {
 			return false, false, errors.New("codex process probe: incomplete executable identity")
 		}
 		return codex, shared, nil
@@ -522,7 +523,7 @@ func codexProcStatusIsZombie(status []byte) bool {
 // process. The probe runs with the instance lock held, and at ~20 ms a fork a
 // 31-process pane tree cost ~650 ms of every status pass it landed in.
 // /proc/<pid>/cmdline is NUL-separated argv, the same text `ps -o args=`
-// prints. ps stays the fallback where /proc is unavailable.
+// prints. Where /proc is unavailable, ownership observation remains uncertain.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
 		return codexProcessProcProbe(raw, func() (string, error) {
@@ -538,16 +539,23 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
 	}
-	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
-	argsOut, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
-	if err != nil {
-		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
-	}
-	args := strings.TrimSpace(string(argsOut))
-	return codexProcessPSProbe(args, func() ([]byte, error) {
-		// #nosec G204 -- "ps" is fixed; only variable argument is strconv.Itoa(int).
-		return exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+	return codexProcessPSFallback(func(field string) ([]byte, error) {
+		// #nosec G204 -- fixed ps binary, integer PID and the fixed fields below.
+		out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", field).Output()
+		if field == "args=" && err != nil {
+			return nil, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
+		}
+		return out, err
 	})
+}
+
+// codexProcessPSFallback is the production fallback admission boundary.
+// Its injected field reader permits synthetic controls without a process scan.
+func codexProcessPSFallback(_ func(string) ([]byte, error)) (codex, shared bool, err error) {
+	// Separate PS columns cannot bind argv and image to one exec generation.
+	// Refuse before reading either column; an unsupported observer is neither
+	// ownership evidence nor proof that a pane is cold.
+	return false, false, ErrCodexPSArgvUncertain
 }
 
 // codexSharedDaemonEvidence picks, from the files a shared app-server daemon
@@ -567,6 +575,7 @@ func codexProcessKind(pid int) (codex, shared bool, err error) {
 //
 // own is what the pane's other Codex processes hold open; shared is what the
 // daemon holds open. The result is the subset of shared that counts.
+// Production callers hold i.mu; do not acquire it again in the status path.
 func (i *Instance) codexSharedDaemonEvidence(own, shared []string) []string {
 	bound := strings.TrimSpace(i.CodexSessionID)
 	if len(shared) == 0 || bound == "" {
@@ -686,6 +695,18 @@ func codexWriterLockFileID(path string) string {
 	return ""
 }
 
+// Only matching-ID metadata can positively exclude an observed child rollout.
+// Its filename is used for exclusion, never as authority to admit a user thread
+// outside the selected home's resolved sessions tree.
+func codexKnownChildRollout(path string) bool {
+	id := codexRolloutFileID(path)
+	if id == "" {
+		return false
+	}
+	head, ok := readCodexRolloutHead(path)
+	return ok && head.ID == id && (head.Exec || head.Subagent)
+}
+
 // codexConversationFile reports whether an open rollout or writer lock of
 // thread id belongs to a conversation: not a subagent thread and not a
 // `codex exec` run. A rollout is judged by its own head, a lock by the
@@ -704,6 +725,9 @@ func codexConversationFile(path, id, home string) bool {
 			lockHome = filepath.Dir(dir)
 		}
 		rollout = codexRolloutPathInHome(id, lockHome)
+		if rollout == "" || !codexPathInSessions(rollout, lockHome) {
+			return true // An escaped metadata alias cannot exclude this lock.
+		}
 	}
 	// Metadata can exclude evidence only when this actual file names the
 	// observed ID. The ID-only cache cannot establish its home or provenance.

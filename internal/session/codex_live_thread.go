@@ -51,14 +51,17 @@ func (i *Instance) openCodexOwnProcessPaths() ([]string, error) {
 // openCodexProcessPaths lists own paths plus shared files that may confirm
 // this pane's stored status binding (codexSharedDaemonEvidence). The daemon
 // holds every thread it serves, riders' included. Switch identity, home and
-// resume verification use openCodexOwnProcessPaths instead.
+// resume verification use openCodexOwnProcessPaths instead. Production callers
+// hold i.mu through liveCodexThreadIDLocked; this helper must not reacquire it.
 func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	procs, probeErr := codexPaneProcesses(i)
 	var own, shared []string
 	var sharedErr error
+	sawShared := false
 	for _, p := range procs {
 		open, err := codexProcessOpenFiles(p.pid)
 		if p.shared {
+			sawShared = true
 			shared = append(shared, open...)
 			sharedErr = errors.Join(sharedErr, err)
 		} else {
@@ -73,7 +76,7 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	}
 	// A narrower second observation cannot erase an already observed own
 	// conversation conflict. Preserve it even if the daemon scan failed.
-	if _, conflict := codexThreadIdentityFromPaths(own, i.getCodexHomeDir()); conflict {
+	if _, conflict := codexThreadIdentityFromPaths(own, i.getCodexHomeDir()); conflict || !codexStatusPathsInHome(own, i.getCodexHomeDir()) {
 		return own, nil
 	}
 	if sharedErr != nil {
@@ -82,7 +85,7 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 		// descriptors; a failed refresh retains its error and cannot bootstrap.
 		return i.openCodexOwnProcessPaths()
 	}
-	if len(shared) > 0 {
+	if sawShared {
 		// The daemon scan can overlap a /new or the first composer opening
 		// its writer lock. Refresh both the process list and own descriptors
 		// after that scan to prefer newer own evidence, including new processes.
@@ -136,6 +139,16 @@ func procFDLinkTargetsIn(fdDir string, readlink func(string) (string, error)) ([
 // an existing binding here; that confirmation is not current identity for an
 // account switch. Incomplete or ambiguous evidence returns "".
 func (i *Instance) LiveCodexThreadID() string {
+	if i == nil {
+		return ""
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.liveCodexThreadIDLocked()
+}
+
+// The caller holds i.mu (read or write); status already holds the write lock.
+func (i *Instance) liveCodexThreadIDLocked() string {
 	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
 		return ""
 	}
@@ -144,16 +157,26 @@ func (i *Instance) LiveCodexThreadID() string {
 		return ""
 	}
 	home := i.getCodexHomeDir()
-	for _, path := range paths {
-		// Switch callers recognize foreign rollout IDs to detect conflicts.
-		// Status must additionally prove that the observed file belongs to
-		// the selected home before its ID can confirm this pane's thread.
-		if codexRolloutFileID(path) != "" && !codexPathInSessions(strings.TrimSuffix(path, " (deleted)"), home) {
-			return ""
-		}
+	if !codexStatusPathsInHome(paths, home) {
+		return ""
 	}
 	id, _ := codexThreadIdentityFromPaths(paths, home)
 	return id
+}
+
+// Status cannot discard a foreign first observation just because its descriptor
+// closes before the refresh. Positively identified child rollouts are excluded;
+// unreadable or contradictory metadata never grants that exclusion.
+func codexStatusPathsInHome(paths []string, home string) bool {
+	for _, path := range paths {
+		if codexKnownChildRollout(path) {
+			continue
+		}
+		if codexRolloutFileID(path) != "" && !codexPathInSessions(strings.TrimSuffix(path, " (deleted)"), home) {
+			return false
+		}
+	}
+	return true
 }
 
 // codexThreadIdentityFromPaths preserves writer-lock evidence even before its
@@ -163,11 +186,14 @@ func (i *Instance) LiveCodexThreadID() string {
 func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
 	owned := ""
 	for _, path := range paths {
+		if codexKnownChildRollout(path) {
+			continue
+		}
 		if fileID := codexRolloutFileID(path); fileID != "" {
 			if codexRolloutThreadInHome(path, home) == "" {
 				return "", true // A resolved rollout of unknown origin is not absence.
 			}
-			if head, ok := readCodexRolloutHead(path); ok && head.ID != fileID {
+			if head, ok := readCodexRolloutHead(path); ok && head.ID != "" && head.ID != fileID {
 				return "", true // A readable conflicting identity is never filename authority.
 			}
 		}
@@ -191,6 +217,15 @@ func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
 // only find someone else's rollout, such as a sibling's in the same project,
 // since this process has not written one (#2394).
 func (i *Instance) liveCodexBootstrapEvidence() (threadID string, live bool) {
+	if i == nil {
+		return "", false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.liveCodexBootstrapEvidenceLocked()
+}
+
+func (i *Instance) liveCodexBootstrapEvidenceLocked() (threadID string, live bool) {
 	if i == nil || !IsCodexCompatible(i.Tool) || !i.CodexRolloutIsResolvableLocally() {
 		return "", false
 	}
@@ -201,5 +236,5 @@ func (i *Instance) liveCodexBootstrapEvidence() (threadID string, live bool) {
 	if len(pids) == 0 {
 		return "", false
 	}
-	return i.filterCodexProcessProbeCandidate(i.LiveCodexThreadID()), true
+	return i.filterCodexProcessProbeCandidate(i.liveCodexThreadIDLocked()), true
 }

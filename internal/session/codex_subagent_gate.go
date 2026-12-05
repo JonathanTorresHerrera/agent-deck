@@ -295,6 +295,17 @@ func codexHookEventEndsTurn(event string) bool {
 }
 
 func (i *Instance) filterCodexProcessProbeCandidate(candidateID string) string {
+	// Only matching-ID metadata in this home's actual sessions tree can
+	// exclude an exec rollout. Missing/contradictory metadata stays evidence.
+	if candidateID != "" {
+		home := i.getCodexHomeDir()
+		path := codexRolloutPathInHome(candidateID, home)
+		if path != "" && codexPathInSessions(path, home) {
+			if head, ok := readCodexRolloutHead(path); ok && head.ID == candidateID && head.Exec {
+				return ""
+			}
+		}
+	}
 	if candidateID == "" || !i.shouldRejectCodexSubagentRebind(candidateID) {
 		return candidateID
 	}

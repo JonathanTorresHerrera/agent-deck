@@ -263,14 +263,16 @@ func TestCodexSwitchUnavailableDiscoveryRefusesPreflightExport(t *testing.T) {
 	require.NoError(t, storage.Save([]*Instance{f.inst}))
 	targetHome := filepath.Join(filepath.Dir(f.home), "target-account")
 	cfg := &UserConfig{Profiles: map[string]ProfileSettings{"work": {Codex: ProfileCodexSettings{ConfigDir: targetHome}}}}
+	priorAccount := f.inst.Account
 	_, err := ExecuteHarnessSwitch(cfg, f.inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, NoStart: true, Storage: storage})
-	require.Error(t, err)
+	require.ErrorIs(t, err, failure)
+	require.Equal(t, priorAccount, f.inst.Account)
 	require.Equal(t, old, f.inst.CodexSessionID)
 	rows, _, err := storage.LoadLite()
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, old, rows[0].CodexSessionID)
-	require.Equal(t, f.inst.Account, rows[0].Account)
+	require.Equal(t, priorAccount, rows[0].Account)
 	_, err = os.Stat(filepath.Join(targetHome, "sessions"))
 	require.True(t, os.IsNotExist(err), "unknown discovery must not export any disk candidate")
 	for path, body := range before {

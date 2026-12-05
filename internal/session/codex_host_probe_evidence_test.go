@@ -348,8 +348,13 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 				}
 				return procs, nil
 			}
+			ownReads := 0
 			codexProcessOpenFiles = func(pid int) ([]string, error) {
 				if pid == 100 {
+					ownReads++
+					if tc.own == "two" && ownReads > 1 {
+						return own[:2], nil // A refresh cannot erase the first A+B conflict.
+					}
 					if tc.ownError {
 						return own, ownFailure
 					}
@@ -380,9 +385,20 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 			} else if tc.want == "daemon" {
 				want = daemonID
 			}
+			if tc.own == "two" {
+				require.Equal(t, 1, ownReads)
+			}
+			ownReads = 0
 			require.Equal(t, want, f.inst.LiveCodexThreadID())
+			if tc.own == "two" {
+				require.Equal(t, 1, ownReads)
+			}
+			ownReads = 0
 			id, live := f.inst.liveCodexBootstrapEvidence()
 			require.Equal(t, want, id)
+			if tc.own == "two" {
+				require.Equal(t, 1, ownReads)
+			}
 			require.True(t, live, "a failed daemon scan never proves the pane is absent")
 			require.Equal(t, originalBinding, f.inst.CodexSessionID, "read-only observation must not write a binding")
 		})

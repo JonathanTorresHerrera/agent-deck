@@ -18,7 +18,9 @@ Those two commits came after the PR review pass, so they got their own review: C
 | Low | `internal/session/codex_shared_daemon.go`, `CodexAppServerArgvKind`, the package-path classification | Historical finding: a package path in a data argument could classify the process as a daemon. | Codex (HIGH in both passes); CodeRabbit PR #29 comment 4809956868 | **Interpreter restriction implemented.** Package paths qualify only in the executable position or a recognized Node script position. A non-Node data argument does not classify a daemon; the broader process probe retains uncertainty. Keep the supported native/Node/package and prompt-data regression cases. No further interpreter restriction is proposed by this historical entry. |
 | Low | `codexProcessKind`, the `codex` substring prefilter | A daemon whose command line holds no `codex` at all is not a Codex process to the pane probes. That needs a custom CODEX_HOME without `codex` in its path and a binary not named `codex*`. | Codex (escalation, MEDIUM); corrected by CodeRabbit PR #29 comments 4730851780/4730851787 and 4806100195 | **Historical deferral corrected; source repaired.** Omitting daemon files fails closed only for process-file probes. If every process in the pane tree is unclassified and enumeration succeeds, `codexPaneMayRunCodex` returns false and the disk branch can move a bound pane onto a newer same-project sibling thread. `/proc` classification uses intact argv plus the kernel executable identity. The `ps` path can classify a confirmed package executable, but Node launcher scripts and native daemon commands inferred from lossy argument text remain incomplete. A classified process blocks the disk move; an incomplete probe instead keeps the pane uncertain and also refuses the move. These are different outcomes, not proof that `ps` classified a Node launcher. |
 
-Refuted: "the narrowed `ps` fallback can miss a daemon" (Codex routine pass, HIGH). `/app-server-daemon/` itself contains `app-server`, so every daemon marker passes the new guard and still reaches the `comm` re-read. Codex's own escalation pass refuted it too.
+Historical parser assessment: "the narrowed `ps` fallback can miss a daemon" was refuted in the Codex routine and escalation passes because the package marker reached the `comm` re-read. That assessment did not establish a coherent process observation.
+
+The production ownership and notification fallbacks now refuse PS-derived authority before reading either column. Notification delivery requires an exact stored owner; unsupported ownership observation cannot certify a cold pane. The pure layout classifiers retain their synthetic positive controls. This removes automatic ownership discovery on non-`/proc` platforms, including macOS; it does not claim native-platform qualification or universal coherence across the separate `/proc` reads. See `internal/session/CODEX_OWNERSHIP.md`. The new fallback and persistence tests still require current-head CI.
 
 ## PR #29 historical review (2026-11-29)
 
@@ -96,8 +98,8 @@ errors do not create the marker. The fault test covers successful marker retenti
 not every late close failure. Successful child exit and parent settlement remain
 the acceptance boundary. Already readable bytes alone cannot establish acceptance.
 
-The review correctly identified the early readability, and acknowledged that the
-parent checks prevent false acceptance. Comments now state this boundary explicitly.
-The existing protocol keeps terminal acceptance in the parent; this child result
-remains provisional. Reading this file alone never establishes native/App or
-cleanup acceptance.
+The review correctly identified the early readability. Successful child exit and
+owned-process settlement are requirements for the parent consumer; this checkout
+does not establish that consumer's qualification. The child result remains
+provisional until those checks pass in the actual Native/App chain. Reading this
+file alone never establishes native/App or cleanup acceptance.

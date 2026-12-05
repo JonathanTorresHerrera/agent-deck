@@ -251,10 +251,13 @@ func TestSocketDeadlineWriteCutoff(t *testing.T) {
 				now := time.Now()
 				stamp := func(v time.Time) string { return v.UTC().Format("2006-01-02T15:04:05.000Z") }
 				authority := &Authority{epoch, stamp(now.Add(-2 * time.Second)), stamp(now.Add(14 * time.Minute)), stamp(now.Add(-time.Second)), stamp(now.Add(time.Hour))}
+				expected := now.Add(5 * time.Second)
 				if kind == "authority" {
 					authority.ExpiresAt = stamp(now.Add(time.Second))
+					expected = now.Add(time.Second)
 				} else if kind == "command" {
 					authority.CommandExpiresAt = stamp(now.Add(time.Second))
+					expected = now.Add(time.Second)
 				}
 				deadline, err := socketDeadline(now, now.Add(5*time.Second), authority)
 				if err != nil {
@@ -275,13 +278,13 @@ func TestSocketDeadlineWriteCutoff(t *testing.T) {
 				if n, err := client.Write([]byte{1}); n != 1 || err != nil || <-read != nil {
 					t.Fatal("in-budget socket write refused")
 				}
-				time.Sleep(deadline.Sub(time.Now()))
+				time.Sleep(expected.Sub(time.Now()))
 				// No context callback is installed: the socket's own deadline
 				// must reject this write without relying on scheduled cleanup.
 				if n, err := client.Write([]byte{2}); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatal("write escaped the exclusive socket cutoff")
 				}
-				if !time.Now().Equal(deadline) {
+				if !time.Now().Equal(expected) {
 					t.Fatal("write waited beyond the exclusive socket cutoff")
 				}
 			})
