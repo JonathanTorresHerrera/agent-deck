@@ -1,0 +1,61 @@
+# Leak check for pull requests.
+#
+# Fails a pull request whose public text carries a local user-profile path, a
+# private or LAN IPv4 address, an e-mail address, or one of a list of internal
+# names (matched by hash). It scans the title, body and head branch name, the
+# commit messages, the names of new files and the added lines only; existing
+# code is never scanned. Findings name the category and the location, never
+# the matched text, because workflow logs are public. Details are in the
+# docstring of .github/scripts/leak_check.py.
+#
+# Override: after looking at the findings (for example on an upstream sync that
+# brings in upstream e-mail addresses), a maintainer adds the label
+# "leak-check-reviewed" and the check passes. The label also covers later
+# pushes, so remove it if the pull request changes after the review.
+#
+# Runs on pull_request, never pull_request_target. The script reads the event
+# payload file itself, so no pull request text goes through a workflow
+# expression, a run: script or an env: value.
+name: Leak check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+    branches:
+      - base/patch-1.16.22-graceful-exit
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leak-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  self-test:
+    name: Leak check self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the self-test
+        run: python3 -B .github/scripts/leak_check_selftest.py -v
+
+  scan:
+    name: Leak check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the pull request
+        run: python3 -B .github/scripts/leak_check.py
