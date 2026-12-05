@@ -3949,18 +3949,55 @@ func (p *codexProbeSelection) result(probeErr error) (string, error) {
 }
 
 func (i *Instance) acceptedCodexSessionIDFromOutput(output []byte) (string, error) {
+	if len(output) > codexDockerMetadataOutputLimit {
+		return "", errors.New("codex process probe: container path output exceeds bound")
+	}
 	seen := make(map[string]bool)
-	var selection codexProbeSelection
+	var paths []string
 	scanner := bufio.NewScanner(bytes.NewReader(output))
 	for scanner.Scan() {
-		candidateID := extractCodexSessionIDFromPath(scanner.Text())
-		if candidateID == "" || seen[candidateID] {
+		path := scanner.Text()
+		if extractCodexSessionIDFromPath(path) == "" || seen[path] {
 			continue
 		}
-		seen[candidateID] = true
-		selection.observe(i.filterCodexProcessProbeCandidate(candidateID))
+		if len(paths) == codexDockerMetadataPathLimit {
+			return "", errors.New("codex process probe: container path count exceeds bound")
+		}
+		seen[path] = true
+		paths = append(paths, path)
 	}
-	return selection.result(scanner.Err())
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	var readable []string
+	for _, path := range paths {
+		// A deleted descriptor is not the replacement now occupying its old name.
+		if !strings.HasSuffix(path, " (deleted)") {
+			readable = append(readable, path)
+		}
+	}
+	// This optional metadata read can exclude only a confirmed non-conversation.
+	// A failed/incomplete batch supplies no exclusions; its observed IDs remain
+	// competing evidence. A sole own-FD candidate remains a unique positive
+	// without exclusion metadata. Never consult a same-ID controller-home copy.
+	heads, err := codexDockerRolloutHeaders(i.SandboxContainer, readable)
+	if err != nil {
+		heads = nil
+	}
+	var selection codexProbeSelection
+	var probeErr error
+	for _, path := range paths {
+		id := extractCodexSessionIDFromPath(path)
+		if head, ok := heads[path]; ok {
+			if head.ID != "" && head.ID != id {
+				probeErr = errors.Join(probeErr, errCodexIdentityConflict)
+			} else if head.ID == id && (head.Exec || head.Subagent) {
+				continue
+			}
+		}
+		selection.observe(id)
+	}
+	return selection.result(probeErr)
 }
 
 // Host rotation consumes the observed path, not an ID lookup that could find

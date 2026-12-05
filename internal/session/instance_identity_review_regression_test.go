@@ -71,6 +71,17 @@ func TestCodexHostRotationChecksObservedHeader(t *testing.T) {
 }
 
 func TestCodexDockerAggregationExcludesOnlyKnownExec(t *testing.T) {
+	oldHeaders := codexDockerRolloutHeaders
+	t.Cleanup(func() { codexDockerRolloutHeaders = oldHeaders })
+	codexDockerRolloutHeaders = func(_ string, paths []string) (map[string]codexRolloutHead, error) {
+		heads := make(map[string]codexRolloutHead)
+		for _, path := range paths {
+			if head, ok := readCodexRolloutHead(path); ok {
+				heads[path] = head
+			}
+		}
+		return heads, nil
+	}
 	for _, mode := range []string{"known_exec_first", "known_exec_last", "two_interactive", "missing_metadata", "contradictory_exec_header"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
