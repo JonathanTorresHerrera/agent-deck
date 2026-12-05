@@ -1909,7 +1909,7 @@ func TestAcceptBudget(t *testing.T) {
 				if wantAccepts == 2 {
 					acceptedAt = int64(150 * time.Second)
 				}
-				if cutoff != acceptedAt+int64(5*time.Second) || !end.Equal(start.Add(time.Duration(acceptedAt-int64(100*time.Second)) + 5*time.Second)) {
+				if cutoff != acceptedAt+int64(5*time.Second) || !end.Equal(start.Add(time.Duration(acceptedAt-int64(100*time.Second))+5*time.Second)) {
 					t.Fatal("connection wait charged or acceptance cutoff changed")
 				}
 				clock = acceptedAt + int64(4*time.Second)
