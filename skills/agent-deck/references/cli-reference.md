@@ -287,11 +287,13 @@ After `launch`, `session start` or `session restart` starts a Claude process,
 agent-deck compares the config dir that process really got with the one it
 launched it with (for a session on an account, that account's dir). It reads
 the environment the process started with (`/proc/<pid>/environ`, on Linux and
-WSL): `CLAUDE_CONFIG_DIR`, or Claude's default `~/.claude` when that is unset.
-A wrapper between agent-deck and Claude, such as a `claude` wrapper script on
-`PATH` that sets or drops `CLAUDE_CONFIG_DIR`, can make the two differ. The
-process is looked for in the session's Claude pane, the first pane of its
-first window, for up to 3 seconds.
+WSL): `CLAUDE_CONFIG_DIR`, or, when that is unset, Claude's default `.claude`
+dir under the `HOME` in that environment (with no `HOME` there, under the home
+of the user the process runs as). A wrapper between agent-deck and Claude, such
+as a `claude` wrapper script on `PATH` that sets or drops `CLAUDE_CONFIG_DIR`,
+can make the two differ. The process is looked for in the session's Claude
+pane, the first pane of its first window, for up to 3 seconds. A look at the
+pane that has not returned by then is given up within 2 seconds more.
 
 On a definite mismatch the command fails, and nothing is undone:
 
@@ -338,10 +340,11 @@ and `account` when they are set; and, with `-m`, `message_sent`, `delivery` and
 `reason_code`.
 
 A verdict that could not compare never fails a command. That covers no Claude
-process within the 3 seconds, no `/proc` (macOS), a remote or sandboxed
-session, a `[claude].command` alias, and a session with no config dir for
-agent-deck to export. `session audit-accounts` checks running sessions at any
-time.
+process within the 3 seconds, a look at the pane that did not return in time,
+no `/proc` (macOS), a remote or sandboxed session, a `[claude].command` alias,
+a relative config dir, a Claude on its default dir with no home to find it
+under, and a session with no config dir for agent-deck to export.
+`session audit-accounts` checks running sessions at any time.
 
 ### session fork (Claude, OpenCode, Pi, Codex, Oh My Pi)
 
@@ -732,16 +735,18 @@ parsed, or the `--log` file can't be written or made 0600.
 | `transcript_unreadable` | The recorded account could not be read, so whether it holds the transcript is unknown. |
 | `transcript_scan_incomplete` | Not found in any account the audit could read, but some account's project dirs could not be read. |
 | `process_account_mismatch` | The running Claude process got another config dir than the one agent-deck launches the session with. |
-| `process_account_unknown` | The session runs, but the config dir its Claude process got could not be verified. Either its pane, its Claude process or that process's environment could not be read (reason `no_pane`, `no_claude_process` or `environ_unreadable`), or the process got a dir the audit cannot hold it to (reason `scratch_source_unknown`, `wslenv_untranslated` or `windows_form_config_dir`). |
+| `process_account_unknown` | The session runs, but the config dir its Claude process got could not be verified. Either its pane, its Claude process or that process's environment could not be read (reason `no_pane`, `no_claude_process` or `environ_unreadable`), no look at its pane returned in time (reason `look_timed_out`), or the process got a dir the audit cannot hold it to (reason `scratch_source_unknown`, `wslenv_untranslated`, `windows_form_config_dir` or `relative_config_dir`). |
 
 Every row carries `process_account`, the verdict for the session's running
 Claude process. Its fields are listed under
 [Process account mismatch](#process-account-mismatch).
 
 - The audit does not wait for a process. Where it looks for one in a pane it
-  can read, a Claude that is still starting reads as `no_claude_process`. It
-  gives `remote`, `sandboxed`, `not_running`, `ambient`, `alias_command` or
-  `no_procfs` without looking.
+  can read, a Claude that is still starting reads as `no_claude_process`. A
+  look that has not returned within 2 seconds, such as a `ps` or a read of
+  `/proc` that hangs, is given up: `look_timed_out`. It gives `remote`,
+  `sandboxed`, `not_running`, `ambient`, `alias_command` or `no_procfs`
+  without looking.
 - The audit runs in a process of its own. Where the dir it expects comes from
   its own `CLAUDE_CONFIG_DIR`, directly or as the account dir behind a worker
   scratch, that says nothing about what the session was started with. A
@@ -753,26 +758,25 @@ Claude process. Its fields are listed under
   sandboxed (reason `remote` or `sandboxed`).
 - When the dir agent-deck launches the session with, or the account dir behind
   its worker scratch, is only blanks, there is no account dir to hold the
-  process to. A session whose recorded account has a `config_dir` of only
+  process to, so no process matches it, whatever the process got. A process
+  in the worker scratch is held to the account dir behind it, so it does not
+  match either. A session whose recorded account has a `config_dir` of only
   blanks is flagged `account_unconfigured`. For a Claude process the audit
   can read, the verdict is then the first of these that applies:
   - `windows_form_config_dir` or `wslenv_untranslated`, both flagged, for a
     process that got a dir written the Windows way or one WSL did not
     translate.
-  - `no_home`, not flagged, for a Claude on Linux that got no dir, when the
-    audit can't find its own home.
-  - A match, for a process that runs on exactly the dir agent-deck launched
-    it with: the worker scratch itself, when the account dir behind it is only
-    blanks. A launch dir of only blanks names no dir, so no process matches
-    it, whatever the process got.
+  - `no_home`, not flagged, for a Claude on Linux that got no dir and has no
+    `HOME` in its environment, when the passwd database has no home for the
+    user it runs as.
   - `scratch_source_unknown`, flagged, for a process in the session's worker
     scratch whose account can't be told.
   - Unknown, with reason `no_expected_dir`, which is not flagged.
-- The three reasons for a dir the audit cannot hold the process to:
+- The four reasons for a dir the audit cannot hold the process to:
   - `scratch_source_unknown`: the process runs in the session's worker
     scratch dir, but which account's profile that scratch mirrors can't be
-    told. A process on exactly the dir agent-deck launched it with is a match
-    first.
+    told. A process in the scratch is held to that account dir, also when it
+    runs on exactly the scratch agent-deck launched it with.
   - `wslenv_untranslated`: a Windows Claude started from WSL got
     `CLAUDE_CONFIG_DIR` through a `WSLENV` entry without `/p` or `/l`. It got
     the Linux path as it is, which Windows does not read as that dir. A value
@@ -782,7 +786,13 @@ Claude process. Its fields are listed under
     as a relative path, and which dir a Windows Claude makes of it can't be
     told from here. For a Windows Claude, only a value `WSLENV` passes to it
     counts.
-- Only the six reasons in the table above are flagged. Every other unknown
+  - `relative_config_dir`: the process got a relative `CLAUDE_CONFIG_DIR`
+    other than the dir agent-deck launched it with, it runs on its default dir
+    under an empty or relative `HOME`, or the dir agent-deck launched it with
+    is relative. Claude reads a relative dir from its own working directory,
+    which the audit does not read. A process that got exactly the relative dir
+    it was launched with is a match.
+- Only the eight reasons in the table above are flagged. Every other unknown
   reason (`expected_from_env`, `not_running`, `ambient`, `alias_command`,
   `remote`, `sandboxed`, `no_procfs`, `windows_default`, `no_home` or
   `no_expected_dir`) is reported in `process_account.reason` and adds no
