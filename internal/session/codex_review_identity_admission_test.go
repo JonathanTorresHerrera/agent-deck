@@ -319,7 +319,7 @@ func TestCodexHomeAliasPinnedBeforeSecondObservation(t *testing.T) {
 }
 
 func TestCodexFreshSwitchPreservesHomeConflict(t *testing.T) {
-	for _, mode := range []string{"conflicting_lock", "incomplete", "complete_empty"} {
+	for _, mode := range []string{"conflicting_lock", "foreign_lock_only", "incomplete", "complete_empty"} {
 		t.Run(mode, func(t *testing.T) {
 			// An ambient account would make the instance's account equal the
 			// target and skip the history gate under test.
@@ -336,6 +336,10 @@ func TestCodexFreshSwitchPreservesHomeConflict(t *testing.T) {
 				probeErr = failure
 			} else if mode == "complete_empty" {
 				paths = nil
+			} else if mode == "foreign_lock_only" {
+				// The foreign rollout alone also conflicts; without it the
+				// other-home writer lock must refuse on its own.
+				paths = paths[1:]
 			}
 			stubCodexPaneOpenPaths(t, paths, probeErr)
 			history, err := codexHasMainHistory(f.inst)
