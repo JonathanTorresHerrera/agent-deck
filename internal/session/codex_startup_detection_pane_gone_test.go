@@ -99,9 +99,36 @@ func TestCodexStartupDetectionStopsWhenPaneGone(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, foreign, got)
 		require.Equal(t, foreign, inst.CodexSessionID)
-		require.Equal(t, 1, presenceReads, "only the launch guard reads presence")
+		require.Equal(t, 2, presenceReads, "only the launch guard reads presence, before and after the scan")
 		owner, claimed := claimOf(t, inst)
 		require.True(t, claimed)
 		require.Equal(t, foreign, owner)
+	})
+
+	// The launch can end while the disk scan runs: the rollout it selected is
+	// then a guess for an ended launch and must not be claimed or published.
+	t.Run("ended_during_scan", func(t *testing.T) {
+		inst, _, tmuxCalls := setup(t)
+		presenceReads := 0
+		codexTmuxSessionPresence = func(*tmux.Session) (bool, error) {
+			presenceReads++
+			return presenceReads == 1, nil
+		}
+		stubCodexPaneProcesses(t, nil, nil)
+
+		got, err, _ := inst.detectCodexSessionAttempt(inst.queryCodexSessionFromProcessFiles)
+
+		require.ErrorIs(t, err, errCodexLaunchPaneGone)
+		require.Empty(t, got)
+		require.Equal(t, 2, presenceReads, "the scan ran between the two reads")
+		assert.Empty(t, inst.CodexSessionID, "an ended launch adopted a foreign rollout")
+		assert.True(t, inst.CodexDetectedAt.IsZero())
+		calls, readErr := os.ReadFile(tmuxCalls)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatal(readErr)
+		}
+		assert.NotContains(t, string(calls), "set-environment", "nothing may reach the tmux environment")
+		owner, claimed := claimOf(t, inst)
+		assert.False(t, claimed, "recorded an ownership claim on %q", owner)
 	})
 }

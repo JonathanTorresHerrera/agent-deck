@@ -3267,12 +3267,29 @@ func (i *Instance) resolveCodexDetectionCandidateLocked(sessionID string, probeE
 // Codex exited and closed its host pane.
 var errCodexLaunchPaneGone = errors.New("codex startup detection: tmux session is gone")
 
+// codexLaunchPaneErrorLocked returns errCodexLaunchPaneGone once the launch's
+// pane is confirmed absent, and a retryable error when presence is unknown.
+func (i *Instance) codexLaunchPaneErrorLocked() error {
+	if i.tmuxSession == nil {
+		return errCodexLaunchPaneGone
+	}
+	exists, err := codexTmuxSessionPresence(i.tmuxSession)
+	if err != nil {
+		return fmt.Errorf("codex startup detection: tmux presence is unknown: %w", err)
+	}
+	if !exists {
+		return errCodexLaunchPaneGone
+	}
+	return nil
+}
+
 // requirePane is set only by startup detection, which serves one launch.
 // Status reconciliation reads a confirmed absent pane as cold. Startup
 // detection must not: once the launch's pane is gone, the newest same-project
-// rollout a disk scan finds can belong to a sibling or an exec job. The read
-// follows the cold verdict, so a pane that verdict found gone is gone here too;
-// it precedes the bootstrap mutex and the ownership claim.
+// rollout a disk scan finds can belong to a sibling or an exec job. The first
+// read follows the cold verdict, so a pane that verdict found gone is gone here
+// too; it precedes the bootstrap mutex. A second read follows the scan, because
+// the launch can also end during it, and precedes the ownership claim.
 func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr error, requirePane bool) (string, error) {
 	sessionID = i.filterCodexProcessProbeCandidate(sessionID)
 	if sessionID == "" && probeErr == nil {
@@ -3281,15 +3298,8 @@ func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr 
 			return threadID, nil
 		}
 		if requirePane {
-			if i.tmuxSession == nil {
-				return "", errCodexLaunchPaneGone
-			}
-			exists, err := codexTmuxSessionPresence(i.tmuxSession)
-			if err != nil {
-				return "", fmt.Errorf("codex startup detection: tmux presence is unknown: %w", err)
-			}
-			if !exists {
-				return "", errCodexLaunchPaneGone
+			if err := i.codexLaunchPaneErrorLocked(); err != nil {
+				return "", err
 			}
 		}
 		var pass StatusUpdatePass
@@ -3303,6 +3313,11 @@ func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr 
 			return "", nil
 		}
 		sessionID = i.queryCodexSession(exclude, true)
+		if requirePane && sessionID != "" {
+			if err := i.codexLaunchPaneErrorLocked(); err != nil {
+				return "", err
+			}
+		}
 		i.recordCodexOwnership(sessionID)
 		return sessionID, nil
 	}
