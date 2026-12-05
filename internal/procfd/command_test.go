@@ -27,18 +27,22 @@ func syntheticProcArgs(executable string, argv []string, tail []byte) []byte {
 
 func TestDarwinProcArgsParser(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		argv []string
+		name, executable string
+		argv             []string
 	}{
-		{"native", []string{"/opt/bin/codex", "resume", "thread"}},
-		{"spaces_and_quotes", []string{"/opt/Agent Tools/codex", "resume", "a 'quoted' value"}},
-		{"empty_interior", []string{"codex", "-c", "", "resume"}},
-		{"empty_final", []string{"codex", "resume", ""}},
-		{"tabs_and_newlines", []string{"codex", "resume", "line1\nline2\tvalue"}},
-		{"node", []string{"node", "/opt/Agent Tools/codex.js", "resume"}},
+		{"native", "/opt/real-image", []string{"/opt/bin/codex", "resume", "thread"}},
+		{"spaces_and_quotes", "/opt/real-image", []string{"/opt/Agent Tools/codex", "resume", "a 'quoted' value"}},
+		{"empty_interior", "/opt/real-image", []string{"codex", "-c", "", "resume"}},
+		{"empty_final", "/opt/real-image", []string{"codex", "resume", ""}},
+		{"tabs_and_newlines", "/opt/real-image", []string{"codex", "resume", "line1\nline2\tvalue"}},
+		{"node", "/opt/real-image", []string{"node", "/opt/Agent Tools/codex.js", "resume"}},
+		// exec records the path it was given, so a relative launch embeds a
+		// relative string. It only frames argv and never names the image.
+		{"relative_image", "./codex", []string{"./codex", "resume"}},
+		{"bare_image", "codex", []string{"codex", "resume"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := syntheticProcArgs("/opt/real-image", tc.argv, []byte("SECRET_SYNTHETIC=not-argv\x00codex app-server\x00"))
+			raw := syntheticProcArgs(tc.executable, tc.argv, []byte("SECRET_SYNTHETIC=not-argv\x00codex app-server\x00"))
 			got, err := parseDarwinProcArgs(raw)
 			if err != nil || !reflect.DeepEqual(got, tc.argv) {
 				t.Fatal("intact argument boundaries or environment exclusion lost")
@@ -64,7 +68,7 @@ func TestDarwinProcArgsAlignment(t *testing.T) {
 }
 
 func TestDarwinProcArgsMalformed(t *testing.T) {
-	for _, mode := range []string{"short_header", "zero_count", "negative_count", "excessive_count", "relative_image", "unterminated_image", "missing_argv", "missing_argument", "unterminated_argument", "oversize", "bad_alignment_padding", "truncated_alignment", "empty_first_then_command", "empty_first_then_environment"} {
+	for _, mode := range []string{"short_header", "zero_count", "negative_count", "excessive_count", "empty_image", "unterminated_image", "missing_argv", "missing_argument", "unterminated_argument", "oversize", "bad_alignment_padding", "truncated_alignment", "empty_first_then_command", "empty_first_then_environment"} {
 		t.Run(mode, func(t *testing.T) {
 			raw := syntheticProcArgs("/opt/codex", []string{"codex", "resume"}, nil)
 			switch mode {
@@ -76,8 +80,8 @@ func TestDarwinProcArgsMalformed(t *testing.T) {
 				binary.NativeEndian.PutUint32(raw, ^uint32(0))
 			case "excessive_count":
 				binary.NativeEndian.PutUint32(raw, processArgsCountLimit+1)
-			case "relative_image":
-				raw = syntheticProcArgs("codex", []string{"codex"}, nil)
+			case "empty_image":
+				raw = syntheticProcArgs("", []string{"codex", "resume"}, nil)
 			case "unterminated_image":
 				raw = append(raw[:4], []byte("/opt/codex")...)
 			case "missing_argv":
@@ -107,11 +111,23 @@ func TestDarwinProcArgsMalformed(t *testing.T) {
 }
 
 func TestNativeCommandImageCorrelation(t *testing.T) {
-	for _, mode := range []string{"stable", "space_path", "initial_error", "initial_empty", "relative", "changed", "final_error", "deleted", "argument_error", "argument_invalid"} {
+	for _, mode := range []string{"stable", "space_path", "relative_embedded", "embedded_not_authority", "initial_error", "initial_empty", "relative", "changed", "final_error", "deleted", "argument_error", "argument_invalid"} {
 		t.Run(mode, func(t *testing.T) {
 			failure := errors.New("synthetic observation refused")
 			imageReads, argumentReads := 0, 0
-			raw := syntheticProcArgs("/opt/codex", []string{"codex", "-c", "", "resume"}, []byte("SECRET_SYNTHETIC=discard\x00"))
+			// proc_pidpath is the only image authority; the embedded procargs
+			// string frames argv and may be relative.
+			embedded, image := "/opt/codex", "/opt/codex"
+			switch mode {
+			case "space_path":
+				image = "/opt/Agent Tools/codex"
+			case "relative_embedded":
+				embedded = "./codex"
+			case "embedded_not_authority":
+				image = "/opt/other/codex"
+			}
+			argv := []string{"codex", "-c", "", "resume"}
+			raw := syntheticProcArgs(embedded, argv, []byte("SECRET_SYNTHETIC=discard\x00"))
 			got, err := readProcessCommand(func() ([]byte, error) {
 				argumentReads++
 				if mode == "argument_error" {
@@ -138,13 +154,10 @@ func TestNativeCommandImageCorrelation(t *testing.T) {
 				if mode == "deleted" {
 					return "/opt/codex (deleted)", nil
 				}
-				if mode == "space_path" {
-					return "/opt/Agent Tools/codex", nil
-				}
-				return "/opt/codex", nil
+				return image, nil
 			})
-			if mode == "stable" || mode == "space_path" {
-				if err != nil || len(got.Args) != 4 || got.Args[2] != "" || !validProcessImage(got.Executable) || imageReads != 2 || argumentReads != 1 {
+			if mode == "stable" || mode == "space_path" || mode == "relative_embedded" || mode == "embedded_not_authority" {
+				if err != nil || got.Executable != image || !reflect.DeepEqual(got.Args, argv) || imageReads != 2 || argumentReads != 1 {
 					t.Fatal("complete native command was not retained")
 				}
 			} else if !errors.Is(err, ErrCommandUncertain) || got.Executable != "" || got.Args != nil {

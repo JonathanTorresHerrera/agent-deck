@@ -66,6 +66,8 @@ func validProcessImage(image string) bool {
 // Darwin KERN_PROCARGS2 starts with native argc, a terminated executable
 // string, alignment NULs, then argc terminated arguments. Ignore every byte
 // after those arguments; environment entries never become command arguments.
+// The executable string is the path given to exec, possibly relative; it only
+// delimits the frame and never supplies the image (see readProcessCommand).
 func parseDarwinProcArgs(raw []byte) ([]string, error) {
 	if len(raw) < 4 || len(raw) > processArgsLimit {
 		return nil, commandRefusal("argument buffer size")
@@ -75,7 +77,7 @@ func parseDarwinProcArgs(raw []byte) ([]string, error) {
 		return nil, commandRefusal("argument count")
 	}
 	end := bytes.IndexByte(raw[4:], 0)
-	if end < 1 || !filepath.IsAbs(string(raw[4:4+end])) {
+	if end < 1 {
 		return nil, commandRefusal("executable string boundary")
 	}
 	// exec_extract_strings aligns argv to the target pointer width. Supported

@@ -389,17 +389,17 @@ jobs:
           from pathlib import Path
           package = 'github.com/asheshgoplani/agent-deck/internal/procfd'
           tables = {
-              'TestDarwinProcArgsParser': ['native', 'spaces_and_quotes', 'empty_interior', 'empty_final', 'tabs_and_newlines', 'node'],
+              'TestDarwinProcArgsParser': ['native', 'spaces_and_quotes', 'empty_interior', 'empty_final', 'tabs_and_newlines', 'node', 'relative_image', 'bare_image'],
               'TestDarwinProcArgsAlignment': ['residue_' + str(n) for n in range(8)],
-              'TestDarwinProcArgsMalformed': ['short_header', 'zero_count', 'negative_count', 'excessive_count', 'relative_image', 'unterminated_image', 'missing_argv', 'missing_argument', 'unterminated_argument', 'oversize', 'bad_alignment_padding', 'truncated_alignment', 'empty_first_then_command', 'empty_first_then_environment'],
-              'TestNativeCommandImageCorrelation': ['stable', 'space_path', 'initial_error', 'initial_empty', 'relative', 'changed', 'final_error', 'deleted', 'argument_error', 'argument_invalid'],
+              'TestDarwinProcArgsMalformed': ['short_header', 'zero_count', 'negative_count', 'excessive_count', 'empty_image', 'unterminated_image', 'missing_argv', 'missing_argument', 'unterminated_argument', 'oversize', 'bad_alignment_padding', 'truncated_alignment', 'empty_first_then_command', 'empty_first_then_environment'],
+              'TestNativeCommandImageCorrelation': ['stable', 'space_path', 'relative_embedded', 'embedded_not_authority', 'initial_error', 'initial_empty', 'relative', 'changed', 'final_error', 'deleted', 'argument_error', 'argument_invalid'],
               'TestProcessCommandRejectsInvalidPIDs': [],
               'TestDarwinCommandBoundedSysctl': ['complete', 'size_error', 'zero', 'short_size', 'oversize', 'read_error', 'expanded', 'short_read'],
               'TestDarwinCommandLibcSmoke': [],
           }
           expected = {root for root in tables}
           expected.update(root + '/' + child for root, children in tables.items() for child in children)
-          assert len(expected) == 53
+          assert len(expected) == 57
           events = [json.loads(line) for line in Path(os.environ['OPS_DARWIN_COMMAND_LOG']).read_text().splitlines()]
           assert events and not any(event.get('Action') in ('fail', 'skip', 'build-fail') for event in events)
           assert all(event.get('Package') == package for event in events if 'Test' in event)
@@ -409,7 +409,7 @@ jobs:
               assert actions == ['run', 'pass']
           terminals = [event['Action'] for event in events if event.get('Package') == package and 'Test' not in event and event['Action'] in ('pass', 'fail', 'skip')]
           assert terminals == ['pass']
-          print('Darwin native command observer: all53 named events passed once, package exited successfully')
+          print('Darwin native command observer: all57 named events passed once, package exited successfully')
           PYCODE
       - name: Verify macOS Codex owner fixtures
         timeout-minutes: 8
