@@ -168,6 +168,7 @@ jobs:
             internal/session/codex_docker_owner_probe_test.go \
             internal/session/patch53_codex_probe_test.go \
             internal/tmux/discover_all_sessions_test.go \
+            internal/ui/runtime_health_perf_test.go \
             cmd/agent-deck/codex_fresh_composer_send_test.go \
             cmd/agent-deck/codex_notify_route.go cmd/agent-deck/codex_notify_route_test.go \
             cmd/agent-deck/testmain_test.go cmd/agent-deck/testdata/codex-owner/main.go \
