@@ -38,8 +38,8 @@ func TestCodexHostExtensionlessNodeLauncherRemainsIncomplete(t *testing.T) {
 func TestCodexPSExecutableBoundaryRetainsUncertainty(t *testing.T) {
 	for _, tc := range []struct {
 		name, comm, args string
-		owner, shared   bool
-		wantErr         bool
+		owner, shared    bool
+		wantErr          bool
 	}{
 		{"basename_spaced_daemon", "codex", "/opt/Agent Tools/codex app-server --listen unix://", false, false, true},
 		{"absolute_comm_spaced_daemon", "/opt/bin/codex", "/opt/Agent Tools/codex app-server --listen unix://", false, false, true},
