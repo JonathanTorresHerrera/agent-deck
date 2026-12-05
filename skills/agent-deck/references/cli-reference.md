@@ -791,7 +791,7 @@ Claude process. Its fields are listed under
     under an empty or relative `HOME`, or the dir agent-deck launched it with
     is relative. Claude reads a relative dir from its own working directory,
     which the audit does not read. A process that got exactly the relative dir
-    it was launched with is a match.
+    it was launched with, in `CLAUDE_CONFIG_DIR`, is a match.
 - Only the eight reasons in the table above are flagged. Every other unknown
   reason (`expected_from_env`, `not_running`, `ambient`, `alias_command`,
   `remote`, `sandboxed`, `no_procfs`, `windows_default`, `no_home` or

@@ -532,7 +532,8 @@ func (p ProcessAccountProbe) Observe(wait time.Duration) ProcessAccountVerdict {
 // its own account dir. An empty expected account dir names no dir, so it never
 // proves a match or a mismatch: the verdict is then unknown. Neither does a
 // relative dir, which Claude reads from its own working directory: only the
-// very dir the process was launched with matches it (sameDirAsWritten).
+// very dir the process was launched with, as it got it in CLAUDE_CONFIG_DIR,
+// matches it (sameDirAsWritten).
 func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccountDir string, windows bool, env processClaudeEnv) {
 	// The value as Claude got it: Claude expands no ~ and no $VAR in it and
 	// trims nothing, so neither does this. It is only cleaned below.
@@ -588,7 +589,11 @@ func (v *ProcessAccountVerdict) judge(id string, cfg *UserConfig, expectedAccoun
 	effectiveAccountDir, sourceKnown, inScratch := scratchAccountDir(id, v.EffectiveConfigDir)
 	v.EffectiveAccounts = claudeAccountsWithConfigDir(cfg, effectiveAccountDir)
 	switch {
-	case !inScratch && v.ExpectedConfigDir != "" && sameDirAsWritten(v.EffectiveConfigDir, v.ExpectedConfigDir):
+	// A relative dir is the launch dir only as the very value the process got
+	// in CLAUDE_CONFIG_DIR. Claude's default dir under an empty or relative
+	// HOME is not that dir, even when it reads the same.
+	case !inScratch && v.ExpectedConfigDir != "" && sameDirAsWritten(v.EffectiveConfigDir, v.ExpectedConfigDir) &&
+		(filepath.IsAbs(v.EffectiveConfigDir) || v.EffectiveSource == ProcessAccountEffectiveFromEnv):
 		v.Known, v.Match = true, true
 	case !sourceKnown:
 		v.Reason = ProcessAccountScratchSourceUnknown
