@@ -256,7 +256,25 @@ func TestCodexEnvironmentAfterRefusal(t *testing.T) {
 			priorDetected := f.inst.CodexDetectedAt
 			storage := newTestStorage(t)
 			require.NoError(t, storage.Save([]*Instance{f.inst}))
+			// The save may publish committed group-title metadata through tmux.
+			// Measure only the identity refresh, before the later persistence check.
+			var priorCalls []byte
+			var priorCallsErr error
+			if mode == "ambiguous_own" {
+				priorCalls, priorCallsErr = os.ReadFile(callsFile)
+				if !os.IsNotExist(priorCallsErr) {
+					require.NoError(t, priorCallsErr)
+				}
+			}
 			f.inst.updateCodexSessionForPass(map[string]bool{}, false, nil, false)
+			if mode == "ambiguous_own" {
+				calls, callsErr := os.ReadFile(callsFile)
+				if !os.IsNotExist(callsErr) {
+					require.NoError(t, callsErr)
+				}
+				require.Equal(t, os.IsNotExist(priorCallsErr), os.IsNotExist(callsErr), "confirmed conflict must preserve the prior tmux log state")
+				require.Equal(t, priorCalls, calls, "confirmed conflict must stop before any narrower fallback or tmux publication")
+			}
 			want := a
 			if mode == "complete_cold" || mode == "confirmed_own" {
 				want = b
@@ -271,10 +289,6 @@ func TestCodexEnvironmentAfterRefusal(t *testing.T) {
 			rows, _, err := storage.LoadLite()
 			require.NoError(t, err)
 			require.Equal(t, want, rows[0].CodexSessionID)
-			if mode == "ambiguous_own" {
-				_, err := os.Stat(callsFile)
-				require.True(t, os.IsNotExist(err), "confirmed conflict must stop before any narrower fallback or tmux publication")
-			}
 		})
 	}
 }
