@@ -153,8 +153,11 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 
 func TestCodexNativeConflictStopsFallback(t *testing.T) {
 	const thread = "22222222-2222-4222-8222-222222222222"
-	const rollout = "/synthetic/sessions/rollout-2026-11-29T00-00-00-" + thread + ".jsonl"
-	const other = "/synthetic/sessions/rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl"
+	const rollout = "/synthetic/sessions/2026/11/29/rollout-2026-11-29T00-00-00-" + thread + ".jsonl"
+	const other = "/synthetic/sessions/2026/11/29/rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl"
+	if extractCodexSessionIDFromPath(rollout) != thread || extractCodexSessionIDFromPath(other) != "33333333-3333-4333-8333-333333333333" {
+		t.Fatal("synthetic rollout paths must identify both distinct conversations")
+	}
 	failure := errors.New("synthetic later native failure")
 	for _, tc := range []struct {
 		name      string

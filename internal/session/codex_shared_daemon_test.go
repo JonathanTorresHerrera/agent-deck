@@ -1078,6 +1078,23 @@ func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
 			f := newSharedDaemonFixture(t)
 			id := uniqueSID(t)
 			rollout := writeRollout(t, f.home, id, f.inst.ProjectPath, "", "", time.Now())
+			// The shared writer intentionally uses a historical header. This
+			// case needs a conversation started inside this launch, so the
+			// unsupported-process refusal is reached after disk admission.
+			started := time.Now().UTC()
+			header, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			const oldTimestamp = `"timestamp":"2026-09-23T07:59:36.742Z"`
+			require.Equal(t, 1, strings.Count(string(header), oldTimestamp))
+			header = []byte(strings.Replace(string(header), oldTimestamp,
+				fmt.Sprintf(`"timestamp":%q`, started.Format(time.RFC3339Nano)), 1))
+			require.NoError(t, os.WriteFile(rollout, header, 0o644))
+			require.Equal(t, started, codexRolloutStartedAt(rollout))
+			require.False(t, started.Before(f.inst.LastStartedAt))
+			candidates := codexUserRolloutsForCwd(f.home, f.inst.ProjectPath, f.inst.LastStartedAt, nil)
+			require.Len(t, candidates, 1, "fixture must reach the exact same-project disk candidate")
+			require.Equal(t, id, candidates[0].id)
+			require.Equal(t, rollout, candidates[0].path)
 			if mode == "cached" {
 				f.inst.CodexSessionID = id
 			}
@@ -1090,7 +1107,7 @@ func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
 			oldExists := codexPaneExists
 			t.Cleanup(func() { codexPaneExists = oldExists })
 			codexPaneExists = func(*Instance) bool { return true }
-			probeCalls, fileReads := 0, 0
+			probeCalls, pidProbeCalls, fileReads := 0, 0, 0
 			probe := func() ([]codexPaneProcess, error) {
 				probeCalls++
 				codex, shared, err := codexProcessPSProbe("/opt/bin/codex-real app-server", func() ([]byte, error) {
@@ -1103,6 +1120,7 @@ func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
 			}
 			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) { return probe() }
 			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				pidProbeCalls++
 				procs, err := probe()
 				var pids []int
 				for _, proc := range procs {
@@ -1117,6 +1135,7 @@ func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
 			got, err := resolveCurrentCodexIdentity(f.inst, nil)
 			require.ErrorContains(t, err, "uncertain Codex session ID")
 			require.Empty(t, got, "unsupported images cannot authorize cached or disk-only identity")
+			require.Equal(t, 1, pidProbeCalls, "refusal must consult incomplete PID evidence after disk or cached admission")
 			require.Empty(t, f.inst.LiveCodexThreadID())
 			require.Positive(t, probeCalls)
 			require.Zero(t, fileReads, "unsupported process descriptors must not be read")
