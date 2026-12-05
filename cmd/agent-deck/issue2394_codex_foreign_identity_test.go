@@ -31,16 +31,15 @@ func TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity(t *testing.T)
 
 	lock := filepath.Join(home, "thread-writer-locks", own+".lock")
 	fakeCodex := filepath.Join(root, "bin", "codex")
-	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\nexec 9>>\"$1\"\nwhile :; do sleep 1; done\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	pidFile := filepath.Join(root, "fixture.pid")
+	command := codexFixtureCommand(t, fakeCodex, lock, pidFile, "")
 	inst := session.NewInstanceWithTool("codex-no-launch-message", project, "codex")
 	inst.Status = session.StatusWaiting
 	tmuxSess := inst.GetTmuxSession()
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
 	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock); err != nil {
+	if err := tmuxSess.Start(command); err != nil {
 		t.Fatalf("start fake codex pane: %v", err)
 	}
 	t.Cleanup(func() { _ = tmuxSess.Kill() })
@@ -54,6 +53,7 @@ func TestIssue2394_HydratePrefersLiveThreadOverGuessedPaneIdentity(t *testing.T)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	assertCodexFixtureProcess(t, pidFile, fakeCodex, lock)
 
 	storage, err := session.NewStorageWithProfile("codex_foreign_identity")
 	if err != nil {

@@ -14,7 +14,11 @@ import (
 // on its own has its combined stdout+stderr captured.
 func TestRunBounded_CapturesOutput(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "echo out; echo err 1>&2")
-	got := string(RunBounded(cmd, 5*time.Second))
+	output, timedOut := RunBounded(cmd, 5*time.Second)
+	got := string(output)
+	if timedOut {
+		t.Fatal("completed command reported a timeout")
+	}
 	if !strings.Contains(got, "out") || !strings.Contains(got, "err") {
 		t.Fatalf("expected combined stdout+stderr, got: %q", got)
 	}
@@ -27,7 +31,10 @@ func TestRunBounded_CapturesOutput(t *testing.T) {
 func TestRunBounded_KillsHangingProcess(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	start := time.Now()
-	RunBounded(cmd, 200*time.Millisecond)
+	_, timedOut := RunBounded(cmd, 200*time.Millisecond)
+	if !timedOut {
+		t.Fatal("hanging command did not report its timeout")
+	}
 	elapsed := time.Since(start)
 
 	if elapsed > 3*time.Second {
@@ -50,7 +57,11 @@ func TestRunBounded_KillsHangingProcess(t *testing.T) {
 func TestRunBounded_KillsProcessGroup(t *testing.T) {
 	// Print the backgrounded child's PID, then hang so the timeout fires.
 	cmd := exec.Command("sh", "-c", "sleep 30 & echo $!; sleep 30")
-	out := string(RunBounded(cmd, 300*time.Millisecond))
+	output, timedOut := RunBounded(cmd, 300*time.Millisecond)
+	out := string(output)
+	if !timedOut {
+		t.Fatal("hanging process group did not report its timeout")
+	}
 
 	childPID, err := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil {

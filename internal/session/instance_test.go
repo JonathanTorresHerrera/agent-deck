@@ -3478,6 +3478,8 @@ func TestInstance_HookFastPath_CodexWaitingExpiresPromptly(t *testing.T) {
 }
 
 func TestInstance_UpdateCodexSession_ScanCooldown(t *testing.T) {
+	// Isolate disk-scan cooldown after confirmed absence, not an unavailable pane.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	origCodexHome := os.Getenv("CODEX_HOME")
 	codexHome := t.TempDir()
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {
@@ -3564,6 +3566,8 @@ func writeCodexSessionFile(t *testing.T, codexHome, sessionID, cwd string) strin
 // instances sharing the same project_path don't claim the same Codex session
 // file via the excludeIDs mechanism. Regression test for PR #423.
 func TestInstance_CodexSessionExclusion_SameProjectPath(t *testing.T) {
+	// These disk-exclusion controls require a complete empty process probe.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	origCodexHome := os.Getenv("CODEX_HOME")
 	codexHome := t.TempDir()
 	if err := os.Setenv("CODEX_HOME", codexHome); err != nil {
@@ -3711,6 +3715,10 @@ func TestCodexLsofProbe_TimeoutBoundsHungLsof(t *testing.T) {
 
 func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
+	inst, codexHome := newCodexGateInstance(t)
+	// A well-formed -F0n set naming a rollout under the instance's selected home.
+	rollout := filepath.Join(codexHome, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl")
+	positive := "printf 'p%s\\000\\nn" + rollout + "\\000\\n' \"$4\"\n"
 	tests := []struct {
 		name    string
 		script  string
@@ -3720,14 +3728,15 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 		{name: "all probes fail", script: "exit 2\n", wantErr: true},
 		{
 			name:    "one failed probe makes a negative incomplete",
-			script:  "[ \"$4\" = 123 ] && exit 2\necho /dev/null\n",
+			script:  "[ \"$4\" = 123 ] && exit 2\nprintf 'p%s\\000\\nn/dev/null\\000\\n' \"$4\"\n",
 			wantErr: true,
 		},
-		{name: "all successful probes with no match", script: "echo /dev/null\n"},
+		{name: "all successful probes with no match", script: "printf 'p%s\\000\\nn/dev/null\\000\\n' \"$4\"\n"},
+		{name: "successful probe accepts positive output", script: positive, wantID: wantID},
 		{
-			name:   "positive output is definitive despite command failure",
-			script: "echo /tmp/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl\nexit 2\n",
-			wantID: wantID,
+			name:    "command failure refuses positive output",
+			script:  positive + "exit 2\n",
+			wantErr: true,
 		},
 	}
 
@@ -3740,7 +3749,7 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 			}
 			t.Setenv("PATH", dir)
 
-			gotID, missingDep, err := (&Instance{}).queryCodexSessionFromHostLsof([]int{123, 456})
+			gotID, missingDep, err := inst.queryCodexSessionFromHostLsof([]int{123, 456})
 			if gotID != test.wantID || (err != nil) != test.wantErr {
 				t.Fatalf("lsof probe = (%q, %q, %v), want ID %q, error=%v", gotID, missingDep, err, test.wantID, test.wantErr)
 			}
@@ -3897,6 +3906,13 @@ func TestCodexProcFDProbeScriptCompleteness(t *testing.T) {
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
 	run := func(t *testing.T, root string) []byte {
 		t.Helper()
+		// These fixtures exercise FD completeness after a readable TUI argv.
+		if _, err := os.Stat(filepath.Join(root, "100")); err == nil {
+			if err := os.WriteFile(filepath.Join(root, "100", "cmdline"), []byte("codex\x00"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeContainerProbeExecutable(t, filepath.Join(root, "100"), "codex")
+		}
 		out, err := exec.Command("/bin/sh", "-c", codexProcFDProbeScript(root)).CombinedOutput()
 		if err != nil {
 			t.Fatalf("run procfd probe script: %v\n%s", err, out)
@@ -4020,15 +4036,26 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 		{name: "incomplete fd scan", output: codexProbeIncompleteSentinel, wantErr: true},
 		{name: "docker failure", exitCode: 2, wantErr: true},
 		{
-			name:     "positive output wins over docker failure",
+			name:     "docker failure refuses positive output",
 			output:   "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl",
 			exitCode: 2,
-			wantID:   wantID,
+			wantErr:  true,
 		},
 		{
-			name:   "positive path wins over incomplete sentinel",
-			output: "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeIncompleteSentinel,
+			name:   "complete positive output",
+			output: "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl",
 			wantID: wantID,
+		},
+		{
+			name:        "missing dependency refuses rollout path",
+			output:      "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeMissingSentinel,
+			wantMissing: "readlink",
+			wantErr:     true,
+		},
+		{
+			name:    "incomplete sentinel refuses rollout path",
+			output:  "/tmp/sessions/2026/08/03/rollout-2026-08-03T00-00-00-" + wantID + ".jsonl\n" + codexProbeIncompleteSentinel,
+			wantErr: true,
 		},
 	}
 
@@ -4036,7 +4063,10 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			fakeDocker := filepath.Join(dir, "docker")
-			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q\nexit %d\n", test.output, test.exitCode)
+			// Single quotes keep the real newline between the rollout and the
+			// sentinel; %q would print a literal backslash-n on a single line.
+			quoted := "'" + strings.ReplaceAll(test.output, "'", `'\''`) + "'"
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %s\nexit %d\n", quoted, test.exitCode)
 			if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -5043,7 +5073,8 @@ func TestQueryCodexSessionFromHostNative(t *testing.T) {
 	}
 
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
-	dir := filepath.Join(t.TempDir(), "sessions", "2026", "07", "01")
+	home := t.TempDir()
+	dir := filepath.Join(home, "sessions", "2026", "07", "01")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -5063,7 +5094,7 @@ func TestQueryCodexSessionFromHostNative(t *testing.T) {
 		_, _ = cmd.Process.Wait()
 	}()
 
-	inst := &Instance{}
+	inst := &Instance{runtimeCodexHome: home}
 	gotID, err := inst.queryCodexSessionFromHostNative([]int{cmd.Process.Pid})
 	if err != nil {
 		t.Fatalf("native probe failed to answer on darwin: %v", err)
@@ -5082,13 +5113,14 @@ func TestQueryCodexSessionFromHostNativeSemantics(t *testing.T) {
 	restore := procfdOpenVnodePaths
 	defer func() { procfdOpenVnodePaths = restore }()
 
-	inst := &Instance{}
+	home := t.TempDir()
+	inst := &Instance{runtimeCodexHome: home}
 
 	t.Run("extracts session ID from an open rollout path", func(t *testing.T) {
 		procfdOpenVnodePaths = func(int) ([]string, error) {
 			return []string{
 				"/dev/null",
-				"/Users/u/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl",
+				filepath.Join(home, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl"),
 			}, nil
 		}
 		gotID, err := inst.queryCodexSessionFromHostNative([]int{123})
@@ -5128,15 +5160,15 @@ func TestQueryCodexSessionFromHostNativeSemantics(t *testing.T) {
 		}
 	})
 
-	t.Run("a positive partial scan is still definitive", func(t *testing.T) {
+	t.Run("partial scan failure refuses a positive path", func(t *testing.T) {
 		procfdOpenVnodePaths = func(int) ([]string, error) {
 			return []string{
-				"/Users/u/.codex/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl",
+				filepath.Join(home, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl"),
 			}, os.ErrPermission
 		}
 		gotID, err := inst.queryCodexSessionFromHostNative([]int{123})
-		if err != nil || gotID != wantID {
-			t.Fatalf("got (%q, %v), want (%q, nil)", gotID, err, wantID)
+		if !errors.Is(err, os.ErrPermission) || gotID != "" {
+			t.Fatalf("got (%q, %v), want empty ID and permission error", gotID, err)
 		}
 	})
 

@@ -335,6 +335,9 @@ func TestHarnessSwitchSourceLock_SerializesDistinctNativeAndCrossHarnessRequests
 }
 
 func TestHarnessSwitchFailure_CodexPreparedJournalWritePrecedesStaging(t *testing.T) {
+	// Model completed cold-process discovery so identity resolution can reach
+	// the injected journal failure without treating an unavailable pane as proof.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))

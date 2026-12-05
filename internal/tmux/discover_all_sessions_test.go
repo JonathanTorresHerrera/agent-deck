@@ -30,6 +30,10 @@ func TestDiscoverAllTmuxSessions_WorkDirWithColonSurvives(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", name).Run() })
 
+	// Detached creation returns before the pane child has necessarily chdir()ed.
+	// Establish the real input path before testing discovery's colon parsing.
+	requirePaneSettledIn(t, &Session{Name: name}, workDir)
+
 	sessions, err := DiscoverAllTmuxSessions()
 	if err != nil {
 		t.Fatalf("DiscoverAllTmuxSessions: %v", err)

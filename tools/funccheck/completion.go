@@ -107,7 +107,7 @@ func (s *suite) completion() {
 			return out, fmt.Errorf("launch returned no child ID")
 		}
 		return completionPoll("Synthetic child received its launch prompt in its live pane", func() (string, bool, error) {
-			out, err := s.cmd("session", "output", childID)
+			out, err := s.cmd("session", "output", "--pane", "--primary", childID)
 			return out, strings.Contains(out, "fixture received: FUNCHECK_BUSY"), err
 		})
 	})
@@ -224,7 +224,7 @@ func (s *suite) completion() {
 			return out, err
 		}
 		return completionPoll("Fork has an independent session ID and its live pane responded to a message", func() (string, bool, error) {
-			out, err := s.cmd("session", "output", forkID)
+			out, err := s.cmd("session", "output", "--pane", "--primary", forkID)
 			return out, strings.Contains(out, "fixture received: FUNCHECK_FORK_PING"), err
 		})
 	})

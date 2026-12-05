@@ -79,5 +79,6 @@ func runBinStderrShort(t *testing.T, sb *harness.Sandbox, args ...string) string
 	// reparented agent-deck process. RunBounded captures the pre-TUI warning
 	// (emitted early on stderr) and then kills the whole process group, so
 	// nothing outlives the test.
-	return string(harness.RunBounded(cmd, 5*time.Second))
+	output, _ := harness.RunBounded(cmd, 5*time.Second)
+	return string(output)
 }

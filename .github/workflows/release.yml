@@ -199,8 +199,31 @@ jobs:
         # internal/ui suite already ran in "Run tests" and under -race it
         # alone can outlast this step's 6m package timeout.
         run: |
-          go test -tags 'eval_smoke eval_full' -race -count=1 -timeout 6m ./tests/eval/...
-          go test -tags 'eval_smoke eval_full' -race -count=1 -timeout 6m -run '^TestEval_' ./internal/ui/...
+          # Compile outside cmd/go's test-binary watchdog, in this same 10m step.
+          export AGENTDECK_EVAL_FIXTURE_DIR
+          AGENTDECK_EVAL_FIXTURE_DIR=$(mktemp -d "${RUNNER_TEMP}/agent-deck-eval-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}.XXXXXX")
+          trap 'rm -rf -- "$AGENTDECK_EVAL_FIXTURE_DIR"' EXIT
+          preparation_started=$SECONDS
+          preparation_exit=0
+          timeout --signal=KILL 180s bash -e -o pipefail -c '
+            preparation_source_commit=$(git rev-parse HEAD)
+            [ "${#preparation_source_commit}" -eq 40 ]
+            case "$preparation_source_commit" in *[!0-9a-f]*) exit 1 ;; esac
+            printf "%s\n" "$preparation_source_commit" > "$AGENTDECK_EVAL_FIXTURE_DIR/source-commit"
+            go build -o "$AGENTDECK_EVAL_FIXTURE_DIR/agent-deck" ./cmd/agent-deck
+            chmod 500 "$AGENTDECK_EVAL_FIXTURE_DIR/agent-deck"
+            sha256sum "$AGENTDECK_EVAL_FIXTURE_DIR/agent-deck" > "$AGENTDECK_EVAL_FIXTURE_DIR/sha256"
+          ' || preparation_exit=$?
+          if [ "$preparation_exit" -ne 0 ]; then
+            printf '{"event":"eval_shared_fixture_preparation_v1","outcome":"failed","elapsedMs":%s,"limitMs":180000}\n' "$(( (SECONDS - preparation_started) * 1000 ))"
+            exit "$preparation_exit"
+          fi
+          read -r preparation_source_commit < "$AGENTDECK_EVAL_FIXTURE_DIR/source-commit"
+          read -r AGENTDECK_EVAL_FIXTURE_SHA256 fixture_digest_path < "$AGENTDECK_EVAL_FIXTURE_DIR/sha256"
+          export AGENTDECK_EVAL_FIXTURE_SHA256
+          printf '{"event":"eval_shared_fixture_preparation_v1","outcome":"prepared","elapsedMs":%s,"limitMs":180000,"binarySha256":"%s","sourceCommit":"%s"}\n' "$(( (SECONDS - preparation_started) * 1000 ))" "$AGENTDECK_EVAL_FIXTURE_SHA256" "$preparation_source_commit"
+          go test -v -tags 'eval_smoke eval_full' -race -count=1 -timeout 6m ./tests/eval/...
+          go test -v -tags 'eval_smoke eval_full' -race -count=1 -timeout 6m -run '^TestEval_' ./internal/ui/...
 
       - name: Run GoReleaser
         timeout-minutes: 15

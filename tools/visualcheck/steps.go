@@ -572,12 +572,57 @@ func stepAttachShell(w *widthRun) error {
 	}
 	if err := w.waitFor(func() (bool, error) {
 		name, err := w.s.exec("tmux", "display-message", "-p", "-t", w.sd.shellLive.tmuxName, "#{window_name}")
-		return err == nil && strings.TrimSpace(name) == "sh", err
+		if err != nil || strings.TrimSpace(name) != "sh" {
+			return false, err
+		}
+		// The child can already be sh while the outer pane still shows the
+		// wrapped launch line or echoed clear command. Admit the rendered
+		// cleared body within this same wait and retain that observation.
+		pane, err := w.pane()
+		if err != nil {
+			return false, err
+		}
+		return w.captureAttachedShell(pane), nil
 	}, 5*time.Second); err != nil {
 		return err
 	}
-	w.capture("12-attach-shell")
 	return nil
+}
+
+func (w *widthRun) captureAttachedShell(pane string) bool {
+	if !attachedShellPaneCleared(pane, w.spec, w.sd.shellLive.tmuxName) {
+		return false
+	}
+	w.recordFrame("12-attach-shell", pane)
+	return true
+}
+
+func attachedShellPaneCleared(pane string, spec widthSpec, tmuxName string) bool {
+	lines := strings.Split(pane, "\n")
+	if tmuxName == "" || len(lines) != spec.height || len(lines) < 2 || lines[0] != "$" {
+		return false
+	}
+	for _, line := range lines[1 : len(lines)-1] {
+		if line != "" {
+			return false
+		}
+	}
+	footer := lines[len(lines)-1]
+	owner := "[" + tmuxName + "]"
+	if !strings.HasPrefix(footer, owner+" ") {
+		return false
+	}
+	status := strings.Join(strings.Fields(strings.TrimPrefix(footer, owner)), " ")
+	switch spec.width {
+	case 80, 120, 200:
+		// Admit the owned, cleared shell independently of hint wording.
+		// Capture changes to those hints so the golden comparison reports
+		// them, rather than timing out before later screens can be reached.
+		hints, target, divided := strings.Cut(status, "│")
+		return divided && strings.TrimSpace(hints) != "" && strings.TrimSpace(target) == "📁 shell-live | shell-live"
+	default:
+		return false
+	}
 }
 
 func stepDetachShell(w *widthRun) error {
@@ -651,19 +696,110 @@ func stepFork(w *widthRun) error {
 		if err != nil {
 			return false, err
 		}
-		if w.spec.width == 80 {
-			// The 24-line preview has no room to show the client's output.
-			return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-				strings.Contains(pane, "Status:  clean"), nil
-		}
-		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-			strings.Contains(pane, "Claude Code synthetic fixture") &&
-			!strings.Contains(pane, "Starting Claude session..."), nil
+		return w.captureForkPreview(pane), nil
 	}, 30*time.Second); err != nil {
 		return fmt.Errorf("forked client did not settle: %w", err)
 	}
-	w.capture("14-fork")
 	return nil
+}
+
+// captureForkPreview records the exact pane accepted by the readiness check.
+// A second read could observe another intermediate tree/preview combination.
+func (w *widthRun) captureForkPreview(pane string) bool {
+	if !forkPreviewSettled(pane, w.spec.width) {
+		return false
+	}
+	w.recordFrame("14-fork", pane)
+	return true
+}
+
+// forkPreviewSettled keeps the existing size-specific client readiness checks
+// together with the displayed remote name captured by the fork golden.
+func forkPreviewSettled(pane string, width int) bool {
+	// Tree rows/counts use a published status snapshot, while the preview can
+	// already show the live waiting status. Admit both in the same frame.
+	// The alpha row also retains capture's running-count condition; require
+	// its reloading condition here rather than rereading an accepted pane.
+	if !forkTreeSettled(pane, width) || strings.Contains(pane, "⟳ Reloading...") || strings.Contains(pane, "checking...") {
+		return false
+	}
+	// The client can be waiting before the remote-name probe's early empty
+	// cache settles. Require the same exact name already in the golden,
+	// within stepFork's existing 30-second wait; never normalize it away.
+	foundName := false
+	for _, line := range strings.Split(pane, "\n") {
+		_, preview, divided := strings.Cut(line, "│")
+		if !divided {
+			continue
+		}
+		field := strings.TrimSpace(stripANSI(preview))
+		if strings.Contains(field, "▾ Output") {
+			break
+		}
+		if strings.HasPrefix(field, "Name:") {
+			if foundName || strings.TrimSpace(strings.TrimPrefix(field, "Name:")) != "claude-waiting (fork)" {
+				return false
+			}
+			foundName = true
+		}
+	}
+	if !foundName {
+		return false
+	}
+	if width == 80 {
+		// The 24-line preview has no room to show the client's output.
+		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
+			strings.Contains(pane, "Status:  clean")
+	}
+	return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
+		strings.Contains(pane, "Claude Code synthetic fixture") &&
+		!strings.Contains(pane, "Starting Claude session...")
+}
+
+func forkTreeSettled(pane string, width int) bool {
+	var title string
+	switch width {
+	case 80:
+		title = "claude-wait…"
+	case 120:
+		title = "claude-waiting…"
+	case 200:
+		title = "claude-waiting (fork)"
+	default:
+		return false
+	}
+	inAlpha, foundAlpha, foundFork := false, false, false
+	for _, line := range listBodyLines(pane) {
+		col := strings.TrimSpace(stripANSI(sessionsColumn(line)))
+		if strings.ContainsAny(col, "▾▸") {
+			fields := strings.Fields(col)
+			inAlpha = len(fields) > 1 && fields[1] == "alpha"
+			if inAlpha {
+				if foundAlpha || col != "1·▾ alpha (8) ● 1 ◐ 2" {
+					return false
+				}
+				foundAlpha = true
+			}
+		}
+		// Identify a fork independently of its selection/status marker so
+		// a stale unselected copy cannot hide beside the selected row.
+		row := strings.TrimSpace(strings.TrimPrefix(col, "▶"))
+		isFork := false
+		if strings.HasPrefix(row, "└─ ") || strings.HasPrefix(row, "├─ ") {
+			_, child, _ := strings.Cut(row, " ")
+			_, label, _ := strings.Cut(child, " ")
+			isFork = strings.HasPrefix(label, title+" [")
+		}
+		if isFork {
+			if foundFork || !inAlpha || !strings.HasPrefix(col, "▶└─ ◐ "+title+" [") {
+				return false
+			}
+			foundFork = true
+		} else if strings.HasPrefix(col, "▶") {
+			return false
+		}
+	}
+	return foundAlpha && foundFork
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }

@@ -107,6 +107,31 @@ func (p *Proxy) peer(conn *net.UnixConn) error {
 	return nil
 }
 
+// Project wall-only authority timestamps onto the same monotonic sample as
+// the socket cutoff. A later backward wall-clock step must not extend the
+// original context budget while its asynchronous close callback is pending.
+func socketDeadline(now, cutoff time.Time, authority *Authority) (time.Time, error) {
+	remaining := cutoff.Sub(now)
+	if remaining <= 0 {
+		return time.Time{}, ErrClosed
+	}
+	if authority != nil {
+		if !AuthorityCurrent(*authority, now) {
+			return time.Time{}, ErrClosed
+		}
+		for _, stamp := range []string{authority.ExpiresAt, authority.CommandExpiresAt} {
+			expiry, ok := parseTime(stamp)
+			if !ok || expiry.Sub(now) <= 0 {
+				return time.Time{}, ErrClosed
+			}
+			if until := expiry.Sub(now); until < remaining {
+				remaining = until
+			}
+		}
+	}
+	return now.Add(remaining), nil
+}
+
 func (p *Proxy) Exchange(ctx context.Context, request Request, original *Request) (Response, error) {
 	var empty Response
 	if p == nil || ctx == nil {
@@ -178,18 +203,16 @@ func (p *Proxy) Exchange(ctx context.Context, request Request, original *Request
 	if !ok || p.peer(conn) != nil || p.paths() != nil {
 		return empty, ErrClosed
 	}
-	deadline, _ := ctx.Deadline()
-	if action {
-		a, _ := parseTime(request.Authority.ExpiresAt)
-		c, _ := parseTime(request.Authority.CommandExpiresAt)
-		if a.Before(deadline) {
-			deadline = a
-		}
-		if c.Before(deadline) {
-			deadline = c
-		}
+	cutoff, bounded := ctx.Deadline()
+	if !bounded {
+		return empty, ErrClosed
 	}
-	if conn.SetDeadline(deadline) != nil || ctx.Err() != nil || (action && (p.authorityHeld.Load() || !p.sourceReady() || !AuthorityCurrent(*request.Authority, time.Now()))) {
+	var authority *Authority
+	if action {
+		authority = request.Authority
+	}
+	deadline, e := socketDeadline(time.Now(), cutoff, authority)
+	if e != nil || conn.SetDeadline(deadline) != nil || ctx.Err() != nil || !time.Now().Before(deadline) || (action && (p.authorityHeld.Load() || !p.sourceReady() || !AuthorityCurrent(*request.Authority, time.Now()))) {
 		return empty, ErrClosed
 	}
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -207,7 +230,7 @@ func (p *Proxy) Exchange(ctx context.Context, request Request, original *Request
 	// Even a lost revoke response holds this local capability. Only the native
 	// acknowledged response proves serialized revocation; uncertainty never
 	// permits another action while the native outcome is unknown.
-	if action && (p.authorityHeld.Load() || !p.sourceReady()) {
+	if ctx.Err() != nil || !time.Now().Before(deadline) || (action && (p.authorityHeld.Load() || !p.sourceReady() || !AuthorityCurrent(*request.Authority, time.Now()))) {
 		return empty, ErrClosed
 	}
 	for len(frame) > 0 {

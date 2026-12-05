@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,9 +49,8 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 	}
 	lock := filepath.Join(home, "thread-writer-locks", codexFirstTurnThread+".lock")
 	fakeCodex := filepath.Join(root, "bin", "codex")
-	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\nexec 9>>\"$1\" 8<\"$2\"\nwhile :; do sleep 1; done\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	pidFile := filepath.Join(root, "fixture.pid")
+	command := codexFixtureCommand(t, fakeCodex, lock, pidFile, rollout)
 
 	inst := session.NewInstanceWithTool("codex-first-turn", project, "codex")
 	inst.Status = session.StatusWaiting
@@ -54,17 +58,35 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 	if tmuxSess == nil {
 		t.Fatal("missing tmux session")
 	}
-	if err := tmuxSess.Start(fakeCodex + " " + lock + " " + rollout); err != nil {
+	if err := tmuxSess.Start(command); err != nil {
 		t.Fatalf("start fake codex pane: %v", err)
 	}
 	t.Cleanup(func() { _ = tmuxSess.Kill() })
 	deadline := time.Now().Add(10 * time.Second)
-	for inst.LiveCodexThreadID() != codexFirstTurnThread {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	diagnostics := codexFirstTurnDiagnostics{PID: "not_observed", Executable: "not_observed", Descriptors: "not_observed"}
+	diagnosticsTaken := false
+	liveThread := ""
+	for {
 		if time.Now().After(deadline) {
-			t.Fatalf("pane process never held the thread open (live thread %q)", inst.LiveCodexThreadID())
+			t.Fatalf("pane process never held the thread open (live_empty=%t diagnostics=%+v)", liveThread == "", diagnostics)
+		}
+		liveThread = inst.LiveCodexThreadID()
+		if liveThread == codexFirstTurnThread {
+			break
+		}
+		// These observations explain a refusal; they never authorize a thread.
+		// Every subprocess uses the existing remaining wait budget, and timeout
+		// reporting itself performs no further ownership or process scan.
+		// Take only one diagnostic snapshot, not two extra processes per poll.
+		if !diagnosticsTaken {
+			diagnostics = inspectCodexFirstTurnFixture(ctx, pidFile, fakeCodex, lock, rollout)
+			diagnosticsTaken = true
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	assertCodexFixtureProcess(t, pidFile, fakeCodex, lock)
 
 	storage, err := session.NewStorageWithProfile(profile)
 	if err != nil {
@@ -78,6 +100,134 @@ func startCodexFirstTurnPane(t *testing.T, profile string) *session.Instance {
 		t.Fatalf("precondition: persisted identity = %q, want none", got)
 	}
 	return inst
+}
+
+// Only finite classes and booleans can reach the timeout message. PID values,
+// paths, command output and arbitrary operating-system errors stay private.
+type codexFirstTurnDiagnostics struct {
+	PID         string
+	Executable  string
+	Descriptors string
+	LockHeld    bool
+	RolloutHeld bool
+}
+
+type codexFirstTurnProbeOutput struct {
+	data     []byte
+	overflow bool
+}
+
+func (out *codexFirstTurnProbeOutput) Write(p []byte) (int, error) {
+	const limit = 16 * 1024
+	n := len(p)
+	remaining := limit - len(out.data)
+	if n > remaining {
+		out.overflow = true
+		p = p[:remaining]
+	}
+	out.data = append(out.data, p...)
+	return n, nil
+}
+
+func codexFirstTurnProbe(ctx context.Context, name string, args ...string) ([]byte, string) {
+	if ctx.Err() != nil {
+		return nil, "budget_expired"
+	}
+	var out codexFirstTurnProbeOutput
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	// Cancel only this owned command. Do not add a second wait budget for a
+	// descendant retaining an output pipe after cancellation or command exit.
+	cmd.WaitDelay = time.Nanosecond
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, "budget_expired"
+	}
+	if out.overflow {
+		return nil, "output_limit"
+	}
+	if err != nil {
+		return nil, "command_failed"
+	}
+	return out.data, "observed"
+}
+
+func inspectCodexFirstTurnFixture(ctx context.Context, pidFile, executable, lock, rollout string) codexFirstTurnDiagnostics {
+	d := codexFirstTurnDiagnostics{PID: "unreadable", Executable: "not_observed", Descriptors: "not_observed"}
+	if ctx.Err() != nil {
+		d.PID = "budget_expired"
+		return d
+	}
+	f, err := os.Open(pidFile)
+	if err != nil {
+		return d
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 65))
+	_ = f.Close()
+	if err != nil || len(raw) > 64 {
+		d.PID = "invalid_record"
+		return d
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		d.PID = "invalid_record"
+		return d
+	}
+	d.PID = "valid"
+	sameFile := func(actual, expected string) bool {
+		a, aErr := os.Stat(actual)
+		b, bErr := os.Stat(expected)
+		return aErr == nil && bErr == nil && os.SameFile(a, b)
+	}
+	if runtime.GOOS == "linux" {
+		proc := filepath.Join("/proc", strconv.Itoa(pid))
+		d.Executable = "mismatch_or_unreadable"
+		if sameFile(filepath.Join(proc, "exe"), executable) {
+			d.Executable = "matched"
+		}
+		d.Descriptors = "observed"
+		d.LockHeld = sameFile(filepath.Join(proc, "fd", "9"), lock)
+		d.RolloutHeld = sameFile(filepath.Join(proc, "fd", "8"), rollout)
+		return d
+	}
+	comm, state := codexFirstTurnProbe(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "comm=")
+	d.Executable = state
+	if state == "observed" {
+		d.Executable = "mismatch"
+		got := strings.TrimSpace(string(comm))
+		if got == executable || got == filepath.Base(executable) {
+			d.Executable = "matched"
+		}
+	}
+	// Restrict observation to the recorded fixture PID and its two known FDs.
+	paths, state := codexFirstTurnProbe(ctx, "lsof", "-n", "-P", "-a", "-p", strconv.Itoa(pid), "-d", "8,9", "-F0n")
+	d.Descriptors = state
+	if state != "observed" {
+		return d
+	}
+	pidMatched, fd := false, ""
+	for _, field := range strings.Split(string(paths), "\x00") {
+		field = strings.TrimPrefix(field, "\n")
+		if field == "" {
+			continue
+		}
+		switch field[0] {
+		case 'p':
+			pidMatched = field[1:] == strconv.Itoa(pid)
+			fd = ""
+		case 'f':
+			fd = field[1:]
+		case 'n':
+			if pidMatched && fd == "9" {
+				d.LockHeld = sameFile(field[1:], lock)
+			}
+			if pidMatched && fd == "8" {
+				d.RolloutHeld = sameFile(field[1:], rollout)
+			}
+		}
+	}
+	return d
 }
 
 func reloadedCodexIdentity(t *testing.T, profile, id string) string {

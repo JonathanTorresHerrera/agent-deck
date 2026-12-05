@@ -40,7 +40,9 @@ func TestCodexSwitchRotationPreflightUsesCurrentUserThread(t *testing.T) {
 	home := withTempHome(t)
 	sourceHome := filepath.Join(home, "codex")
 	t.Setenv("CODEX_HOME", sourceHome)
-	noPaneProcess(t)
+	// A verified cold probe is different from unavailable process discovery.
+	stubCodexPaneOpenPaths(t, nil, nil)
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	now := time.Now()
 	cwd := t.TempDir()
 	old, current := "01a14c0c-85c6-7310-b63a-3e450ab5c59a", "01a15413-dbc2-7cd1-ba3b-7e3d425a8b0c"

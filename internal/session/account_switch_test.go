@@ -91,6 +91,9 @@ func TestSwitchAccountNamedToDefaultPreservesConversation(t *testing.T) {
 }
 
 func TestSwitchAccountCodexNamedToDefaultPreservesRollout(t *testing.T) {
+	// This stopped filesystem fixture has independently completed discovery:
+	// no Codex process can own a newer thread while the cached rollout is copied.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	home := withTempAgentDeckHome(t, `
 [profiles.work.codex]
 config_dir = "~/.codex-work"

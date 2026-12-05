@@ -1,6 +1,6 @@
 // Package harness provides a behavioral evaluator sandbox for agent-deck.
 //
-// The harness builds the agent-deck binary once per test package, then spawns
+// The harness admits CI's shared binary or builds once per test package, then spawns
 // it under a scratch HOME with an isolated tmux socket and stub shims on PATH
 // (gh, etc.). Tests drive the binary via PTY or CLI args and assert on what a
 // human would see — stdout timing, tmux display state, recorded shim calls.
@@ -164,10 +164,14 @@ var (
 	buildErr  error
 )
 
-// buildAgentDeck compiles cmd/agent-deck once per test binary and returns
-// the path. Reused across tests in the same package.
+// buildAgentDeck admits a supplied CLI or compiles cmd/agent-deck once per test
+// binary. The result is reused across tests in the same package.
 func buildAgentDeck() (string, error) {
 	buildOnce.Do(func() {
+		if path, configured, err := prebuiltAgentDeck(); configured {
+			buildBin, buildErr = path, err
+			return
+		}
 		dir, err := os.MkdirTemp("", "agent-deck-eval-bin-")
 		if err != nil {
 			buildErr = fmt.Errorf("tempdir: %w", err)
@@ -186,8 +190,8 @@ func buildAgentDeck() (string, error) {
 		cmd := exec.Command("go", "build", "-o", out, "./cmd/agent-deck")
 		cmd.Dir = root
 		cmd.Env = os.Environ()
-		if b, err := cmd.CombinedOutput(); err != nil {
-			buildErr = fmt.Errorf("go build: %v\n%s", err, string(b))
+		if err := runFixtureBuild(cmd, fixturePreparationTimeout); err != nil {
+			buildErr = err
 			return
 		}
 		buildBin = out
@@ -195,11 +199,11 @@ func buildAgentDeck() (string, error) {
 	return buildBin, buildErr
 }
 
-// RemoveBuildArtifacts deletes the shared binary build directory created by
+// RemoveBuildArtifacts deletes only the package-owned build directory created by
 // buildAgentDeck (the agent-deck-eval-bin-* temp dir, ~15 MB). The binary is
 // built once per test binary via buildOnce and must outlive every individual
 // test, so it cannot be released with t.Cleanup — eval test packages call this
-// from TestMain after m.Run() instead. No-op when no build happened.
+// from TestMain after m.Run() instead. No-op for a supplied workflow-owned binary.
 //
 // Keyed on buildDir (set the moment the temp dir is created), not buildBin, so
 // a build that fails after MkdirTemp but before producing the binary still gets

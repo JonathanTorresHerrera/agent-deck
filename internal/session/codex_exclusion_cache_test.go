@@ -210,6 +210,8 @@ func TestCodexExclusionNewClaimVisibleInPinnedPass(t *testing.T) {
 func TestCodexExclusionBootstrapCannotClaimSameRollout(t *testing.T) {
 	resetCodexOwnershipCache(t)
 	codexCountingTmux(t, 2)
+	// This disk-ownership race starts only after a complete empty process probe.
+	stubCodexPaneProcessPIDs(t, nil, nil)
 	t.Setenv("CODEX_SCAN_EMPTY", "1")
 	t.Setenv("CODEX_HOME", t.TempDir())
 	sid := uniqueSID(t)

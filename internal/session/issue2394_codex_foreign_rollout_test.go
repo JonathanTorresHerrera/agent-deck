@@ -82,6 +82,73 @@ func TestIssue2394_BootstrapScanDoesNotAdoptForeignRolloutOnProbeError(t *testin
 	}
 }
 
+func TestIssue2394_EmptyProbeErrorDoesNotPermitDiskBootstrap(t *testing.T) {
+	for _, caller := range []struct {
+		name    string
+		resolve func(*Instance) string
+	}{
+		{"status", func(inst *Instance) string {
+			inst.UpdateCodexSession(map[string]bool{})
+			return inst.CodexSessionID
+		}},
+		{"startup", func(inst *Instance) string {
+			return inst.resolveCodexDetectionCandidate("", nil)
+		}},
+	} {
+		t.Run(caller.name, func(t *testing.T) {
+			for _, probe := range []struct {
+				name string
+				err  error
+			}{
+				{"incomplete", errors.New("codex process probe: incomplete argv launcher identity")},
+				{"complete-empty", nil},
+			} {
+				t.Run(probe.name, func(t *testing.T) {
+					inst, codexHome := newUnboundCodexForBootstrap(t)
+					foreign := uniqueSID(t)
+					seedProjectRollout(t, codexHome, foreign, inst.ProjectPath)
+
+					calls := 0
+					restore := codexPaneProcessPIDs
+					t.Cleanup(func() { codexPaneProcessPIDs = restore })
+					codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+						calls++
+						return nil, probe.err
+					}
+					restorePaths, restoreOwn := codexPaneOpenPaths, codexPaneOwnPaths
+					t.Cleanup(func() { codexPaneOpenPaths, codexPaneOwnPaths = restorePaths, restoreOwn })
+					pathCalls := 0
+					codexPaneOpenPaths = func(*Instance) ([]string, error) {
+						if calls != 0 {
+							t.Fatal("empty process probe must not inspect thread files after probing")
+						}
+						pathCalls++
+						return nil, nil
+					}
+					codexPaneOwnPaths = codexPaneOpenPaths
+
+					want := ""
+					if probe.err == nil {
+						want = foreign
+					}
+					if got := caller.resolve(inst); got != want {
+						t.Fatalf("bootstrap candidate = %q, want %q", got, want)
+					}
+					if calls != 1 {
+						t.Fatalf("process probe calls = %d, want 1", calls)
+					}
+					if caller.name == "startup" && pathCalls != 0 {
+						t.Fatalf("startup descriptor reads = %d, want 0", pathCalls)
+					}
+					if caller.name == "status" && pathCalls == 0 {
+						t.Fatal("status must check current identity before its process probe")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestIssue2394_BootstrapBindsTheThreadTheLiveProcessOwns(t *testing.T) {
 	inst, codexHome := newUnboundCodexForBootstrap(t)
 	foreign, own := uniqueSID(t), uniqueSID(t)
@@ -110,5 +177,40 @@ func TestIssue2394_BootstrapScanStillRunsWithoutLiveProcess(t *testing.T) {
 	inst.UpdateCodexSession(map[string]bool{})
 	if inst.CodexSessionID != prior {
 		t.Fatalf("CodexSessionID = %q, want the scanned rollout %q", inst.CodexSessionID, prior)
+	}
+}
+
+// A sandboxed Codex writes its rollouts in the container's own home, a
+// separate bind-mounted directory, so this controller's sessions tree never
+// holds them: the status pass's disk fallback there could only adopt another
+// conversation. The host control shows the fixture reaches that scan.
+// CI only: the probe is on its throttle, so no container is contacted.
+func TestIssue2394_SandboxStatusSkipsControllerHomeDiskScan(t *testing.T) {
+	for _, sandboxed := range []bool{false, true} {
+		name := "host_control"
+		if sandboxed {
+			name = "sandboxed"
+		}
+		t.Run(name, func(t *testing.T) {
+			inst, codexHome := newUnboundCodexForBootstrap(t)
+			foreign := uniqueSID(t)
+			seedProjectRollout(t, codexHome, foreign, inst.ProjectPath)
+			stubCodexPaneProcessPIDs(t, nil, nil)
+			stubCodexPaneOpenPaths(t, nil, nil)
+			if sandboxed {
+				inst.Sandbox = &SandboxConfig{Enabled: true}
+				inst.SandboxContainer = "synthetic"
+			}
+
+			inst.UpdateCodexSession(map[string]bool{})
+
+			want := foreign
+			if sandboxed {
+				want = ""
+			}
+			if inst.CodexSessionID != want {
+				t.Fatalf("CodexSessionID = %q, want %q (controller-home rollout %q)", inst.CodexSessionID, want, foreign)
+			}
+		})
 	}
 }

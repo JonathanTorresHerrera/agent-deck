@@ -3252,11 +3252,62 @@ func (i *Instance) DetectCodexSession() {
 // Session ID is a UUID that can be extracted from the filename
 // Since Codex has no "session list" command, we scan the filesystem
 func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr error) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.resolveCodexDetectionCandidateLocked(sessionID, probeErr)
+}
+
+// Caller holds i.mu across observation, selection and publication.
+func (i *Instance) resolveCodexDetectionCandidateLocked(sessionID string, probeErr error) string {
+	sessionID, _ = i.resolveCodexLaunchCandidateLocked(sessionID, probeErr, false)
+	return sessionID
+}
+
+// errCodexLaunchPaneGone ends startup detection: its launch was stopped, or
+// Codex exited and closed its host pane.
+var errCodexLaunchPaneGone = errors.New("codex startup detection: tmux session is gone")
+
+// codexLaunchPaneErrorLocked returns errCodexLaunchPaneGone once the launch's
+// pane is confirmed absent, and a retryable error when presence is unknown.
+func (i *Instance) codexLaunchPaneErrorLocked() error {
+	if i.tmuxSession == nil {
+		return errCodexLaunchPaneGone
+	}
+	exists, err := codexTmuxSessionPresence(i.tmuxSession)
+	if err != nil {
+		return fmt.Errorf("codex startup detection: tmux presence is unknown: %w", err)
+	}
+	if !exists {
+		return errCodexLaunchPaneGone
+	}
+	return nil
+}
+
+// requirePane is set only by startup detection, which serves one launch.
+// Status reconciliation reads a confirmed absent pane as cold. Startup
+// detection must not: once the launch's pane is gone, the newest same-project
+// rollout a disk scan finds can belong to a sibling or an exec job. The first
+// read follows the cold verdict, so a pane that verdict found gone is gone here
+// too; it precedes the bootstrap mutex. A second read follows the scan, because
+// the launch can also end during it, and precedes the ownership claim.
+func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr error, requirePane bool) (string, error) {
 	sessionID = i.filterCodexProcessProbeCandidate(sessionID)
 	if sessionID == "" && probeErr == nil {
-		if threadID, live := i.liveCodexBootstrapEvidence(); live {
+		if threadID, live := i.liveCodexBootstrapEvidenceLocked(); live {
 			i.recordCodexOwnership(threadID)
-			return threadID
+			return threadID, nil
+		}
+		if requirePane {
+			if err := i.codexLaunchPaneErrorLocked(); err != nil {
+				return "", err
+			}
+		}
+		// The disk fallback walks this controller's Codex home. A sandboxed
+		// Codex writes its rollouts in the container's own home, a separate
+		// bind-mounted directory, so an empty container scan is not absence
+		// and no rollout found here is ever this pane's.
+		if i.IsSandboxed() {
+			return "", nil
 		}
 		var pass StatusUpdatePass
 		// Warm evidence before serializing selection; no subprocess holds the
@@ -3266,14 +3317,36 @@ func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr err
 		defer codexBootstrapMu.Unlock()
 		exclude := i.codexExclusions(&pass)
 		if exclude == nil {
-			return ""
+			return "", nil
 		}
 		sessionID = i.queryCodexSession(exclude, true)
+		if requirePane && sessionID != "" {
+			if err := i.codexLaunchPaneErrorLocked(); err != nil {
+				return "", err
+			}
+		}
 		i.recordCodexOwnership(sessionID)
-		return sessionID
+		return sessionID, nil
 	}
 	i.recordCodexOwnership(sessionID)
-	return sessionID
+	return sessionID, nil
+}
+
+// One bounded attempt shares the same lock as live binding readers. The probe
+// argument is the existing production adapter and a synthetic CI seam.
+func (i *Instance) detectCodexSessionAttempt(probe func() (string, string, error)) (string, error, *tmux.Session) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	sessionID, _, probeErr := probe()
+	sessionID, paneErr := i.resolveCodexLaunchCandidateLocked(sessionID, probeErr, true)
+	if paneErr != nil {
+		return "", paneErr, i.tmuxSession
+	}
+	if sessionID != "" {
+		i.CodexSessionID = sessionID
+		i.CodexDetectedAt = time.Now()
+	}
+	return sessionID, probeErr, i.tmuxSession
 }
 
 func (i *Instance) detectCodexSessionAsync() {
@@ -3288,15 +3361,11 @@ func (i *Instance) detectCodexSessionAsync() {
 			time.Sleep(delay)
 		}
 
-		sessionID, _, probeErr := i.queryCodexSessionFromProcessFiles()
-		sessionID = i.resolveCodexDetectionCandidate(sessionID, probeErr)
+		sessionID, probeErr, pane := i.detectCodexSessionAttempt(i.queryCodexSessionFromProcessFiles)
 		if sessionID != "" {
-			i.CodexSessionID = sessionID
-			i.CodexDetectedAt = time.Now()
-
-			// Store in tmux environment for restart
-			if i.tmuxSession != nil {
-				if err := i.tmuxSession.SetEnvironment("CODEX_SESSION_ID", sessionID); err != nil {
+			// Store in tmux environment after releasing the binding lock.
+			if pane != nil {
+				if err := pane.SetEnvironment("CODEX_SESSION_ID", sessionID); err != nil {
 					sessionLog.Warn("codex_set_env_failed", slog.String("error", err.Error()))
 				}
 			}
@@ -3309,6 +3378,11 @@ func (i *Instance) detectCodexSessionAsync() {
 			return
 		}
 
+		if errors.Is(probeErr, errCodexLaunchPaneGone) {
+			// A later attempt could only guess on behalf of an ended launch.
+			sessionLog.Debug("codex_session_detection_stopped", slog.Int("attempt", attempt+1))
+			return
+		}
 		if probeErr != nil {
 			sessionLog.Debug("codex_session_probe_undetermined", slog.Int("attempt", attempt+1), slog.Any("error", probeErr))
 		} else {
@@ -3646,9 +3720,18 @@ func (i *Instance) PaneProcessTreePIDs() ([]int, error) {
 // non-nil error means the returned process forest may be incomplete. Its
 // error strings are prefixed "codex process probe" for historical reasons
 // (its first caller); it is not codex-specific — see PaneProcessTreePIDs.
+var codexTmuxSessionPresence = (*tmux.Session).ProbeExists
+
 func (i *Instance) collectTmuxPaneProcessTreePIDs() ([]int, error) {
-	if i.tmuxSession == nil || !i.tmuxSession.Exists() {
+	if i.tmuxSession == nil {
 		return nil, errors.New("codex process probe: tmux session is unavailable")
+	}
+	exists, err := codexTmuxSessionPresence(i.tmuxSession)
+	if err != nil {
+		return nil, fmt.Errorf("codex process probe: tmux presence is unknown: %w", err)
+	}
+	if !exists {
+		return nil, nil // Exact, completed absence permits cached cold recovery.
 	}
 
 	target := i.tmuxSession.Name
@@ -3856,37 +3939,18 @@ func collectProcessTreePIDsViaPgrep(rootPID int) ([]int, error) {
 	return allPIDs, probeErr
 }
 
+// isLikelyCodexProcessPID reports whether pid's command line names Codex
+// (codexProcessKind).
 func isLikelyCodexProcessPID(pid int) (bool, error) {
-	// Patch 53: read the command line from /proc instead of forking one
-	// `ps -p` per process. The probe runs with the instance lock held, and at
-	// ~20 ms a fork a 31-process pane tree cost ~650 ms of every status pass
-	// it landed in. /proc/<pid>/cmdline is NUL-separated argv, the same text
-	// `ps -o args=` prints. ps stays the fallback where /proc is unavailable.
-	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		return strings.Contains(strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " ")), "codex"), nil
-	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
-		return false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
-	}
-	// #nosec G204 -- "ps" is a fixed binary; only arg is strconv.Itoa(int).
-	argsOut, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
-	if err != nil {
-		return false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)
-	}
-	return strings.Contains(strings.ToLower(strings.TrimSpace(string(argsOut))), "codex"), nil
+	codex, _, err := codexProcessKind(pid)
+	return codex, err
 }
 
 func (i *Instance) collectCodexProcessCandidates() ([]int, error) {
-	pids, probeErr := i.collectTmuxPaneProcessTreePIDs()
-	candidates := make([]int, 0, len(pids))
-	for _, pid := range pids {
-		likely, err := isLikelyCodexProcessPID(pid)
-		if err != nil {
-			probeErr = errors.Join(probeErr, err)
-			continue
-		}
-		if likely {
-			candidates = append(candidates, pid)
-		}
+	procs, probeErr := i.collectCodexPaneProcesses()
+	candidates := make([]int, 0, len(procs))
+	for _, p := range procs {
+		candidates = append(candidates, p.pid)
 	}
 	return candidates, probeErr
 }
@@ -3911,66 +3975,366 @@ func extractCodexSessionIDFromLsofOutput(output []byte) string {
 	return ""
 }
 
-func (i *Instance) extractAcceptedCodexSessionIDFromOutput(output []byte) string {
-	seen := make(map[string]bool)
-	scanner := bufio.NewScanner(bytes.NewReader(output))
-	for scanner.Scan() {
-		candidateID := extractCodexSessionIDFromPath(scanner.Text())
-		if candidateID == "" || seen[candidateID] {
-			continue
-		}
-		seen[candidateID] = true
-		if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-			return sessionID
-		}
-	}
-	return ""
+var errCodexProbeAmbiguous = errors.New("codex process probe: multiple own conversations")
+var errCodexProbeForeignHome = errors.New("codex process probe: rollout is outside the selected home")
+
+// A complete probe can identify one conversation, never choose between two.
+// Repeated descriptors for the same conversation remain valid evidence.
+type codexProbeSelection struct {
+	id        string
+	ambiguous bool
 }
 
-func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
-	fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+func (p *codexProbeSelection) observe(id string) {
+	if id == "" {
+		return
+	}
+	if p.id != "" && p.id != id {
+		p.ambiguous = true
+	}
+	p.id = id
+}
+
+func (p *codexProbeSelection) result(probeErr error) (string, error) {
+	if p.ambiguous {
+		probeErr = errors.Join(probeErr, errCodexProbeAmbiguous)
+	}
+	if probeErr != nil {
+		return "", probeErr
+	}
+	return p.id, nil
+}
+
+func (i *Instance) acceptedCodexSessionIDFromOutput(output []byte) (string, error) {
+	if len(output) > codexDockerMetadataOutputLimit {
+		return "", errors.New("codex process probe: container path output exceeds bound")
+	}
+	seen := make(map[string]bool)
+	var paths []string
+	scanner := bufio.NewScanner(bytes.NewReader(output))
+	for scanner.Scan() {
+		path := scanner.Text()
+		if extractCodexSessionIDFromPath(path) == "" || seen[path] {
+			continue
+		}
+		if len(paths) == codexDockerMetadataPathLimit {
+			return "", errors.New("codex process probe: container path count exceeds bound")
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	var readable []string
+	for _, path := range paths {
+		// A deleted descriptor is not the replacement now occupying its old name.
+		if !strings.HasSuffix(path, " (deleted)") {
+			readable = append(readable, path)
+		}
+	}
+	// This optional metadata read can exclude only a confirmed non-conversation.
+	// A failed/incomplete batch supplies no exclusions; its observed IDs remain
+	// competing evidence. A sole own-FD candidate remains a unique positive
+	// without exclusion metadata. Never consult a same-ID controller-home copy.
+	heads, err := codexDockerRolloutHeaders(i.SandboxContainer, readable)
+	if err != nil {
+		heads = nil
+	}
+	var selection codexProbeSelection
+	var probeErr error
+	for _, path := range paths {
+		id := extractCodexSessionIDFromPath(path)
+		if head, ok := heads[path]; ok {
+			if head.ID != "" && head.ID != id {
+				probeErr = errors.Join(probeErr, errCodexIdentityConflict)
+			} else if head.ID == id && (head.Exec || head.Subagent) {
+				continue
+			}
+		}
+		selection.observe(id)
+	}
+	return selection.result(probeErr)
+}
+
+// Host rotation consumes the observed path, not an ID lookup that could find
+// a same-ID copy in the selected home. Keep the broader path recognizer used
+// by switch conflict detection separate from this selected-home boundary.
+func (i *Instance) acceptedCodexHostRollout(path string) (string, error) {
+	path, deleted := strings.CutSuffix(path, " (deleted)")
+	id := codexRolloutFileID(path)
+	if id == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) || !codexPathInSessions(path, i.getCodexHomeDir()) {
+		return "", errCodexProbeForeignHome
+	}
+	if deleted {
+		// A deleted descriptor is not the replacement now occupying its old
+		// name, and an ID lookup cannot reach it either. Without its own
+		// metadata nothing excludes it: it stays competing evidence.
+		return id, nil
+	}
+	if head, ok := readCodexRolloutHead(path); ok {
+		if head.ID != "" && head.ID != id {
+			return "", fmt.Errorf("%w: rollout header differs from its observed filename", errCodexIdentityConflict)
+		}
+		if head.ID == id && (head.Exec || head.Subagent) {
+			return "", nil
+		}
+	}
+	return i.filterCodexProcessProbeCandidate(id), nil
+}
+
+// -F0n emits NUL-terminated PID/name fields, followed by a newline at each
+// process/file set boundary. Only p and n are requested; lsof always emits p.
+// Versions 4.88-4.93.2 also emit f even when it was not requested. Accept that
+// optional descriptor field, but never an incomplete or unassociated name set.
+// Names remain opaque until their full path is checked, including whitespace.
+func (i *Instance) acceptedCodexHostLsofOutput(output []byte, pid int) (string, error) {
+	if len(output) > 8*1024*1024 {
+		return "", errors.New("codex process probe: lsof output exceeds bound")
+	}
+	seenPID := false
+	processField, descriptorField, nameField := false, false, false
+	var selection codexProbeSelection
+	var probeErr error
+	for len(output) > 0 {
+		end := bytes.IndexByte(output, 0)
+		if end < 2 || end >= bufio.MaxScanTokenSize {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+		field := output[:end]
+		output = output[end+1:]
+		switch field[0] {
+		case 'p':
+			if seenPID || descriptorField || nameField || string(field[1:]) != strconv.Itoa(pid) {
+				return "", errors.New("codex process probe: unexpected lsof process identity")
+			}
+			seenPID = true
+			processField = true
+		case 'f':
+			if !seenPID || processField || descriptorField || nameField || len(field) > 32 {
+				return "", errors.New("codex process probe: unexpected lsof descriptor field")
+			}
+			for _, char := range field[1:] {
+				if char < '!' || char > '~' {
+					return "", errors.New("codex process probe: malformed lsof descriptor field")
+				}
+			}
+			descriptorField = true
+		case 'n':
+			if !seenPID || processField || nameField {
+				return "", errors.New("codex process probe: lsof path has no process identity")
+			}
+			nameField = true
+			id, err := i.acceptedCodexHostRollout(string(field[1:]))
+			probeErr = errors.Join(probeErr, err)
+			selection.observe(id)
+		default:
+			return "", errors.New("codex process probe: unexpected lsof field")
+		}
+		if len(output) == 0 {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+		if output[0] == '\n' {
+			if !processField && !nameField {
+				return "", errors.New("codex process probe: lsof file set has no name")
+			}
+			output = output[1:]
+			processField, descriptorField, nameField = false, false, false
+		} else if processField || nameField {
+			return "", errors.New("codex process probe: incomplete lsof field set")
+		}
+	}
+	if !seenPID {
+		return "", errors.New("codex process probe: lsof result has no process identity")
+	}
+	return selection.result(probeErr)
+}
+
+// codexRotationFDTargets is the per-process observation seam. The
+// rotation path requires complete evidence from every own process before using
+// even an otherwise accepted rollout; a later unreadable FD may name a peer.
+var codexRotationFDTargets = func(pid int) ([]string, error) {
+	return codexRotationFDTargetsIn(filepath.Join("/proc", strconv.Itoa(pid), "fd"), os.Readlink)
+}
+
+func codexRotationFDTargetsIn(fdDir string, readlink func(string) (string, error)) ([]string, error) {
 	entries, err := os.ReadDir(fdDir)
 	if err != nil {
-		return "", fmt.Errorf("codex process probe: read %s: %w", fdDir, err)
+		return nil, fmt.Errorf("codex process probe: read %s: %w", fdDir, err)
 	}
-
+	var targets []string
 	var probeErr error
 	for _, entry := range entries {
 		targetPath := filepath.Join(fdDir, entry.Name())
-		target, err := os.Readlink(targetPath)
+		target, err := readlink(targetPath)
 		if err != nil {
-			probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: readlink %s: %w", targetPath, err))
+			// ENOENT means the descriptor closed during the scan. Permission
+			// and all other failures leave potentially live ownership unread.
+			if !os.IsNotExist(err) {
+				probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: readlink %s: %w", targetPath, err))
+			}
 			continue
 		}
-		if candidateID := extractCodexSessionIDFromPath(target); candidateID != "" {
-			if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-				return sessionID, nil
-			}
-		}
+		targets = append(targets, target)
 	}
-	return "", probeErr
+	return targets, probeErr
 }
 
-func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
-	candidates, probeErr := i.collectCodexProcessCandidates()
-	for _, pid := range candidates {
-		sessionID, err := i.extractCodexSessionIDFromProcFD(pid)
-		if sessionID != "" {
-			return sessionID, nil
-		}
-		probeErr = errors.Join(probeErr, err)
+func (i *Instance) extractCodexSessionIDFromProcFD(pid int) (string, error) {
+	targets, err := codexRotationFDTargets(pid)
+	if err != nil {
+		return "", err
 	}
-	return "", probeErr
+	var selection codexProbeSelection
+	for _, target := range targets {
+		candidateID, candidateErr := i.acceptedCodexHostRollout(target)
+		err = errors.Join(err, candidateErr)
+		selection.observe(candidateID)
+	}
+	return selection.result(err)
+}
+
+// queryCodexSessionFromHostProcFD is the rotation probe. Only a complete scan
+// of the pane's own Codex processes can name its rollout. The shared app-server
+// daemon holds rider files and is never allowed to move a binding.
+func (i *Instance) queryCodexSessionFromHostProcFD() (string, error) {
+	procs, probeErr := codexPaneProcesses(i)
+	if probeErr != nil {
+		return "", probeErr
+	}
+	var selection codexProbeSelection
+	for _, p := range procs {
+		if p.shared {
+			continue
+		}
+		sessionID, err := i.extractCodexSessionIDFromProcFD(p.pid)
+		probeErr = errors.Join(probeErr, err)
+		selection.observe(sessionID)
+	}
+	return selection.result(probeErr)
 }
 
 func codexProcFDProbeScript(procRoot string) string {
+	// xargs -0 supplies intact arguments to a fixed classifier. Unlike newline
+	// decoding, embedded prompt newlines cannot become separate daemon flags.
+	const classify = `
+if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+	printf 'empty\n'
+	exit 0
+fi
+# Only executable/script positions establish an owner. A package launcher
+# excludes shared files; package text in data never establishes its identity.
+case "$1" in */app-server-daemon/*) printf 'shared-package\n'; exit 0 ;; esac
+daemon_flags=1
+runtime_kind=native
+case "${1##*/}" in
+	[cC][oO][dD][eE][xX]|[cC][oO][dD][eE][xX].[eE][xX][eE]) shift ;;
+	[nN][oO][dD][eE]|[nN][oO][dD][eE][jJ][sS])
+		runtime_kind=node
+		shift
+		while [ "$#" -gt 0 ] && [ "$1" = --enable-source-maps ]; do
+			daemon_flags=0
+			shift
+		done
+		# A scriptless Node REPL is unrelated, but still needs the kernel
+		# runtime confirmation below before its descriptors can be excluded.
+		if [ "$#" -eq 0 ]; then printf 'unrelated-node\n'; exit 0; fi
+		case "$1" in
+			-e|--eval|-p|--print)
+				# These known Node modes do not identify a script owner. Keep
+				# possible Codex/package launchers uncertain, and verify the
+				# kernel runtime before excluding an unrelated eval process.
+				[ "$#" -ge 2 ] || { printf 'incomplete\n'; exit 0; }
+				for arg in "$@"; do
+					case "$arg" in *[cC][oO][dD][eE][xX]*|*/app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
+				done
+				printf 'unrelated-node\n'; exit 0 ;;
+			'') printf 'incomplete\n'; exit 0 ;;
+			-*)
+				# Unknown Node options cannot establish a Codex owner. With
+				# no Codex/package marker anywhere, a confirmed Node image
+				# can still exclude this unrelated process without its FDs.
+				for arg in "$@"; do
+					case "$arg" in *[cC][oO][dD][eE][xX]*|*/app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
+				done
+				printf 'unrelated-node\n'; exit 0 ;;
+			*/app-server-daemon/*) printf 'shared-node\n'; exit 0 ;;
+		esac
+		case "${1##*/}" in
+			[cC][oO][dD][eE][xX].[jJ][sS]) shift ;;
+			[cC][oO][dD][eE][xX]|[cC][oO][dD][eE][xX].[eE][xX][eE]) printf 'incomplete\n'; exit 0 ;;
+			# A known Node script need not have an extension. Its kernel
+			# runtime is verified below before excluding its descriptors.
+			*) printf 'unrelated-node\n'; exit 0 ;;
+		esac
+		;;
+	*) printf 'unconfirmed\n'; exit 0 ;;
+esac
+daemon_marker=0
+for arg in "$@"; do
+	case "$arg" in */app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
+done
+# Only command-position markers count; resume/exec positional tails are data.
+# Keep this small supported-prefix parser aligned with codexDaemonCommandKind.
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		app-server|--managed-daemon|--managed-daemon=*) daemon_marker=1; break ;;
+		--) break ;;
+		serve) shift; continue ;;
+		-c|--config|-m|--model|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--enable|--disable|--listen)
+			shift
+			if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
+			shift; continue ;;
+		--config=*|--model=*|--profile=*|--sandbox=*|--ask-for-approval=*|--cd=*|--image=*|--enable=*|--disable=*|--listen=*) shift; continue ;;
+		--yolo|--dangerously-bypass-approvals-and-sandbox|--full-auto|--no-alt-screen|--search|--oss) shift; continue ;;
+		-*)
+			shift
+			for arg in "$@"; do
+				case "$arg" in app-server|--managed-daemon|--managed-daemon=*) printf 'incomplete\n'; exit 0 ;; esac
+			done
+			break ;;
+		*) break ;;
+	esac
+done
+if [ "$daemon_marker" -eq 1 ]; then
+	# Preserve the existing incomplete result for flag-based daemons whose
+	# Node script follows options. Package launcher positions were handled above.
+	if [ "$daemon_flags" -eq 1 ]; then printf 'shared-%s\n' "$runtime_kind"; else printf 'incomplete\n'; fi
+else
+	printf 'ordinary-%s\n' "$runtime_kind"
+fi`
 	root := shellescape.Quote(strings.TrimRight(procRoot, "/"))
 	return fmt.Sprintf(
 		`command -v readlink >/dev/null 2>&1 || {
 	echo %q
 	exit 0
 }
+command -v xargs >/dev/null 2>&1 || {
+	echo %q
+	exit 0
+}
 proc_root=%s
+# An empty cmdline is not absence unless the kernel status proves a zombie.
+# Zombie descriptors cannot belong to a live writer. Missing or malformed
+# status remains incomplete, and this check never reads that process's FDs.
+confirmed_zombie() {
+	[ -r "$1/status" ] || return 1
+	seen_state=0
+	lines=0
+	while read -r key state description; do
+		lines=$((lines + 1))
+		[ "$lines" -le 128 ] || return 1
+		if [ "$key" = State: ]; then
+			[ "$seen_state" -eq 0 ] || return 1
+			[ "$state" = Z ] && [ "$description" = '(zombie)' ] || return 1
+			seen_state=1
+		fi
+	done < "$1/status"
+	[ "$seen_state" -eq 1 ]
+}
 saw_process=0
 incomplete=0
 for p in "$proc_root"/[0-9]*; do
@@ -3982,6 +4346,84 @@ for p in "$proc_root"/[0-9]*; do
 		incomplete=1
 		continue
 	fi
+	# Classify inside the container: a host PID classification cannot cover
+	# this scan. Missing/empty command evidence never admits that process's FDs.
+	if ! classification=$(xargs -0 sh -c %s sh 2>/dev/null < "$p/cmdline"); then
+		incomplete=1
+		continue
+	fi
+	case "$classification" in
+		empty)
+			if ! confirmed_zombie "$p"; then incomplete=1; fi
+			continue
+			;;
+		shared-native|shared-node|shared-package|unrelated-node)
+			# An argv exclusion still needs a confirmed kernel image. Never
+			# inspect these descriptors, even when executable evidence fails.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "$classification:$executable" in
+				shared-package:*/app-server-daemon/*) continue ;;
+				*:*/app-server-daemon/*) incomplete=1; continue ;;
+			esac
+			case "$classification:${executable##*/}" in
+				shared-native:[cC][oO][dD][eE][xX]|shared-native:[cC][oO][dD][eE][xX].[eE][xX][eE]) ;;
+				shared-node:[nN][oO][dD][eE]|shared-node:[nN][oO][dD][eE][jJ][sS]|unrelated-node:[nN][oO][dD][eE]|unrelated-node:[nN][oO][dD][eE][jJ][sS]) ;;
+				*) incomplete=1 ;;
+			esac
+			continue
+			;;
+		unconfirmed)
+			# An intact non-owner argv is not enough to prove absence. Use
+			# the kernel executable link only to exclude an unrelated process;
+			# it never authorizes reading that process's descriptors.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*/app-server-daemon/*|*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "${executable##*/}" in
+				''|*[cC][oO][dD][eE][xX]*|[nN][oO][dD][eE]|[nN][oO][dD][eE][jJ][sS]) incomplete=1 ;;
+			esac
+			continue
+			;;
+		ordinary-native|ordinary-node)
+			# argv[0] can be supplied by a different executable. Verify the
+			# native image, or Node runtime plus the intact recognized script,
+			# before reading any descriptor. A mismatch is uncertain, not absence.
+			if [ ! -L "$p/exe" ] || ! executable=$(readlink "$p/exe" 2>/dev/null); then
+				incomplete=1
+				continue
+			fi
+			case "$executable" in
+				*/app-server-daemon/*|*' (deleted)') incomplete=1; continue ;;
+				/*) ;;
+				*) incomplete=1; continue ;;
+			esac
+			case "$classification:${executable##*/}" in
+				ordinary-native:[cC][oO][dD][eE][xX]|ordinary-native:[cC][oO][dD][eE][xX].[eE][xX][eE]) ;;
+				ordinary-node:[nN][oO][dD][eE]|ordinary-node:[nN][oO][dD][eE][jJ][sS]) ;;
+				*) incomplete=1; continue ;;
+			esac
+			;;
+		*)
+			# Empty/unreadable input, an unsupported decoder, or multiple
+			# xargs batches cannot establish one complete argv classification.
+			incomplete=1
+			continue
+			;;
+	esac
 	d="$p/fd"
 	if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
 		incomplete=1
@@ -4010,7 +4452,9 @@ if [ "$incomplete" -ne 0 ]; then
 	echo %q
 fi`,
 		codexProbeMissingSentinel,
+		codexProbeIncompleteSentinel,
 		root,
+		shellescape.Quote(classify),
 		codexProbeIncompleteSentinel,
 	)
 }
@@ -4025,19 +4469,19 @@ func (i *Instance) queryCodexSessionFromDockerProcFD() (string, string, error) {
 	// hardcoded shell probe script (the sentinels are compile-time constants);
 	// no external input flows here.
 	out, err := exec.Command("docker", "exec", i.SandboxContainer, "sh", "-lc", script).Output()
-	if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
-		return sessionID, "", nil
-	}
+	// Partial stdout is not a completed ownership probe. A later scan or
+	// transport failure invalidates any earlier rollout path in that output.
 	if err != nil {
 		return "", "", fmt.Errorf("codex process probe: docker exec: %w", err)
-	}
-	if bytes.Contains(out, []byte(codexProbeMissingSentinel)) {
-		return "", "readlink", errors.New("codex process probe: readlink is unavailable")
 	}
 	if bytes.Contains(out, []byte(codexProbeIncompleteSentinel)) {
 		return "", "", errors.New("codex process probe: container fd scan is incomplete")
 	}
-	return "", "", nil
+	if bytes.Contains(out, []byte(codexProbeMissingSentinel)) {
+		return "", "readlink", errors.New("codex process probe: readlink is unavailable")
+	}
+	sessionID, probeErr := i.acceptedCodexSessionIDFromOutput(out)
+	return sessionID, "", probeErr
 }
 
 // procfdOpenVnodePaths is a test seam over procfd.OpenVnodePaths so the
@@ -4047,45 +4491,59 @@ var procfdOpenVnodePaths = procfd.OpenVnodePaths
 
 // queryCodexSessionFromHostNative probes candidate PIDs with the in-process
 // libproc FD scan (issue #1552: spawning lsof per PID on macOS walks every FD
-// and resolves every vnode path, and polling it stalled whole machines). A
-// non-nil error means the negative result is incomplete and requires fallback.
+// and resolves every vnode path, and polling it stalled whole machines). Any
+// failed scan makes the entire result incomplete and requires fallback, even
+// if a different process exposed an apparently valid rollout.
 func (i *Instance) queryCodexSessionFromHostNative(pids []int) (string, error) {
+	selection, probeErr := i.queryCodexSessionFromHostNativeObservation(pids)
+	return selection.result(probeErr)
+}
+
+// Keep observed IDs separate from authorization: an incomplete native scan
+// cannot bind a thread, but a later compatibility scan must not replace its ID.
+func (i *Instance) queryCodexSessionFromHostNativeObservation(pids []int) (codexProbeSelection, error) {
 	var probeErr error
+	var selection codexProbeSelection
 	for _, pid := range pids {
 		paths, err := procfdOpenVnodePaths(pid)
-		for _, path := range paths {
-			candidateID := extractCodexSessionIDFromPath(path)
-			if sessionID := i.filterCodexProcessProbeCandidate(candidateID); sessionID != "" {
-				return sessionID, nil
-			}
-		}
 		if err != nil {
 			if !errors.Is(err, procfd.ErrUnsupported) {
 				sessionLog.Debug("codex_procfd_probe_failed", slog.Int("pid", pid), slog.Any("error", err))
 			}
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex native probe pid %d: %w", pid, err))
 		}
+		// Partial paths cannot authorize a binding, but they can disprove it.
+		// Retain observed foreign-home or ambiguous evidence so a later lsof
+		// scan cannot erase it after the conflicting descriptor closes.
+		for _, path := range paths {
+			candidateID, candidateErr := i.acceptedCodexHostRollout(path)
+			probeErr = errors.Join(probeErr, candidateErr)
+			selection.observe(candidateID)
+		}
 	}
-	return "", probeErr
+	return selection, probeErr
+}
+
+// Synthetic tests replace only the per-PID operation; the production operation
+// retains its original fixed command, arguments and timeout.
+var codexLsofLookPath = exec.LookPath
+var codexLsofOutput = func(pid int) ([]byte, error) {
+	// -n -P disables reverse-DNS host and port-name resolution (issue #1581).
+	ctx, cancel := context.WithTimeout(context.Background(), codexLsofProbeTimeout)
+	defer cancel()
+	// #nosec G204 -- "lsof" is fixed; the dynamic argument is strconv.Itoa(int).
+	return exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid), "-F0n").Output()
 }
 
 func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, error) {
-	if _, err := exec.LookPath("lsof"); err != nil {
+	if _, err := codexLsofLookPath("lsof"); err != nil {
 		return "", "lsof", fmt.Errorf("codex process probe: find lsof: %w", err)
 	}
 
 	var probeErr error
+	var selection codexProbeSelection
 	for _, pid := range pids {
-		// -n -P disables reverse-DNS host and port-name resolution so a resolver
-		// that drops PTR queries cannot stall the probe (issue #1581); the
-		// context timeout bounds the call even if lsof hangs for any other reason.
-		ctx, cancel := context.WithTimeout(context.Background(), codexLsofProbeTimeout)
-		// #nosec G204 -- "lsof" is a fixed binary; only dynamic arg is strconv.Itoa(int).
-		out, err := exec.CommandContext(ctx, "lsof", "-n", "-P", "-p", strconv.Itoa(pid)).Output()
-		cancel()
-		if sessionID := i.extractAcceptedCodexSessionIDFromOutput(out); sessionID != "" {
-			return sessionID, "", nil
-		}
+		out, err := codexLsofOutput(pid)
 		if err != nil {
 			var execErr *exec.Error
 			if errors.As(err, &execErr) && execErr.Err == exec.ErrNotFound {
@@ -4095,9 +4553,12 @@ func (i *Instance) queryCodexSessionFromHostLsof(pids []int) (string, string, er
 			probeErr = errors.Join(probeErr, fmt.Errorf("codex process probe: lsof pid %d: %w", pid, err))
 			continue
 		}
+		sessionID, scanErr := i.acceptedCodexHostLsofOutput(out, pid)
+		probeErr = errors.Join(probeErr, scanErr)
+		selection.observe(sessionID)
 	}
-
-	return "", "", probeErr
+	sessionID, err := selection.result(probeErr)
+	return sessionID, "", err
 }
 
 // queryCodexSessionFromProcessFiles inspects live Codex processes and returns
@@ -4115,21 +4576,70 @@ func (i *Instance) queryCodexSessionFromProcessFiles() (string, string, error) {
 		sessionID, err := i.queryCodexSessionFromHostProcFD()
 		return sessionID, "", err
 	}
+	return i.queryCodexSessionFromHostNativeOrLsof()
+}
 
+func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, error) {
 	// Non-Linux (e.g. macOS): in-process libproc FD scan first, with lsof kept
 	// only as a compatibility fallback when the native probe cannot answer.
-	candidates, candidateErr := i.collectCodexProcessCandidates()
-	if sessionID, nativeErr := i.queryCodexSessionFromHostNative(candidates); sessionID != "" {
+	// As on Linux, the shared app-server daemon is not probed.
+	procs, candidateErr := codexPaneProcesses(i)
+	if candidateErr != nil {
+		return "", "", candidateErr
+	}
+	candidates := make([]int, 0, len(procs))
+	for _, p := range procs {
+		if !p.shared {
+			candidates = append(candidates, p.pid)
+		}
+	}
+	nativeSelection, nativeProbeErr := i.queryCodexSessionFromHostNativeObservation(candidates)
+	sessionID, nativeErr := nativeSelection.result(nativeProbeErr)
+	if nativeErr == nil {
 		return sessionID, "", nil
-	} else if nativeErr == nil && candidateErr == nil {
-		return "", "", nil
+	}
+	if errors.Is(nativeErr, errCodexProbeAmbiguous) || errors.Is(nativeErr, errCodexProbeForeignHome) || errors.Is(nativeErr, errCodexIdentityConflict) {
+		// A later compatibility scan cannot erase an observed ownership
+		// conflict merely because one descriptor closed between the scans.
+		return "", "", nativeErr
 	}
 
 	sessionID, missingDep, lsofErr := i.queryCodexSessionFromHostLsof(candidates)
-	if sessionID != "" {
-		return sessionID, "", nil
+	if lsofErr != nil {
+		return "", missingDep, errors.Join(nativeErr, lsofErr)
 	}
-	return "", missingDep, errors.Join(candidateErr, lsofErr)
+	if sessionID != "" && nativeSelection.id != "" && sessionID != nativeSelection.id {
+		return "", "", errors.Join(nativeErr, errCodexProbeAmbiguous)
+	}
+	// Only wholly unsupported native observation can be replaced by empty
+	// compatibility evidence. A partial observation must not unlock disk recovery.
+	if sessionID == "" && (nativeSelection.id != "" || !codexNativeUnsupportedOnly(nativeErr)) {
+		return "", "", nativeErr
+	}
+	return sessionID, "", nil
+}
+
+func codexNativeUnsupportedOnly(err error) bool {
+	if err == procfd.ErrUnsupported {
+		return true
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := wrapped.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !codexNativeUnsupportedOnly(cause) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return codexNativeUnsupportedOnly(wrapped.Unwrap())
+	default:
+		return false
+	}
 }
 
 // ConsumeCodexRestartWarning returns and clears any pending Codex restart warning.
@@ -4167,8 +4677,23 @@ func (i *Instance) updateCodexSession(excludeIDs map[string]bool, forceProbe boo
 	return i.updateCodexSessionForPass(excludeIDs, forceProbe, nil, false)
 }
 
+// Host process absence says nothing about a sandbox's container. An empty
+// container FD result is also not proof that its Codex process is absent.
+func (i *Instance) codexEnvironmentHintCanBind() bool {
+	if i.IsSandboxed() {
+		return false
+	}
+	pids, err := codexPaneProcessPIDs(i)
+	return err == nil && len(pids) == 0
+}
+
 // statusLocked is true only when called from updateStatus with i.mu held.
 func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forceProbe bool, pass *StatusUpdatePass, statusLocked bool) string {
+	if !statusLocked {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		statusLocked = true
+	}
 	if !IsCodexCompatible(i.Tool) {
 		return ""
 	}
@@ -4182,18 +4707,24 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 			_ = i.tmuxSession.SetEnvironment("CODEX_SESSION_ID", id)
 		}
 		return ""
+	} else if errors.Is(err, errCodexIdentityConflict) {
+		// A later narrower process scan or stale environment must not erase
+		// the confirmed conflict or publish a different binding.
+		return ""
 	}
 	envSessionID := ""
 
-	// 1. Try to read from tmux environment first (authoritative if set)
+	// 1. Retain the tmux value as a hint unless independent process discovery
+	// proves the pane cold. A live or incompletely observed pane cannot publish
+	// an environment candidate after its own identity resolver refused it.
 	if i.tmuxSession != nil {
 		if sessionID, err := i.tmuxSession.GetEnvironment("CODEX_SESSION_ID"); err == nil && sessionID != "" && !i.shouldRejectCodexSubagentRebind(sessionID) {
 			envSessionID = sessionID
-			if i.CodexSessionID != sessionID {
+			if i.codexEnvironmentHintCanBind() {
 				i.CodexSessionID = sessionID
+				i.CodexDetectedAt = time.Now()
+				i.recordCodexOwnership(sessionID)
 			}
-			i.CodexDetectedAt = time.Now()
-			i.recordCodexOwnership(i.CodexSessionID)
 		}
 	}
 
@@ -4202,7 +4733,7 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	if i.shouldRunCodexProcessProbe(forceProbe) {
 		sessionID, missingDep, probeErr := i.queryCodexSessionFromProcessFiles()
 		sessionID = i.filterCodexProcessProbeCandidate(sessionID)
-		if sessionID != "" {
+		if probeErr == nil && sessionID != "" {
 			changed := sessionID != i.CodexSessionID
 			if changed {
 				sessionLog.Debug(
@@ -4237,13 +4768,22 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	if i.CodexSessionID != "" {
 		return missingProbeDep
 	}
+	// The scan below walks this controller's Codex home, which never holds a
+	// sandboxed Codex's rollouts: only the container probe above can bind one.
+	if i.IsSandboxed() {
+		return missingProbeDep
+	}
 
 	// Only allow unscoped fallback when we don't have a known session ID yet.
 	allowUnscoped := envSessionID == "" && i.CodexSessionID == "" && i.CodexStartedAt > 0
 	if !i.shouldScanCodexSession(allowUnscoped) {
 		return missingProbeDep
 	}
-	if threadID, live := i.liveCodexBootstrapEvidence(); live {
+	bootstrap := i.liveCodexBootstrapEvidence
+	if statusLocked {
+		bootstrap = i.liveCodexBootstrapEvidenceLocked
+	}
+	if threadID, live := bootstrap(); live {
 		if threadID != "" {
 			i.CodexSessionID = threadID
 			i.CodexDetectedAt = time.Now()
@@ -8395,15 +8935,124 @@ func (i *Instance) LatestCodexTurnGeneration() (string, error) {
 // peers, this refuses the read with the same collision semantics #1352 gave
 // `session output --stream` (GetJSONLPathChecked: live peers sharing both the
 // session id and the transcript dir), instead of silently returning another
-// session's output. Non-Claude tools and the no-collision case delegate to
-// GetLastResponseBestEffort unchanged.
+// session's output. Recovery also excludes a different transcript already
+// assigned to a peer before reading it or changing this instance's binding.
 func (i *Instance) GetLastResponseBestEffortChecked(peers []*Instance) (*ResponseOutput, error) {
 	if IsClaudeCompatible(i.Tool) {
 		if _, err := i.GetJSONLPathChecked(peers); err != nil {
 			return nil, fmt.Errorf("refusing to read a colliding transcript: %w", err)
 		}
 	}
-	return i.GetLastResponseBestEffort()
+	return i.getLastResponseBestEffort(peers)
+}
+
+// claudeResponseCandidateBelongsToPeer rejects a recovery candidate, not an
+// already-bound response. A stopped peer's transcript is still that peer's
+// history; mtime alone does not make it this instance's rollover. Existing
+// exact-ID reads retain GetJSONLPathChecked's live-only collision semantics.
+func (i *Instance) claudeResponseCandidateBelongsToPeer(candidate string, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == "" || candidate == i.ClaudeSessionID {
+		return false
+	}
+	// A peer whose project moved may resolve this very file through the UUID
+	// fallback. Distinct expected project directories do not prove distinct
+	// transcripts; compare the candidate with the peer's actual resolved file.
+	path := filepath.Join(i.claudeTranscriptDir(), candidate+".jsonl")
+	return i.claudeResponsePathBelongsToPeer(candidate, path, peers)
+}
+
+// Own-pane recovery uses resolveClaudeTranscriptPath, whose UUID fallback can
+// resolve outside the target's project. Compare the actual file selected by
+// that resolver, not only the expected project directory, before reading it.
+func (i *Instance) claudeResponsePathBelongsToPeer(candidate, path string, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == i.ClaudeSessionID || path == "" {
+		return false
+	}
+	info, _ := os.Stat(path)
+	return i.claudeResponseFileBelongsToPeer(candidate, path, info, peers)
+}
+
+func (i *Instance) claudeResponseFileBelongsToPeer(candidate, path string, info os.FileInfo, peers []*Instance) bool {
+	if len(peers) == 0 || candidate == i.ClaudeSessionID || path == "" {
+		return false
+	}
+	configDir := GetClaudeConfigDir()
+	for _, peer := range peers {
+		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) ||
+			!IsClaudeCompatible(peer.Tool) || !peer.TranscriptIsResolvableLocally() || peer.ClaudeSessionID == "" {
+			continue
+		}
+		// A different transcript name can be a hard link or symlink to the
+		// peer's file. Compare each peer's own resolved identity before read.
+		peerPath := resolveClaudeTranscriptPath(configDir, peer.ProjectPath, peer.ClaudeSessionID)
+		if peerPath == "" {
+			continue
+		}
+		if peerPath == path {
+			return true
+		}
+		if peerInfo, err := os.Stat(peerPath); err == nil && info != nil && os.SameFile(info, peerInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+// The candidate is opened once; the peer check and content read use its
+// captured identity. A retargeted name cannot substitute a peer transcript.
+var claudeRecoveryOpen = os.Open
+
+func (i *Instance) readClaudeRecoveryCandidate(candidate, path string, peers []*Instance) ([]byte, error) {
+	file, err := claudeRecoveryOpen(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("Claude recovery candidate is not a regular file")
+	}
+	if i.claudeResponseFileBelongsToPeer(candidate, path, info, peers) {
+		return nil, errors.New("Claude recovery candidate belongs to a peer")
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("Claude recovery candidate changed during observation")
+	}
+	return data, nil
+}
+
+// recoverClaudeResponseFromOwnPane checks the proposed identity before either
+// recording its weak vouch or opening its transcript. Kept separate from the
+// tmux read so the identity boundary can be tested without a live process.
+func (i *Instance) recoverClaudeResponseFromOwnPane(sessionID string, peers []*Instance) *ResponseOutput {
+	if sessionID == "" || i.claudeResponseCandidateBelongsToPeer(sessionID, peers) {
+		return nil
+	}
+	path := ""
+	if i.TranscriptIsResolvableLocally() {
+		path = resolveClaudeTranscriptPath(GetClaudeConfigDir(), i.ProjectPath, sessionID)
+	}
+	if i.claudeResponsePathBelongsToPeer(sessionID, path, peers) {
+		return nil
+	}
+	var recovered *ResponseOutput
+	if path != "" {
+		data, err := i.readClaudeRecoveryCandidate(sessionID, path, peers)
+		if err != nil {
+			return nil
+		}
+		recovered, _ = parseClaudeLastAssistantMessage(data, filepath.Base(path))
+	}
+	i.ClaudeSessionID = sessionID
+	// #1815: own pane env — weak vouch.
+	i.noteClaudeSessionIDFromOwnPane()
+	i.ClaudeDetectedAt = time.Now()
+	return recovered
 }
 
 // GetLastResponseBestEffort returns the last assistant response with fallback logic
@@ -8425,6 +9074,10 @@ func (i *Instance) GetLastResponseBestEffortChecked(peers []*Instance) (*Respons
 // 4. Fallback to terminal parsing.
 // 5. If still unavailable, return an empty response (no error).
 func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
+	return i.getLastResponseBestEffort(nil)
+}
+
+func (i *Instance) getLastResponseBestEffort(peers []*Instance) (*ResponseOutput, error) {
 	if IsCodexCompatible(i.Tool) {
 		// Prefer the exact rollout response, avoiding a tmux subprocess on the
 		// normal local path. On failure, retain the historical terminal fallback.
@@ -8440,14 +9093,8 @@ func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
 	// Claude-specific recovery path
 	if IsClaudeCompatible(i.Tool) {
 		// Refresh from tmux env (fast path)
-		if sessionID := i.GetSessionIDFromTmux(); sessionID != "" {
-			i.ClaudeSessionID = sessionID
-			// #1815: own pane env — weak vouch.
-			i.noteClaudeSessionIDFromOwnPane()
-			i.ClaudeDetectedAt = time.Now()
-			if recovered, recoverErr := i.getClaudeLastResponse(); recoverErr == nil {
-				return recovered, nil
-			}
+		if recovered := i.recoverClaudeResponseFromOwnPane(i.GetSessionIDFromTmux(), peers); recovered != nil {
+			return recovered, nil
 		}
 
 		// Disk scan: the tmux env var is fixed at launch, so after a /clear or
@@ -8476,7 +9123,7 @@ func (i *Instance) GetLastResponseBestEffort() (*ResponseOutput, error) {
 		// alone is sufficient and rollover recovery must not be blocked by
 		// the bound id's own file having not appeared yet.
 		if !i.LastStartedAt.IsZero() || i.GetJSONLPath() != "" {
-			if id, recovered := i.findLatestClaudeTranscriptOnDisk(); recovered != nil {
+			if id, recovered := i.findLatestClaudeTranscriptOnDiskChecked(peers); recovered != nil {
 				// #1815: this is an mtime-based disk scan — the same evidence
 				// class as the restart discovery prelude, and in a shared working
 				// directory the newest transcript can belong to another session.
@@ -8912,7 +9559,10 @@ func (i *Instance) getClaudeLastResponse() (*ResponseOutput, error) {
 	if sessionFile == "" {
 		return nil, fmt.Errorf("session file not found for claude_session_id %s", i.ClaudeSessionID)
 	}
+	return readClaudeLastResponseAtPath(sessionFile)
+}
 
+func readClaudeLastResponseAtPath(sessionFile string) (*ResponseOutput, error) {
 	// Read and parse the JSONL file
 	data, err := os.ReadFile(sessionFile)
 	if err != nil {
@@ -8944,6 +9594,14 @@ func (i *Instance) getClaudeLastResponse() (*ResponseOutput, error) {
 // early once ClaudeSessionID is non-empty). Hence the same unconditional gate the
 // other two doors have.
 func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) {
+	return i.findLatestClaudeTranscriptOnDiskChecked(nil)
+}
+
+// claudeRecoveryReadDir is a test seam at the captured project-directory
+// boundary. Production retains the same directory read and error semantics.
+var claudeRecoveryReadDir = os.ReadDir
+
+func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (string, *ResponseOutput) {
 	if !i.TranscriptIsResolvableLocally() {
 		return "", nil
 	}
@@ -8956,7 +9614,7 @@ func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) 
 	}
 	projectDir := filepath.Join(configDir, "projects", ConvertToClaudeDirName(resolvedPath))
 
-	entries, err := os.ReadDir(projectDir)
+	entries, err := claudeRecoveryReadDir(projectDir)
 	if err != nil {
 		return "", nil
 	}
@@ -9001,7 +9659,14 @@ func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) 
 		if !i.LastStartedAt.IsZero() && c.mod.Before(i.LastStartedAt) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(projectDir, c.id+".jsonl"))
+		// The caller checked the original binding before recovery. A later
+		// candidate needs its own check: same-project mtimes (including the
+		// whole-second persisted start boundary) are not session ownership.
+		candidatePath := filepath.Join(projectDir, c.id+".jsonl")
+		if i.claudeResponsePathBelongsToPeer(c.id, candidatePath, peers) {
+			continue
+		}
+		data, err := i.readClaudeRecoveryCandidate(c.id, candidatePath, peers)
 		if err != nil {
 			continue
 		}

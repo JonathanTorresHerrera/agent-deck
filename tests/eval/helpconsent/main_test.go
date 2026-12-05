@@ -10,7 +10,5 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	code := m.Run()
-	harness.RemoveBuildArtifacts()
-	os.Exit(code)
+	os.Exit(harness.RunPreparedTests(m.Run))
 }
