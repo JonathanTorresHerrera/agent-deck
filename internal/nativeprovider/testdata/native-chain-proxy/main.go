@@ -45,15 +45,21 @@ type readiness struct {
 }
 
 func readMetadata(name string, value any) error {
+	return readMetadataAt(directory, name, value, (*os.File).Close)
+}
+
+// The fixed production wrapper supplies the directory and close operation.
+// Tests use owned files and inject close failures without touching /interop.
+func readMetadataAt(root, name string, value any, closeFile func(*os.File) error) error {
 	if name != "admission.json" && name != "readiness.json" {
 		return closed
 	}
-	fd, err := syscall.Open(filepath.Join(directory, name), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := syscall.Open(filepath.Join(root, name), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return closed
 	}
 	file := os.NewFile(uintptr(fd), name)
-	defer file.Close()
+	defer closeFile(file)
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 8192 {
 		return closed
@@ -91,6 +97,10 @@ func identity(path string) (native.FileIdentity, error) {
 }
 
 func publish(name string, value any) error {
+	return publishAt(directory, name, value, (*os.File).Close)
+}
+
+func publishAt(root, name string, value any, closeFile func(*os.File) error) error {
 	if name != "proxy-ready.json" && name != "proxy-result.json" {
 		return closed
 	}
@@ -98,8 +108,8 @@ func publish(name string, value any) error {
 	if err != nil || len(data) > 8192 {
 		return closed
 	}
-	final := filepath.Join(directory, name)
-	pending := filepath.Join(directory, "."+name+".pending")
+	final := filepath.Join(root, name)
+	pending := filepath.Join(root, "."+name+".pending")
 	fd, err := syscall.Open(pending, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return closed
@@ -107,18 +117,18 @@ func publish(name string, value any) error {
 	file := os.NewFile(uintptr(fd), name)
 	n, written := file.Write(data)
 	synced := file.Sync()
-	ended := file.Close()
+	ended := closeFile(file)
 	if written != nil || n != len(data) || synced != nil || ended != nil {
 		return closed
 	}
 	if os.Link(pending, final) != nil {
 		return closed
 	}
-	dir, err := os.Open(directory)
+	dir, err := os.Open(root)
 	if err != nil {
 		return closed
 	}
-	defer dir.Close()
+	defer closeFile(dir)
 	if dir.Sync() != nil {
 		return closed
 	}

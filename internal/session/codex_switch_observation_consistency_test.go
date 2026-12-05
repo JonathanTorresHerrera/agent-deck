@@ -187,7 +187,7 @@ func TestCodexPartialOwnPaths(t *testing.T) {
 }
 
 func TestCodexFirstLockSnapshot(t *testing.T) {
-	for _, mode := range []string{"rollout_foreign_lock", "no_rollout_foreign_lock", "rollout_matching_lock", "no_rollout_matching_lock", "rollout_no_lock", "rollout_exec_lock"} {
+	for _, mode := range []string{"rollout_foreign_lock", "no_rollout_foreign_lock", "rollout_matching_lock", "no_rollout_matching_lock", "rollout_no_lock", "rollout_exec_lock", "rollout_other_lock", "rollout_subagent_lock"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
 			cached, current, other := uniqueSID(t), uniqueSID(t), uniqueSID(t)
@@ -202,8 +202,14 @@ func TestCodexFirstLockSnapshot(t *testing.T) {
 			if strings.HasSuffix(mode, "foreign_lock") || mode == "rollout_exec_lock" {
 				lockHome, lockID = filepath.Join(filepath.Dir(f.home), "foreign-lock-home"), other
 			}
+			if mode == "rollout_other_lock" || mode == "rollout_subagent_lock" {
+				lockID = other
+			}
 			before := map[string][]byte{}
 			preserved := []string{cachedPath, currentPath}
+			if mode == "rollout_subagent_lock" {
+				preserved = append(preserved, f.subagentRollout(t, other, current))
+			}
 			if mode == "rollout_exec_lock" {
 				preserved = append(preserved, writeRolloutSource(t, lockHome, other, f.inst.ProjectPath, "", `"exec"`, "", time.Now().Add(-48*time.Hour)))
 			}
@@ -228,7 +234,7 @@ func TestCodexFirstLockSnapshot(t *testing.T) {
 			}
 			err := reconcileCodexSwitchBinding(f.inst, storage)
 			want := current
-			if strings.HasSuffix(mode, "foreign_lock") {
+			if strings.HasSuffix(mode, "foreign_lock") || mode == "rollout_other_lock" {
 				require.ErrorIs(t, err, errCodexIdentityConflict)
 				require.Equal(t, 1, reads, "do not replace the conflicting first lock snapshot")
 				want = cached

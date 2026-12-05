@@ -6,11 +6,112 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
 )
+
+func TestChainMetadataCloseFailure(t *testing.T) {
+	for _, kind := range []string{"success", "invalid", "close_error", "invalid_and_close_error"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			body := []byte(`{"protocol":"synthetic"}`)
+			if kind == "invalid" || kind == "invalid_and_close_error" {
+				body = []byte(`{"unknown":true}`)
+			}
+			path := filepath.Join(root, "admission.json")
+			if os.WriteFile(path, body, 0600) != nil {
+				t.Fatal("metadata fixture")
+			}
+			closes := 0
+			var held *os.File
+			var value admission
+			err := readMetadataAt(root, "admission.json", &value, func(file *os.File) error {
+				closes++
+				held = file
+				if err := file.Close(); err != nil {
+					t.Fatal("real metadata close")
+				}
+				if kind == "close_error" || kind == "invalid_and_close_error" {
+					return errors.New("synthetic close error")
+				}
+				return nil
+			})
+			if closes != 1 || held == nil {
+				t.Fatal("metadata descriptor was not closed exactly once")
+			}
+			if _, err := held.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatal("metadata descriptor remained open")
+			}
+			if (err == nil) != (kind == "success") {
+				t.Fatal("metadata acceptance ignored decode or close failure")
+			}
+			if kind == "success" && value.Protocol != "synthetic" {
+				t.Fatal("successful metadata decode changed")
+			}
+		})
+	}
+}
+
+func TestChainPublicationCloseFailure(t *testing.T) {
+	for _, kind := range []string{"success", "file_close_error", "directory_close_error"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			name := "proxy-result.json"
+			pending := filepath.Join(root, "."+name+".pending")
+			fileCloses, directoryCloses := 0, 0
+			err := publishAt(root, name, map[string]any{"passed": true}, func(file *os.File) error {
+				info, err := file.Stat()
+				if err != nil {
+					t.Fatal("close fixture descriptor")
+				}
+				if info.IsDir() {
+					directoryCloses++
+					if _, err := os.Stat(pending); err != nil {
+						t.Error("pending fence removed before directory close settled")
+					}
+				} else {
+					fileCloses++
+				}
+				if err := file.Close(); err != nil {
+					t.Fatal("real publication close")
+				}
+				if (info.IsDir() && kind == "directory_close_error") || (!info.IsDir() && kind == "file_close_error") {
+					return errors.New("synthetic publication close error")
+				}
+				return nil
+			})
+			wantDirectoryCloses := 1
+			if kind == "file_close_error" {
+				wantDirectoryCloses = 0
+			}
+			if fileCloses != 1 || directoryCloses != wantDirectoryCloses || (err == nil) != (kind == "success") {
+				t.Fatal("publication ignored a close failure or retried cleanup")
+			}
+			_, pendingErr := os.Lstat(pending)
+			if kind == "success" {
+				if !errors.Is(pendingErr, os.ErrNotExist) {
+					t.Fatal("successful publication retained pending")
+				}
+				body, err := os.ReadFile(filepath.Join(root, name))
+				info, statErr := os.Stat(filepath.Join(root, name))
+				if err != nil || statErr != nil || string(body) != `{"passed":true}` || info.Mode().Perm() != 0600 {
+					t.Fatal("settled publication did not persist exact private bytes")
+				}
+			} else if pendingErr != nil {
+				t.Fatal("failed publication removed its pending fence")
+			}
+			if kind == "file_close_error" {
+				if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("failed file close published a final record")
+				}
+			}
+		})
+	}
+}
 
 func TestChainClosesBeforePublication(t *testing.T) {
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: t.TempDir() + "/proxy.sock", Net: "unix"})

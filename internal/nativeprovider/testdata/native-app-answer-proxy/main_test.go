@@ -780,6 +780,78 @@ func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
 func TestPublishedRecordsAreExclusiveAndSettled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := privateStoreRoot(t)
+		store, err := openStore(root)
+		if err != nil {
+			t.Fatal("mode failure store fixture")
+		}
+		defer store.close(nil)
+		chmods, closes := 0, 0
+		var held *os.File
+		ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync,
+			chmod: func(file *os.File, mode os.FileMode) error {
+				chmods++
+				held = file
+				if mode != 0600 {
+					t.Fatal("publisher requested a non-private mode")
+				}
+				return unix.EIO
+			},
+			close: func(file *os.File) error { closes++; return file.Close() },
+		}
+		if store.publishWith("app-proxy-ready.json", map[string]any{"accepted": false}, time.Now().Add(time.Second), ops) == nil || chmods != 1 || closes != 1 || held == nil {
+			t.Fatal("mode failure did not refuse and close the owned descriptor")
+		}
+		if _, err := held.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatal("mode failure retained the created descriptor")
+		}
+		if _, err := os.Lstat(filepath.Join(root, "app-proxy-ready.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("mode failure published readiness")
+		}
+		pending, err := os.ReadFile(filepath.Join(root, ".app-proxy-ready.json.pending"))
+		if err != nil || len(pending) != 0 {
+			t.Fatal("mode failure wrote a provisional record")
+		}
+	})
+	// The publisher owns the newly created descriptor, so a restrictive umask
+	// must not prevent it from establishing the exact private record mode.
+	// No test in this package runs in parallel; restore the process mask before
+	// checking outcomes or reopening the committed record.
+	synctest.Test(t, func(t *testing.T) {
+		for _, mask := range []int{0077, 0200, 0400, 0600} {
+			root := privateStoreRoot(t)
+			store, err := openStore(root)
+			if err != nil {
+				t.Fatal("umask store fixture")
+			}
+			value := map[string]any{"protocol": "umask-control", "accepted": false}
+			err = func() error {
+				previous := unix.Umask(mask)
+				defer unix.Umask(previous)
+				return store.publish("app-proxy-ready.json", value, time.Now().Add(time.Second))
+			}()
+			store.close(nil)
+			if err != nil {
+				t.Fatalf("private publication refused under umask %04o", mask)
+			}
+			reopened, err := openStore(root)
+			if err != nil {
+				t.Fatal("reopen umask publication")
+			}
+			raw, readErr := reopened.read("app-proxy-ready.json")
+			var actual unix.Stat_t
+			statErr := statAt(reopened.fd, "app-proxy-ready.json", &actual, atSymlinkNoFollow)
+			reopened.close(nil)
+			want, _ := json.Marshal(value)
+			if readErr != nil || statErr != nil || !bytes.Equal(raw, want) || actual.Mode&07777 != 0600 || actual.Nlink != 1 {
+				t.Fatal("private publication did not survive reopen with exact bytes and mode")
+			}
+			if _, err := os.Lstat(filepath.Join(root, ".app-proxy-ready.json.pending")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("successful umask publication retained its pending marker")
+			}
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		root := privateStoreRoot(t)
 		if os.Chmod(root, 0700) != nil {
 			t.Fatal("root")
 		}

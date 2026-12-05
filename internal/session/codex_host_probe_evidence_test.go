@@ -3,10 +3,152 @@ package session
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestCodexHostExtensionlessNodeLauncherRemainsIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		owner   bool
+		wantErr bool
+	}{
+		{"extensionless", []string{"node", "/opt/bin/codex", "resume", "A"}, false, true},
+		{"extensionless_exe", []string{"nodejs", "/opt/bin/Codex.exe", "resume", "A"}, false, true},
+		{"extensionless_source_maps", []string{"node", "--enable-source-maps", "/opt/bin/codex", "resume", "A"}, false, true},
+		{"supported_script", []string{"node", "/opt/bin/codex.js", "resume", "A"}, true, false},
+		{"supported_spaced_script", []string{"node", "/opt/Agent Tools/codex.js", "resume", "A"}, true, false},
+		{"unrelated_script", []string{"node", "/opt/worker", "resume", "A"}, false, false},
+		{"unrelated_script_data", []string{"node", "/opt/worker", "codex", "resume", "A"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessProcKind([]byte(strings.Join(tc.argv, "\x00")+"\x00"), func() (string, error) {
+				return "/usr/bin/node", nil
+			})
+			require.Equal(t, tc.owner, codex)
+			require.False(t, shared)
+			require.Equal(t, tc.wantErr, err != nil, "unsupported Codex launchers cannot prove a cold pane")
+		})
+	}
+}
+
+func TestCodexPSExecutableBoundaryRetainsUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm, args string
+		owner, shared   bool
+		wantErr         bool
+	}{
+		{"basename_spaced_daemon", "codex", "/opt/Agent Tools/codex app-server --listen unix://", false, false, true},
+		{"absolute_comm_spaced_daemon", "/opt/bin/codex", "/opt/Agent Tools/codex app-server --listen unix://", false, false, true},
+		{"codex_named_fragment", "codex", "/opt/Agent codex app-server", false, false, true},
+		{"first_fragment_named_codex", "codex", "/opt/codex Tools/codex app-server", false, false, true},
+		{"absolute_comm_first_fragment_named_codex", "/opt/bin/codex", "/opt/codex Tools/codex app-server", false, false, true},
+		{"relative_spaced_path", "codex", "codex Tools/codex app-server", false, false, true},
+		{"partial_comm_prefix", "/opt/bin/codex", "/opt/bin/codex-reader app-server", false, false, true},
+		{"spaced_ordinary_unknown_boundary", "codex", "/opt/Agent Tools/codex resume", false, false, true},
+		{"complete_spaced_executable", "/opt/Agent Tools/codex", "/opt/Agent Tools/codex resume", true, false, false},
+		{"basename_single_token_owner", "codex", "/usr/bin/codex resume A", true, false, false},
+		{"absolute_comm_single_token_owner", "/opt/bin/codex", "/usr/bin/codex resume A", true, false, false},
+		{"basename_single_token_daemon", "codex", "/usr/bin/codex app-server", false, false, true},
+		{"absolute_comm_single_token_daemon", "/opt/bin/codex", "/usr/bin/codex app-server", false, false, true},
+		{"package_executable_argv_alias", "/srv/app-server-daemon/bin/server", "worker --listen unix://", true, true, false},
+		{"unrelated_script_data", "/usr/bin/less", "/usr/bin/less /opt/Agent Tools/codex app-server", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+				return []byte(tc.comm), nil
+			})
+			require.Equal(t, tc.owner, codex)
+			require.Equal(t, tc.shared, shared)
+			require.Equal(t, tc.wantErr, err != nil)
+			argv, argvErr := CodexArgvFromPS(tc.comm, tc.args)
+			if tc.wantErr {
+				require.ErrorIs(t, argvErr, ErrCodexPSArgvUncertain, "notification routing must retain probe uncertainty")
+				require.Nil(t, argv)
+			} else {
+				require.NoError(t, argvErr)
+			}
+			if strings.Contains(tc.name, "single_token_daemon") {
+				// Keep daemon-command recognition, while refusing the existing
+				// ps ambiguity between a command and one spaced prompt argument.
+				require.True(t, IsCodexAppServerArgv(ArgvFromPS(tc.comm, tc.args)))
+				require.EqualError(t, err, "codex process probe: incomplete ps launcher arguments")
+			}
+		})
+	}
+}
+
+func TestCodexHostUncertainLauncherPreservesBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		classify func() (bool, bool, error)
+	}{
+		{"extensionless_node", func() (bool, bool, error) {
+			return codexProcessProcKind([]byte("node\x00/opt/bin/codex\x00resume\x00A\x00"), func() (string, error) {
+				return "/usr/bin/node", nil
+			})
+		}},
+		{"spaced_ps_executable", func() (bool, bool, error) {
+			return codexProcessPSProbe("/opt/Agent Tools/codex app-server", func() ([]byte, error) {
+				return []byte("codex"), nil
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			id := uniqueSID(t)
+			rollout := f.rollout(t, id)
+			f.inst.CodexSessionID = id
+			beforeHome := f.inst.runtimeCodexHome
+			before, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			beforeInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			stubCodexPaneProcesses(t, nil, nil)
+			oldExists := codexPaneExists
+			t.Cleanup(func() { codexPaneExists = oldExists })
+			codexPaneExists = func(*Instance) bool { return true }
+			probe := func() ([]codexPaneProcess, error) {
+				codex, shared, err := tc.classify()
+				if !codex {
+					return nil, err
+				}
+				return []codexPaneProcess{{pid: 101, shared: shared}}, err
+			}
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) { return probe() }
+			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				procs, err := probe()
+				var pids []int
+				for _, proc := range procs {
+					pids = append(pids, proc.pid)
+				}
+				return pids, err
+			}
+			fileReads := 0
+			codexProcessOpenFiles = func(int) ([]string, error) {
+				fileReads++
+				return []string{rollout, f.lock(id)}, nil
+			}
+			got, err := resolveCurrentCodexIdentity(f.inst, nil)
+			require.Error(t, err)
+			require.Empty(t, got)
+			require.Empty(t, f.inst.LiveCodexThreadID())
+			require.True(t, codexPaneMayRunCodex(f.inst), "uncertainty must not certify the pane is cold")
+			require.Zero(t, fileReads, "unsupported launcher evidence must not admit descriptors")
+			require.Equal(t, id, f.inst.CodexSessionID)
+			require.Equal(t, beforeHome, f.inst.runtimeCodexHome)
+			after, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			afterInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.True(t, os.SameFile(beforeInfo, afterInfo))
+		})
+	}
+}
 
 // CI-only source regressions. These tests use synthetic process observations,
 // never a real pane, process scan or process lifecycle. Keep them serial: the

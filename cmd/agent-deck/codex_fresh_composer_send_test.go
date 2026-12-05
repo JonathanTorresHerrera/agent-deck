@@ -154,6 +154,46 @@ func TestCodexArrivalLoopTakesTurnAdvanceAsSubmission(t *testing.T) {
 // copied into each test's owned bin/codex, retaining its real executable identity.
 var codexFixtureBinary []byte
 
+func TestPrebuiltCLIRunsWithoutNativeFixtureToolchain(t *testing.T) {
+	const childKey = "AGENTDECK_NATIVE_FIXTURE_CONTROL"
+	if mode := os.Getenv(childKey); mode != "" {
+		if mode == "required" {
+			root := t.TempDir()
+			codexFixtureCommand(t, filepath.Join(root, "codex"), filepath.Join(root, "lock"), filepath.Join(root, "pid"), "")
+			t.Fatal("missing native fixture was admitted")
+		}
+		if mode != "unrelated" {
+			t.Fatal("invalid controlled child mode")
+		}
+		fmt.Println("prebuilt CLI unrelated case reached")
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"unrelated", "required"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			child := exec.CommandContext(ctx, self, "-test.run=^TestPrebuiltCLIRunsWithoutNativeFixtureToolchain$", "-test.v")
+			child.WaitDelay = time.Second
+			child.Env = append(os.Environ(), childKey+"="+mode, "PATH="+t.TempDir(), "AGENTDECK_TEST_CLI_BIN="+channelsCLIBinary(t))
+			output, runErr := child.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatal("controlled child exceeded its deadline")
+			}
+			if mode == "unrelated" {
+				if runErr != nil || !strings.Contains(string(output), "prebuilt CLI unrelated case reached") {
+					t.Fatalf("unrelated prebuilt CLI test was blocked by native fixture preparation: %v\n%s", runErr, output)
+				}
+			} else if runErr == nil || !strings.Contains(string(output), "native Codex fixture was not prepared") {
+				t.Fatalf("native ownership test did not refuse its missing fixture: %v\n%s", runErr, output)
+			}
+		})
+	}
+}
+
 func prepareCodexFixtureBinary() (err error) {
 	dir, err := os.MkdirTemp("", "agent-deck-codex-fixture-*")
 	if err != nil {

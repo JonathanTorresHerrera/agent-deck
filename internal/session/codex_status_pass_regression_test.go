@@ -277,3 +277,66 @@ func TestStatusPassKnownEnvironmentRotation(t *testing.T) {
 	}
 	t.Fatalf("rotation not discovered within existing 30s cache plus metadata cadence: %q", inst.CodexSessionID)
 }
+
+func TestStatusPassUnboundEnvironmentHintNeedsCompleteProcessProbe(t *testing.T) {
+	for _, incomplete := range []bool{true, false} {
+		name := "complete_empty"
+		if incomplete {
+			name = "incomplete"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, log := statusPassFixture(t, 2)
+			inst := passInstance(0, "")
+			id := uniqueSID(t)
+			if err := os.WriteFile(filepath.Join(dir, "rotation"), []byte("CODEX_SESSION_ID="+id+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			previous := codexPaneProcessPIDs
+			t.Cleanup(func() { codexPaneProcessPIDs = previous })
+			probeCalls := 0
+			codexPaneProcessPIDs = func(got *Instance) ([]int, error) {
+				if got != inst {
+					t.Fatal("process evidence was requested for a different instance")
+				}
+				probeCalls++
+				if incomplete {
+					return nil, fmt.Errorf("synthetic incomplete executable identity")
+				}
+				return nil, nil
+			}
+			var pass StatusUpdatePass
+			if err := pass.UpdateStatus(inst); err != nil {
+				t.Fatal(err)
+			}
+			if probeCalls == 0 || inst.GetStatusThreadSafe() != StatusRunning {
+				t.Fatal("status must check process evidence and retain the live status path")
+			}
+			want := id
+			if incomplete {
+				want = ""
+			}
+			if inst.CodexSessionID != want {
+				t.Fatalf("hint binding = %q, want %q", inst.CodexSessionID, want)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := string(data)
+			if strings.Count(calls, "show-environment") != 1 || strings.Contains(calls, "list-sessions") {
+				t.Fatalf("hint path must retain one own lookup and no peer scan: %s", calls)
+			}
+			if incomplete && strings.Contains(calls, "set-environment") {
+				t.Fatal("incomplete evidence published an unverified hint")
+			}
+			storage := newTestStorage(t)
+			if err := storage.Save([]*Instance{inst}); err != nil {
+				t.Fatal(err)
+			}
+			rows, _, err := storage.LoadLite()
+			if err != nil || len(rows) != 1 || rows[0].CodexSessionID != want {
+				t.Fatalf("persisted hint binding disagrees with ownership: rows=%d err=%v", len(rows), err)
+			}
+		})
+	}
+}

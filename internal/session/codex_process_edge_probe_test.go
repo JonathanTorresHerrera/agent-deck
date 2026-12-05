@@ -74,6 +74,7 @@ func TestCodexDockerEval(t *testing.T) {
 		{"codex_marker", []string{"node", "-e", "require('codex')"}, "/usr/bin/node", false, false},
 		{"package_marker", []string{"node", "-e", "require('/srv/app-server-daemon/server')"}, "/usr/bin/node", false, false},
 		{"unknown_option", []string{"node", "--require", "/opt/preload.js", "-e", "1 + 1"}, "/usr/bin/node", true, true},
+		{"codex_preload", []string{"node", "--require", "/opt/codex.js", "-e", "1 + 1"}, "/usr/bin/node", false, false},
 		{"wrong_image", []string{"node", "-e", "1 + 1"}, "/bin/sh", false, true},
 		{"missing_image", []string{"node", "-e", "1 + 1"}, "", false, false},
 		{"deleted_image", []string{"node", "-e", "1 + 1"}, "/usr/bin/node (deleted)", false, true},

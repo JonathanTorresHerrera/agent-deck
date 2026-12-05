@@ -511,6 +511,7 @@ type publicationOps struct {
 	unlink func(int, string, int) error
 	sync   func(int) error
 	close  func(*os.File) error
+	chmod  func(*os.File, os.FileMode) error
 }
 
 func (s *store) publicationState(f *os.File, prior fileStamp, raw []byte, links uint64, end time.Time, names ...string) (fileStamp, error) {

@@ -281,6 +281,9 @@ func TestSocketDeadlineWriteCutoff(t *testing.T) {
 				if n, err := client.Write([]byte{2}); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatal("write escaped the exclusive socket cutoff")
 				}
+				if !time.Now().Equal(deadline) {
+					t.Fatal("write waited beyond the exclusive socket cutoff")
+				}
 			})
 		})
 	}

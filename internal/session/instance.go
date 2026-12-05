@@ -9366,6 +9366,10 @@ func (i *Instance) findLatestClaudeTranscriptOnDisk() (string, *ResponseOutput) 
 	return i.findLatestClaudeTranscriptOnDiskChecked(nil)
 }
 
+// claudeRecoveryReadDir is a test seam at the captured project-directory
+// boundary. Production retains the same directory read and error semantics.
+var claudeRecoveryReadDir = os.ReadDir
+
 func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (string, *ResponseOutput) {
 	if !i.TranscriptIsResolvableLocally() {
 		return "", nil
@@ -9379,7 +9383,7 @@ func (i *Instance) findLatestClaudeTranscriptOnDiskChecked(peers []*Instance) (s
 	}
 	projectDir := filepath.Join(configDir, "projects", ConvertToClaudeDirName(resolvedPath))
 
-	entries, err := os.ReadDir(projectDir)
+	entries, err := claudeRecoveryReadDir(projectDir)
 	if err != nil {
 		return "", nil
 	}
