@@ -4063,7 +4063,10 @@ func TestQueryCodexSessionFromDockerProcFDCompleteness(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
 			fakeDocker := filepath.Join(dir, "docker")
-			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q\nexit %d\n", test.output, test.exitCode)
+			// Single quotes keep the real newline between the rollout and the
+			// sentinel; %q would print a literal backslash-n on a single line.
+			quoted := "'" + strings.ReplaceAll(test.output, "'", `'\''`) + "'"
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %s\nexit %d\n", quoted, test.exitCode)
 			if err := os.WriteFile(fakeDocker, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}

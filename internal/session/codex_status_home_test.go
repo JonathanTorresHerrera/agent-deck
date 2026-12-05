@@ -500,7 +500,16 @@ func TestCodexRotationHomePersistence(t *testing.T) {
 				require.NotContains(t, calls, "set-environment")
 				require.Equal(t, priorDetected, f.inst.CodexDetectedAt)
 			} else {
-				require.Contains(t, calls, "set-environment")
+				// The rotation publishes the new thread to tmux, and only it.
+				var published []string
+				for _, line := range strings.Split(calls, "\n") {
+					if _, args, ok := strings.Cut(line, "set-environment"); ok {
+						fields := strings.Fields(args)
+						require.GreaterOrEqual(t, len(fields), 2, "set-environment call %q", line)
+						published = append(published, fields[len(fields)-2]+"="+fields[len(fields)-1])
+					}
+				}
+				require.Equal(t, []string{"CODEX_SESSION_ID=" + newID}, published)
 				require.True(t, f.inst.CodexDetectedAt.After(priorDetected))
 			}
 			require.Equal(t, want, f.inst.CodexSessionID)
