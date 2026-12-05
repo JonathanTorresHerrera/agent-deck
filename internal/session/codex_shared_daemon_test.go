@@ -298,7 +298,7 @@ func TestCodexSharedDaemon_HomeDriftRefusesOwnWriterLock(t *testing.T) {
 					require.Len(t, candidates, 1)
 					require.Equal(t, unrelated, candidates[0].id)
 					id, err = resolveCurrentCodexIdentity(f.inst, nil)
-					require.ErrorContains(t, err, "uncertain Codex session ID", "a disk candidate must not bypass withheld process evidence")
+					require.ErrorContains(t, err, "ambiguous Codex runtime home: process-owned writer lock in another home; refusing to pair thread and home", "a disk candidate must not bypass withheld process evidence")
 					require.Empty(t, id)
 					require.Equal(t, originalBinding, f.inst.CodexSessionID)
 				})
