@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"testing"
@@ -296,4 +297,36 @@ func TestCodexFailedSharedScanRefreshesOwnLock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Status re-reads rollout headers by path. When its first own observation
+// conflicts, a header rewritten before the re-read (a same-ID child written
+// over a rollout the pane still holds) must not turn that observation into
+// one thread. CI only: the descriptors and the rewrite are synthetic.
+func TestCodexStatusConflictSurvivesHeldPathReplacement(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	a, b := uniqueSID(t), uniqueSID(t)
+	pathA, pathB := f.rollout(t, a), f.rollout(t, b)
+	f.pane(t, []string{pathA, pathB}, nil)
+	seedCodexClaims(t, f.inst, map[string]string{})
+	user, err := os.ReadFile(pathB)
+	require.NoError(t, err)
+	child := bytes.Replace(user, []byte(`"thread_source":"user"`), []byte(`"thread_source":"subagent"`), 1)
+	require.NotEqual(t, user, child, "the fixture header names its thread source")
+	prior := codexPaneOpenPaths
+	t.Cleanup(func() { codexPaneOpenPaths = prior })
+	observations := 0
+	codexPaneOpenPaths = func(i *Instance) ([]string, error) {
+		observations++
+		require.NoError(t, os.WriteFile(pathB, user, 0o600))
+		paths, err := i.openCodexProcessPaths() // the first observation: A and B conflict
+		require.NoError(t, os.WriteFile(pathB, child, 0o600))
+		return paths, err
+	}
+
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	id, live := f.inst.liveCodexBootstrapEvidence()
+	require.True(t, live)
+	require.Empty(t, id)
+	require.Equal(t, 2, observations)
 }

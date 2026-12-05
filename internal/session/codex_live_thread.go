@@ -21,7 +21,8 @@ import (
 var codexThreadWriterLockPathRE = regexp.MustCompile(`/thread-writer-locks/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock`)
 
 // codexPaneOpenPaths lists the paths the pane's live Codex processes hold
-// open. A non-nil error means the list may be incomplete. Test seam.
+// open. A non-nil error means the list may be incomplete or the first own
+// observation was refused; callers derive no identity from it. Test seam.
 var codexPaneOpenPaths = (*Instance).openCodexProcessPaths
 
 // codexPaneOwnPaths is identity evidence for a switch or native resume. Shared
@@ -79,7 +80,9 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 	// the daemon scan failed.
 	home := i.getCodexHomeDir()
 	if _, conflict := codexThreadIdentityFromPaths(own, home); conflict || !codexStatusPathsInHome(own, home) || codexOwnWriterLockHomeError(own, home) != nil {
-		return own, nil
+		// Callers re-read headers by path. Carry the refusal so that a re-read
+		// cannot turn this observation into one thread.
+		return own, errCodexIdentityConflict
 	}
 	if sharedErr != nil {
 		// A failed daemon scan can overlap an own writer-lock rotation too.

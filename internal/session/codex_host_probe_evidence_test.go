@@ -371,6 +371,10 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 				require.ErrorIs(t, err, listingFailure)
 			} else if tc.ownError {
 				require.ErrorIs(t, err, ownFailure)
+			} else if tc.own == "two" {
+				// The first observation names two own threads: the adapter
+				// carries that refusal instead of a re-readable path list.
+				require.ErrorIs(t, err, errCodexIdentityConflict)
 			} else {
 				require.NoError(t, err)
 			}

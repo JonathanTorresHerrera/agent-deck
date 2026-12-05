@@ -282,7 +282,7 @@ func TestCodexSharedDaemon_HomeDriftRefusesOwnWriterLock(t *testing.T) {
 
 					require.Empty(t, f.inst.codexSharedDaemonEvidence([]string{ownLock}, shared))
 					paths, err := f.inst.openCodexProcessPaths()
-					require.NoError(t, err)
+					require.ErrorIs(t, err, errCodexIdentityConflict, "an own lock outside the recomputed home refuses the first observation")
 					require.Equal(t, []string{ownLock}, paths, "retain own evidence without appending any shared rider path")
 					require.Empty(t, f.inst.LiveCodexThreadID())
 					require.Empty(t, codexProcessHome(f.inst), "a shared rider must not supply the running home")
