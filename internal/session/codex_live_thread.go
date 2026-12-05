@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 )
 
 // Codex (0.155+) creates a thread when the composer first appears, but writes
@@ -72,9 +71,10 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 		return own, probeErr
 	}
 	if sharedErr != nil {
-		// A partial daemon scan cannot authorize shared fallback, but it does
-		// not invalidate the pane's independently complete own evidence.
-		return own, nil
+		// A failed daemon scan can overlap an own writer-lock rotation too.
+		// Discard its stale pre-scan snapshot and admit only refreshed own
+		// descriptors; a failed refresh retains its error and cannot bootstrap.
+		return i.openCodexOwnProcessPaths()
 	}
 	if len(shared) > 0 {
 		// The daemon scan can overlap a /new or the first composer opening
@@ -153,15 +153,10 @@ func codexThreadIdentityFromPaths(paths []string, home string) (string, bool) {
 	lockDir += string(filepath.Separator)
 	owned := ""
 	for _, path := range paths {
-		id := extractCodexSessionIDFromPath(path)
-		if id != "" {
+		id := codexOpenFileThread(path, lockDir)
+		if extractCodexSessionIDFromPath(path) != "" {
 			if head, ok := readCodexRolloutHead(path); ok && head.Subagent {
 				continue
-			}
-		}
-		if id == "" && strings.HasPrefix(path, lockDir) {
-			if m := codexThreadWriterLockPathRE.FindStringSubmatch(path); m != nil {
-				id = m[1]
 			}
 		}
 		if id == "" || CodexSubagentThread(id, home) {

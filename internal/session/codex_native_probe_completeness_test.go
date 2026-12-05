@@ -112,11 +112,13 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 			nativeFailure := errors.New("synthetic native refusal")
 			fallbackFailure := errors.New("synthetic fallback refusal")
 			nativeCalls, fallbackCalls := 0, 0
+			var sequence []string
 			procfdOpenVnodePaths = func(pid int) ([]string, error) {
 				if pid != 101 {
 					t.Fatalf("unexpected native PID %d", pid)
 				}
 				nativeCalls++
+				sequence = append(sequence, "native")
 				return nil, nativeFailure
 			}
 			codexLsofLookPath = func(string) (string, error) { return "/synthetic/lsof", nil }
@@ -125,6 +127,7 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 					t.Fatalf("unexpected fallback PID %d", pid)
 				}
 				fallbackCalls++
+				sequence = append(sequence, "lsof")
 				if mode == "both_incomplete" {
 					return []byte(containerProbeOwn), fallbackFailure
 				}
@@ -134,12 +137,90 @@ func TestCodexNativeFallbackRetainsFailureProvenance(t *testing.T) {
 			if nativeCalls != 1 || fallbackCalls != 1 || missing != "" {
 				t.Fatalf("unexpected probe sequence: native=%d fallback=%d missing=%q", nativeCalls, fallbackCalls, missing)
 			}
+			if !reflect.DeepEqual(sequence, []string{"native", "lsof"}) {
+				t.Fatalf("fallback must follow the native scan, got %v", sequence)
+			}
 			if mode == "both_incomplete" {
 				if id != "" || !errors.Is(err, nativeFailure) || !errors.Is(err, fallbackFailure) {
 					t.Fatalf("lost either refusal cause: (%q, %v)", id, err)
 				}
 			} else if err != nil || id != "22222222-2222-4222-8222-222222222222" {
 				t.Fatalf("complete fallback failed: (%q, %v)", id, err)
+			}
+		})
+	}
+}
+
+func TestCodexNativeConflictStopsFallback(t *testing.T) {
+	const thread = "22222222-2222-4222-8222-222222222222"
+	const rollout = "/synthetic/sessions/rollout-2026-11-29T00-00-00-" + thread + ".jsonl"
+	const other = "/synthetic/sessions/rollout-2026-11-29T00-00-00-33333333-3333-4333-8333-333333333333.jsonl"
+	failure := errors.New("synthetic later native failure")
+	for _, tc := range []struct {
+		name      string
+		paths     [3][]string
+		lastError error
+		wantID    string
+		ambiguous bool
+	}{
+		{"within_pid", [3][]string{{rollout, other}, nil, nil}, nil, "", true},
+		{"across_pids", [3][]string{{rollout}, {other}, nil}, nil, "", true},
+		{"conflict_and_error", [3][]string{{rollout}, {other}, nil}, failure, "", true},
+		{"same_id", [3][]string{{rollout, rollout}, {rollout}, nil}, nil, thread, false},
+		{"complete_absence", [3][]string{{"/dev/null"}, nil, nil}, nil, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldNative, oldLookPath, oldOutput := procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput
+			oldProcesses := codexPaneProcesses
+			t.Cleanup(func() {
+				procfdOpenVnodePaths, codexLsofLookPath, codexLsofOutput = oldNative, oldLookPath, oldOutput
+				codexPaneProcesses = oldProcesses
+			})
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+				return []codexPaneProcess{{pid: 101}, {pid: 202}, {pid: 303}}, nil
+			}
+			var calls []int
+			procfdOpenVnodePaths = func(pid int) ([]string, error) {
+				calls = append(calls, pid)
+				switch pid {
+				case 101:
+					return tc.paths[0], nil
+				case 202:
+					return tc.paths[1], nil
+				case 303:
+					return tc.paths[2], tc.lastError
+				default:
+					t.Fatalf("unexpected native PID: %d", pid)
+					return nil, errors.New("unexpected synthetic PID")
+				}
+			}
+			lookups, fallbacks := 0, 0
+			codexLsofLookPath = func(string) (string, error) {
+				lookups++
+				return "/synthetic/lsof", nil
+			}
+			codexLsofOutput = func(int) ([]byte, error) {
+				fallbacks++
+				// A later scan sees only A after B's descriptor has closed.
+				return []byte(rollout), nil
+			}
+			inst := &Instance{CodexSessionID: thread, runtimeCodexHome: t.TempDir()}
+			home := inst.runtimeCodexHome
+			got, missing, err := inst.queryCodexSessionFromHostNativeOrLsof()
+			if got != tc.wantID || missing != "" || errors.Is(err, errCodexProbeAmbiguous) != tc.ambiguous {
+				t.Fatalf("probe = (%q, %q, %v), want ID=%q ambiguity=%v", got, missing, err, tc.wantID, tc.ambiguous)
+			}
+			if !tc.ambiguous && err != nil {
+				t.Fatalf("complete native control failed: %v", err)
+			}
+			if tc.lastError != nil && !errors.Is(err, failure) {
+				t.Fatalf("lost the accompanying native refusal: %v", err)
+			}
+			if !reflect.DeepEqual(calls, []int{101, 202, 303}) || lookups != 0 || fallbacks != 0 {
+				t.Fatalf("unexpected scans: native=%v lsof lookup=%d output=%d", calls, lookups, fallbacks)
+			}
+			if inst.CodexSessionID != thread || inst.runtimeCodexHome != home {
+				t.Fatal("probe changed the persisted identity or home")
 			}
 		})
 	}

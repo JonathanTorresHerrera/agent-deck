@@ -329,9 +329,19 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 	}
 	var conversationPaths []string
 	lockDir := codexWriterLockDir(home)
+	sessionsDir := canonicalDir(filepath.Join(ExpandPath(home), "sessions"))
 	for _, path := range paths {
 		thread := codexOpenFileThread(path, lockDir)
 		if thread != "" && codexConversationFile(path, thread, home) {
+			if extractCodexSessionIDFromPath(path) != "" {
+				// The same ID can be copied across homes. Its presence in the
+				// target home does not make another own conversation path safe.
+				// The target's sessions directory may itself be a symlink.
+				relative, err := filepath.Rel(sessionsDir, canonicalDir(path))
+				if err != nil || filepath.IsAbs(relative) || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+					return false
+				}
+			}
 			conversationPaths = append(conversationPaths, path)
 		}
 	}
@@ -354,24 +364,34 @@ func codexOwnWriterLockHomeError(paths []string, home string) error {
 	lockDir := canonicalDir(codexWriterLockDir(home))
 	for _, path := range paths {
 		dir := filepath.Dir(path)
-		if filepath.Base(dir) != "thread-writer-locks" {
+		id := codexWriterLockFileID(path)
+		sameDir := canonicalDir(dir) == lockDir
+		if !sameDir && filepath.Base(dir) != "thread-writer-locks" {
+			// Kernel descriptor paths have already resolved symlinks. An
+			// otherwise unidentified UUID lock can be another home's fresh
+			// writer; no selected-home metadata can establish its origin.
+			if id != "" || codexWriterLockFileID(strings.TrimSuffix(path, " (deleted)")) != "" {
+				return fmt.Errorf("incomplete Codex runtime home: process-owned writer lock has unknown directory origin")
+			}
 			continue
 		}
-		name := filepath.Base(path)
-		id := strings.TrimSuffix(name, ".lock")
-		if id == name || validateExactSessionID(id) != nil {
+		if id == "" {
 			return fmt.Errorf("incomplete Codex runtime home: invalid process-owned writer lock")
 		}
 		// Only positively identified non-conversation metadata may exclude a
 		// lock. Missing or unreadable rollout metadata keeps it as evidence.
-		rollout := codexRolloutPathInHome(id, filepath.Dir(dir))
+		lockHome := home
+		if !sameDir {
+			lockHome = filepath.Dir(dir)
+		}
+		rollout := codexRolloutPathInHome(id, lockHome)
 		if head, ok := readCodexRolloutHead(rollout); ok && head.ID == id {
 			meta := readCodexRolloutThreadMeta(rollout)
 			if head.Subagent || (meta.valid && meta.Exec) {
 				continue
 			}
 		}
-		if canonicalDir(dir) != lockDir {
+		if !sameDir {
 			return fmt.Errorf("ambiguous Codex runtime home: process-owned writer lock in another home; refusing to pair thread and home")
 		}
 	}

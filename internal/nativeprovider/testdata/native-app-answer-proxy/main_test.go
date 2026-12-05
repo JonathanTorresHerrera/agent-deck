@@ -552,14 +552,17 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 	s, o, observed := fixture(t)
 	zone := time.FixedZone("synthetic-local", 5*60*60+30*60)
 	s.now = func() time.Time { return time.Now().In(zone) }
-	s.end = time.Now().Add(5 * time.Second)
+	// Four bounded exchanges share a scenario budget that also includes setup
+	// and scheduling gaps. Each exchange still has its own five-second I/O cap.
+	const exchangeTimeout = 5 * time.Second
+	s.end = time.Now().Add(30 * time.Second)
 	s.ready.PID = int32(os.Getpid())
 	identity, err := store.socket("app-native.sock")
 	if err != nil {
 		t.Fatal("socket identity")
 	}
 	proxy, err := native.New(native.Options{SocketPath: socketPath, Directory: store.root, Socket: identity,
-		PeerPID: int32(os.Getpid()), PeerUID: uint32(os.Geteuid()), Binding: s.ready.Binding, Incarnation: instance, Epoch: epoch, Source: s.ready.Source, Timeout: 5 * time.Second})
+		PeerPID: int32(os.Getpid()), PeerUID: uint32(os.Geteuid()), Binding: s.ready.Binding, Incarnation: instance, Epoch: epoch, Source: s.ready.Source, Timeout: exchangeTimeout})
 	if err != nil {
 		t.Fatal("actual New")
 	}
@@ -588,7 +591,11 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 			}
 			e = func() error {
 				defer conn.Close()
-				if conn.SetDeadline(s.end) != nil {
+				ioEnd := time.Now().Add(exchangeTimeout)
+				if s.end.Before(ioEnd) {
+					ioEnd = s.end
+				}
+				if conn.SetDeadline(ioEnd) != nil {
 					return refused
 				}
 				frame, e := io.ReadAll(io.LimitReader(conn, native.MaxPayload+5))
@@ -657,7 +664,7 @@ func TestActualNativeProxyUsesUnchangedFramesAndOriginalReceipt(t *testing.T) {
 			if err != nil {
 				t.Error("synthetic peer completed with an error")
 			}
-		case <-time.After(6 * time.Second):
+		case <-time.After(exchangeTimeout + time.Second):
 			t.Error("synthetic peer not settled")
 		}
 	}()
@@ -1140,13 +1147,24 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 				value := map[string]any{"accepted": false}
 				raw, _ := json.Marshal(value)
 				links, unlinks, syncs, injected := 0, 0, 0, 0
-				var original unix.Stat_t
+				var original, replacement unix.Stat_t
+				var replacementBytes []byte
 				replace := func(target string) {
 					if os.Rename(filepath.Join(root, target), filepath.Join(root, "retained-"+target)) != nil {
 						t.Fatal("controlled rename")
 					}
 					if os.WriteFile(filepath.Join(root, target), raw, 0600) != nil {
 						t.Fatal("equal-byte replacement")
+					}
+					if target == pending {
+						if statAt(store.fd, target, &replacement, atSymlinkNoFollow) != nil || replacement.Dev == original.Dev && replacement.Ino == original.Ino {
+							t.Fatal("replacement must have a distinct inode")
+						}
+						var err error
+						replacementBytes, err = os.ReadFile(filepath.Join(root, target))
+						if err != nil || !bytes.Equal(replacementBytes, raw) {
+							t.Fatal("replacement body fixture")
+						}
 					}
 					injected++
 				}
@@ -1211,6 +1229,13 @@ func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 				} else {
 					if err == nil || unlinks != 0 || injected != 1 || store.absent(pending) {
 						t.Fatal("substituted staging custody accepted or removed")
+					}
+					if kind == "pending-before-link" || kind == "pending-after-link" {
+						var after unix.Stat_t
+						got, e := os.ReadFile(filepath.Join(root, pending))
+						if e != nil || !bytes.Equal(got, replacementBytes) || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || after.Dev != replacement.Dev || after.Ino != replacement.Ino {
+							t.Fatal("rollback changed the replacement pending record")
+						}
 					}
 				}
 			})
@@ -1830,13 +1855,23 @@ func acceptedPairFixture(t *testing.T) (int, *bool) {
 }
 
 func TestAcceptBudget(t *testing.T) {
-	for _, kind := range []string{"answer_at_104", "answer_at_106", "return_at_106", "conversion_at_106", "wait_rearms_at_150", "interrupted_rearms_at_150"} {
+	for _, kind := range []string{"answer_at_104", "answer_at_106", "return_at_106", "conversion_at_106", "wait_rearms_at_150", "interrupted_rearms_at_150", "conversion_local_at_106", "conversion_shared_at_106"} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, observe, response := fixture(t)
 				clock, start := int64(100*time.Second), s.now()
-				s.now = func() time.Time { return start.Add(time.Duration(clock - int64(100*time.Second))) }
-				s.sharedClock = func() (int64, error) { return clock, nil }
+				s.now = func() time.Time {
+					if kind == "conversion_shared_at_106" {
+						return start
+					}
+					return start.Add(time.Duration(clock - int64(100*time.Second)))
+				}
+				s.sharedClock = func() (int64, error) {
+					if kind == "conversion_local_at_106" {
+						return int64(100 * time.Second), nil
+					}
+					return clock, nil
+				}
 				for i := 0; i < 2; i++ {
 					if _, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil); err != nil || done {
 						t.Fatal("observation setup")
@@ -1869,7 +1904,7 @@ func TestAcceptBudget(t *testing.T) {
 						temporary = file
 						var err error
 						converted, err = net.FileConn(file)
-						if kind == "conversion_at_106" {
+						if kind == "conversion_at_106" || kind == "conversion_local_at_106" || kind == "conversion_shared_at_106" {
 							clock = int64(106 * time.Second)
 						}
 						return converted, err
@@ -1901,7 +1936,7 @@ func TestAcceptBudget(t *testing.T) {
 				if _, e := temporary.Stat(); !errors.Is(e, os.ErrClosed) {
 					t.Fatal("temporary accepted descriptor remained open")
 				}
-				if kind == "return_at_106" || kind == "conversion_at_106" {
+				if kind == "return_at_106" || kind == "conversion_at_106" || kind == "conversion_local_at_106" || kind == "conversion_shared_at_106" {
 					if !errors.Is(err, refused) || conn != nil || !end.IsZero() || cutoff != 0 || converted == nil || !errors.Is(converted.SetDeadline(start), net.ErrClosed) || s.counts.Answer != 0 || s.original != nil {
 						t.Fatal("post-accept delay renewed the connection budget")
 					}

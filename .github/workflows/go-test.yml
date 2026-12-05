@@ -154,6 +154,7 @@ jobs:
             internal/session/codex_switch_bound_shared_test.go internal/session/codex_title_thread_rebind_test.go \
             internal/session/codex_switch_identity.go internal/session/codex_disk_rotation_live_pane_test.go \
             internal/session/codex_switch_identity_test.go \
+            internal/session/codex_switch_home_alias_test.go \
             internal/session/codex_switch_observation_consistency_test.go \
             internal/session/account_switch_test.go internal/session/harness_switch_failure_test.go \
             internal/session/codex_status_pass_regression_test.go internal/session/claude_response_peer_recovery_test.go \

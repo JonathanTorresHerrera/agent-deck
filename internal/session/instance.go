@@ -3892,6 +3892,8 @@ func extractCodexSessionIDFromLsofOutput(output []byte) string {
 	return ""
 }
 
+var errCodexProbeAmbiguous = errors.New("codex process probe: multiple own conversations")
+
 // A complete probe can identify one conversation, never choose between two.
 // Repeated descriptors for the same conversation remain valid evidence.
 type codexProbeSelection struct {
@@ -3911,7 +3913,7 @@ func (p *codexProbeSelection) observe(id string) {
 
 func (p *codexProbeSelection) result(probeErr error) (string, error) {
 	if p.ambiguous {
-		probeErr = errors.Join(probeErr, errors.New("codex process probe: multiple own conversations"))
+		probeErr = errors.Join(probeErr, errCodexProbeAmbiguous)
 	}
 	if probeErr != nil {
 		return "", probeErr
@@ -4357,6 +4359,11 @@ func (i *Instance) queryCodexSessionFromHostNativeOrLsof() (string, string, erro
 	sessionID, nativeErr := i.queryCodexSessionFromHostNative(candidates)
 	if nativeErr == nil {
 		return sessionID, "", nil
+	}
+	if errors.Is(nativeErr, errCodexProbeAmbiguous) {
+		// A later compatibility scan cannot erase an observed ownership
+		// conflict merely because one descriptor closed between the scans.
+		return "", "", nativeErr
 	}
 
 	sessionID, missingDep, lsofErr := i.queryCodexSessionFromHostLsof(candidates)

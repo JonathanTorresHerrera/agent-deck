@@ -190,3 +190,98 @@ func TestCodexSharedAdmissionRejectsIncompleteOwnRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexFailedSharedScanRefreshesOwnLock(t *testing.T) {
+	for _, mode := range []string{"rotated", "new-process", "process-refresh-error", "descriptor-refresh-error", "no-shared"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			oldID, currentID, daemonID := uniqueSID(t), uniqueSID(t), uniqueSID(t)
+			shared := []string{f.rollout(t, daemonID), f.lock(daemonID)}
+			f.pane(t, []string{f.lock(oldID)}, shared)
+			seedCodexClaims(t, f.inst, nil)
+			previousPaths := codexPaneOpenPaths
+			codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+			t.Cleanup(func() { codexPaneOpenPaths = previousPaths })
+			lock, err := os.OpenFile(f.lock(oldID), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			require.NoError(t, err)
+			oldLock := lock
+			t.Cleanup(func() {
+				if lock != nil {
+					require.NoError(t, lock.Close())
+				}
+			})
+			daemonFailure := errors.New("synthetic daemon descriptor failure")
+			refreshFailure := errors.New("synthetic own refresh failure")
+			swapped, lists := false, 0
+			var reads []int
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) {
+				lists++
+				pid := 100
+				if swapped && mode == "new-process" {
+					pid = 200
+				}
+				procs := []codexPaneProcess{{pid: pid}}
+				if mode != "no-shared" {
+					procs = append(procs, codexPaneProcess{pid: 101, shared: true})
+				}
+				if swapped && mode == "process-refresh-error" {
+					return procs, refreshFailure
+				}
+				return procs, nil
+			}
+			codexProcessOpenFiles = func(pid int) ([]string, error) {
+				reads = append(reads, pid)
+				if pid == 101 {
+					require.False(t, swapped, "the refresh must not rescan shared descriptors")
+					require.NoError(t, lock.Close())
+					lock = nil
+					lock, err = os.OpenFile(f.lock(currentID), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+					require.NoError(t, err)
+					swapped = true
+					return shared, daemonFailure
+				}
+				wantPID := 100
+				if swapped && mode == "new-process" {
+					wantPID = 200
+				}
+				require.Equal(t, wantPID, pid)
+				_, statErr := lock.Stat()
+				require.NoError(t, statErr, "only an actually held own lock is observed")
+				if swapped && mode == "descriptor-refresh-error" {
+					return []string{lock.Name()}, refreshFailure
+				}
+				return []string{lock.Name()}, nil
+			}
+
+			id, live := f.inst.liveCodexBootstrapEvidence()
+			require.True(t, live)
+			require.Empty(t, f.inst.CodexSessionID, "observations do not mutate the stored binding")
+			if mode == "no-shared" {
+				require.False(t, swapped)
+				require.Equal(t, oldID, id)
+				require.Equal(t, 1, lists)
+				require.Equal(t, []int{100}, reads, "no shared scan needs no second own snapshot")
+				return
+			}
+			require.True(t, swapped)
+			require.Equal(t, 2, lists, "failed shared scans still require a fresh process list")
+			wantPID := 100
+			if mode == "new-process" {
+				wantPID = 200
+			}
+			require.Equal(t, []int{100, 101, wantPID}, reads)
+			_, err = oldLock.Stat()
+			require.ErrorIs(t, err, os.ErrClosed, "A was released before the failed scan returned")
+			_, err = lock.Stat()
+			require.NoError(t, err, "B remains held after the observation")
+			require.Empty(t, codexRolloutPathInHome(currentID, f.home), "fresh B has no rollout")
+			require.NotEqual(t, oldID, id, "cold bootstrap must not bind the released A lock")
+			require.NotEqual(t, daemonID, id, "partial daemon files never authorize a binding")
+			if mode == "process-refresh-error" || mode == "descriptor-refresh-error" {
+				require.Empty(t, id, "incomplete refreshed own evidence cannot bootstrap")
+			} else {
+				require.Equal(t, currentID, id, "cold bootstrap follows the post-scan own lock")
+			}
+		})
+	}
+}

@@ -579,6 +579,8 @@ func TestCodexSharedDaemon_LatePackageMarkerCannotAdoptRider(t *testing.T) {
 		codex, shared := codexProcessArgvKind([]string{
 			"node", "--enable-source-maps", "/home/u/.codex/packages/app-server-daemon/bin/server.js", "app-server",
 		})
+		require.True(t, codex, "the late package marker must identify a Codex process")
+		require.True(t, shared, "the late package marker must retain shared provenance")
 		if !codex {
 			return nil, nil
 		}
@@ -1029,6 +1031,103 @@ func TestCodexProcessPSProbeRecoversOrdinarySpacedExecutable(t *testing.T) {
 			require.Equal(t, tc.wantErr, err != nil)
 			require.Equal(t, tc.codex, c)
 			require.Equal(t, tc.shared, s)
+		})
+	}
+}
+
+func TestCodexPSExecutableEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm, args string
+		codex, shared    bool
+		uncertain        bool
+	}{
+		{"unsupported_app_server", "/opt/bin/codex-real", "/opt/bin/codex-real app-server", false, false, true},
+		{"unsupported_resume", "/opt/Agent Tools/codex-real", "/opt/Agent Tools/codex-real resume", false, false, true},
+		{"unsupported_no_arguments", "/opt/bin/codex-real", "/opt/bin/codex-real", false, false, true},
+		{"native_owner", "/opt/bin/codex", "/opt/bin/codex resume", true, false, false},
+		{"native_exe_owner", "/opt/bin/codex.exe", "/opt/bin/codex.exe resume", true, false, false},
+		{"package_daemon", "/opt/app-server-daemon/bin/codex-real", "/opt/app-server-daemon/bin/codex-real app-server", true, true, false},
+		{"unrelated_data", "/usr/bin/less", "/usr/bin/less /tmp/codex-real app-server", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			codex, shared, err := codexProcessPSProbe(tc.args, func() ([]byte, error) {
+				reads++
+				return []byte(tc.comm), nil
+			})
+			require.Equal(t, 1, reads, "Codex-like ps text requires one kernel executable observation")
+			require.Equal(t, tc.codex, codex)
+			require.Equal(t, tc.shared, shared)
+			argv, argvErr := CodexArgvFromPS(tc.comm, tc.args)
+			if tc.uncertain {
+				require.ErrorContains(t, err, "incomplete ps executable identity")
+				require.ErrorIs(t, argvErr, ErrCodexPSArgvUncertain)
+				require.Nil(t, argv)
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, argvErr)
+				require.Equal(t, ArgvFromPS(tc.comm, tc.args), argv)
+			}
+		})
+	}
+}
+
+func TestCodexPSUnsupportedIsNotCold(t *testing.T) {
+	for _, mode := range []string{"cached", "disk_candidate"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			id := uniqueSID(t)
+			rollout := writeRollout(t, f.home, id, f.inst.ProjectPath, "", "", time.Now())
+			if mode == "cached" {
+				f.inst.CodexSessionID = id
+			}
+			beforeID, beforeHome := f.inst.CodexSessionID, f.inst.runtimeCodexHome
+			before, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			beforeInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			stubCodexPaneProcesses(t, nil, nil)
+			oldExists := codexPaneExists
+			t.Cleanup(func() { codexPaneExists = oldExists })
+			codexPaneExists = func(*Instance) bool { return true }
+			probeCalls, fileReads := 0, 0
+			probe := func() ([]codexPaneProcess, error) {
+				probeCalls++
+				codex, shared, err := codexProcessPSProbe("/opt/bin/codex-real app-server", func() ([]byte, error) {
+					return []byte("/opt/bin/codex-real"), nil
+				})
+				if !codex {
+					return nil, err
+				}
+				return []codexPaneProcess{{pid: 101, shared: shared}}, err
+			}
+			codexPaneProcesses = func(*Instance) ([]codexPaneProcess, error) { return probe() }
+			codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+				procs, err := probe()
+				var pids []int
+				for _, proc := range procs {
+					pids = append(pids, proc.pid)
+				}
+				return pids, err
+			}
+			codexProcessOpenFiles = func(int) ([]string, error) {
+				fileReads++
+				return []string{rollout, f.lock(id)}, nil
+			}
+			got, err := resolveCurrentCodexIdentity(f.inst, nil)
+			require.ErrorContains(t, err, "uncertain Codex session ID")
+			require.Empty(t, got, "unsupported images cannot authorize cached or disk-only identity")
+			require.Empty(t, f.inst.LiveCodexThreadID())
+			require.Positive(t, probeCalls)
+			require.Zero(t, fileReads, "unsupported process descriptors must not be read")
+			require.Equal(t, beforeID, f.inst.CodexSessionID)
+			require.Equal(t, beforeHome, f.inst.runtimeCodexHome)
+			after, err := os.ReadFile(rollout)
+			require.NoError(t, err)
+			afterInfo, err := os.Stat(rollout)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.True(t, os.SameFile(beforeInfo, afterInfo), "refusal must not replace the rollout")
 		})
 	}
 }

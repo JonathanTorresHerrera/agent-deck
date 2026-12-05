@@ -336,6 +336,13 @@ func codexProcessPSKind(comm, args string) (codex, shared bool, err error) {
 	if err != nil {
 		return false, false, errors.New("codex process probe: incomplete ps launcher arguments")
 	}
+	if !codex && strings.Contains(strings.ToLower(filepath.Base(strings.TrimSpace(comm))), "codex") {
+		// An unsupported Codex-like kernel image is not proof of absence.
+		// Exact native images and confirmed package executables were accepted
+		// above; an unrelated process mentioning Codex only in its data is not
+		// affected by this executable-only guard.
+		return false, false, errors.New("codex process probe: incomplete ps executable identity")
+	}
 	if shared && !codexDaemonPackagePath(strings.TrimSpace(comm)) {
 		// `codex "app-server --listen unix://"` and a real app-server
 		// invocation have the same ps text. comm proves the native image,
@@ -581,10 +588,21 @@ func codexOpenFileThread(path, lockDir string) string {
 	if id := extractCodexSessionIDFromPath(path); id != "" {
 		return id
 	}
-	if strings.HasPrefix(path, lockDir) {
-		if m := codexThreadWriterLockPathRE.FindStringSubmatch(path); m != nil {
-			return m[1]
-		}
+	// A resolved writer-lock directory need not retain its original name.
+	// Require its exact identity before accepting a validated lock filename;
+	// a prefix match must not admit nested or same-prefix foreign directories.
+	if canonicalDir(filepath.Dir(path)) == canonicalDir(lockDir) {
+		return codexWriterLockFileID(path)
+	}
+	return ""
+}
+
+// Keep the existing UUID grammar without requiring the resolved directory to
+// retain its original name. Matching the whole filename rejects suffix data.
+func codexWriterLockFileID(path string) string {
+	name := "/thread-writer-locks/" + filepath.Base(path)
+	if match := codexThreadWriterLockPathRE.FindStringSubmatch(name); len(match) == 2 && match[0] == name {
+		return match[1]
 	}
 	return ""
 }
