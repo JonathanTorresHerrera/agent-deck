@@ -31,8 +31,14 @@ func TestOwnershipAttribution_WaitForFastDeathWatchersJoinsThePass(t *testing.T)
 	if err := inst.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	t.Cleanup(func() { cleanupShellSessions(title) })
-	t.Cleanup(held.release)
+	// On every exit, a skip or a failure too: let a held tick go, stop the
+	// session, then wait for the pass, so no tick re-creates the receipt's
+	// directory after HOME is removed.
+	t.Cleanup(func() {
+		held.release()
+		cleanupShellSessions(title)
+		inst.waitForFastDeathWatchers()
+	})
 
 	held.armed.Store(true)
 	select {

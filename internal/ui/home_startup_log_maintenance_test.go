@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -15,6 +16,10 @@ import (
 // it. Under test, the maintenance has run when NewHome returns.
 func TestNewHome_WaitsForTheStartupLogMaintenanceUnderTest(t *testing.T) {
 	home := setXDGTestHome(t)
+	// NewHome makes its database the global one when none is set: put the
+	// global back before this test's home is removed.
+	prevDB := statedb.GetGlobal()
+	t.Cleanup(func() { statedb.SetGlobal(prevDB) })
 	writeXDGTestConfig(t, home, "[logs]\nmax_size_mb = 1\nmax_lines = 10\nremove_orphans = false\n")
 	logDir := tmux.LogDir()
 	if err := os.MkdirAll(logDir, 0o700); err != nil {

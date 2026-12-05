@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 func TestRemoteRowStale_AgeThreshold(t *testing.T) {
@@ -63,6 +64,10 @@ func TestSaveRemoteSessionsCache_ResetsAgeForLiveFetchedOnly(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", tmp)
 	session.ClearUserConfigCache()
 	t.Cleanup(session.ClearUserConfigCache)
+	// NewHome makes its database the global one when none is set: put the
+	// global back before this test's home is removed.
+	prevDB := statedb.GetGlobal()
+	t.Cleanup(func() { statedb.SetGlobal(prevDB) })
 
 	storage, err := session.NewStorageWithProfile("_i2331stale")
 	if err != nil {

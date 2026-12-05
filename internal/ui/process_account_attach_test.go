@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 // Attaching syncs an unlocked title to the session's name in Claude, since
@@ -13,6 +14,10 @@ import (
 // dispatched before it, the same as a rename.
 func TestProcessAccountPreview_AttachTitleSyncDropsTheResult(t *testing.T) {
 	home := setXDGTestHome(t)
+	// NewHome makes its database the global one when none is set: put the
+	// global back before this test's home is removed.
+	prevDB := statedb.GetGlobal()
+	t.Cleanup(func() { statedb.SetGlobal(prevDB) })
 	// Nothing runs the attach command, so the input hold it took over comes
 	// back on its timer: keep that short, and wait for it so no later test
 	// starts with the TUI's input held.
