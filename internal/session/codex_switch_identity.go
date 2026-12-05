@@ -114,7 +114,10 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	var candidates []string
 	if !since.IsZero() {
 		for _, c := range codexSwitchUserRollouts(home, cwd, since, excluded) {
-			if c.id == inst.CodexSessionID || !valid(c.path) {
+			// The listing and valid read the header separately. Bind only an ID
+			// that equals the filename's, the one valid confirmed; a header
+			// rewritten in between must not pass its listed ID, or an empty one.
+			if c.id == inst.CodexSessionID || c.id != codexRolloutThreadInHome(c.path, home) || !valid(c.path) {
 				continue
 			}
 			started := codexRolloutStartedAt(c.path)

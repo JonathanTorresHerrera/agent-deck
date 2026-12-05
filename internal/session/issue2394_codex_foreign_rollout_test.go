@@ -107,6 +107,10 @@ func TestIssue2394_EmptyProbeErrorDoesNotPermitDiskBootstrap(t *testing.T) {
 					inst, codexHome := newUnboundCodexForBootstrap(t)
 					foreign := uniqueSID(t)
 					seedProjectRollout(t, codexHome, foreign, inst.ProjectPath)
+					if probe.err == nil {
+						// A complete, empty peer inventory, so the startup caller needs no tmux.
+						seedCodexClaims(t, inst, map[string]string{})
+					}
 
 					calls := 0
 					restore := codexPaneProcessPIDs

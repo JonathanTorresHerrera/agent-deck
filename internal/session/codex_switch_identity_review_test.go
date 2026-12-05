@@ -164,3 +164,44 @@ func TestCodexAliasRetargetDuringReconcileScansPinnedHome(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, old, rows[0].CodexSessionID)
 }
+
+// The cold disk branch lists a candidate from one header read and validates
+// its path with a second. A header that changed in between means the listed ID
+// was never validated: neither another ID nor an empty one may replace the
+// binding.
+func TestCodexColdScanBindsOnlyTheValidatedID(t *testing.T) {
+	for _, listed := range []string{"other", "omitted"} {
+		t.Run(listed, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			old, named := uniqueSID(t), uniqueSID(t)
+			f.inst.CodexSessionID = old
+			f.rollout(t, old)
+			path := switchRotationRollout(t, f.home, named, f.inst.ProjectPath, time.Now().Add(-time.Minute))
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+			swapped := ""
+			if listed == "other" {
+				swapped = uniqueSID(t)
+			}
+			listedBody := strings.Replace(string(body), `"id":"`+named+`"`, `"id":"`+swapped+`"`, 1)
+			require.NotEqual(t, string(body), listedBody)
+			require.NoError(t, os.WriteFile(path, []byte(listedBody), 0o600))
+			stubCodexPaneOpenPaths(t, nil, nil)
+			stubCodexPaneProcessPIDs(t, nil, nil) // a verified cold pane
+			prior := codexSwitchUserRollouts
+			t.Cleanup(func() { codexSwitchUserRollouts = prior })
+			codexSwitchUserRollouts = func(home, cwd string, since time.Time, owned map[string]bool) []codexRolloutCandidate {
+				found := prior(home, cwd, since, owned)
+				require.Len(t, found, 1)
+				require.Equal(t, swapped, found[0].id, "the listing read the changed header")
+				// The header matches its filename again before the validating read.
+				require.NoError(t, os.WriteFile(path, body, 0o600))
+				return found
+			}
+
+			id, err := resolveCurrentCodexIdentityInHome(f.inst, nil, "")
+			require.NoError(t, err)
+			require.Equal(t, old, id, "an ID the validating read never saw replaced the binding")
+		})
+	}
+}
