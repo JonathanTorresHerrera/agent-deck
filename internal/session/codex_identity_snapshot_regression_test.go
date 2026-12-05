@@ -225,7 +225,15 @@ func TestCodexNativeFallbackKeepsObservedThread(t *testing.T) {
 			if strings.HasPrefix(mode, "different_id") || mode == "complete_empty_fallback" {
 				require.ErrorIs(t, err, failure, "later compatibility evidence cannot erase partial native evidence")
 				require.Empty(t, id)
+				// With a verified-empty pane-process list and a selectable
+				// rollout, only the retained error can keep disk recovery shut.
+				selectable := uniqueSID(t)
+				seedProjectRollout(t, f.home, selectable, f.inst.ProjectPath)
+				restorePIDs := codexPaneProcessPIDs
+				stubCodexPaneProcessPIDs(t, nil, nil)
+				require.Equal(t, selectable, f.inst.resolveCodexDetectionCandidate(id, nil), "a complete empty probe lets disk recovery select the rollout")
 				require.Empty(t, f.inst.resolveCodexDetectionCandidate(id, err), "retained uncertainty cannot unlock disk recovery")
+				codexPaneProcessPIDs = restorePIDs
 			} else {
 				require.NoError(t, err)
 				want := b

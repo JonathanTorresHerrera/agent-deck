@@ -321,7 +321,11 @@ func TestCodexHomeAliasPinnedBeforeSecondObservation(t *testing.T) {
 func TestCodexFreshSwitchPreservesHomeConflict(t *testing.T) {
 	for _, mode := range []string{"conflicting_lock", "incomplete", "complete_empty"} {
 		t.Run(mode, func(t *testing.T) {
+			// An ambient account would make the instance's account equal the
+			// target and skip the history gate under test.
+			t.Setenv("AGENTDECK_ACCOUNT", "")
 			f := newSharedDaemonFixture(t)
+			require.NotEqual(t, "work", f.inst.Account)
 			foreignHome := t.TempDir()
 			path := writeRollout(t, foreignHome, uniqueSID(t), f.inst.ProjectPath, "", "", time.Now())
 			defer retainCodexReviewFiles(t, path)()
@@ -357,8 +361,14 @@ func TestCodexFreshSwitchPreservesHomeConflict(t *testing.T) {
 			storage := newTestStorage(t)
 			require.NoError(t, storage.Save([]*Instance{f.inst}))
 			result, err := executeNativeCodexSwitch(nil, f.inst, &SwitchPreview{TargetAccount: "work"}, HarnessSwitchOptions{NoStart: true, Storage: storage}, filepath.Join(t.TempDir(), "journal.json"), nil)
-			require.Error(t, err)
 			require.Nil(t, result)
+			require.ErrorContains(t, err, "verify fresh Codex session")
+			if mode == "incomplete" {
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.ErrorIs(t, err, errCodexIdentityConflict)
+			}
+			require.NotContains(t, err.Error(), "configuration is unavailable")
 			require.Zero(t, stops, "home uncertainty must refuse before stopping the source")
 			assertCodexReviewPersistence(t, storage, f.inst, "", originalAccount)
 		})

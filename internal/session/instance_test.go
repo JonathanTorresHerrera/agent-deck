@@ -3715,6 +3715,10 @@ func TestCodexLsofProbe_TimeoutBoundsHungLsof(t *testing.T) {
 
 func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 	const wantID = "019c9ffa-c9d6-7be1-9e1c-527080e68951"
+	inst, codexHome := newCodexGateInstance(t)
+	// A well-formed -F0n set naming a rollout under the instance's selected home.
+	rollout := filepath.Join(codexHome, "sessions", "2026", "07", "01", "rollout-2026-07-01T00-00-00-"+wantID+".jsonl")
+	positive := "printf 'p%s\\000\\nn" + rollout + "\\000\\n' \"$4\"\n"
 	tests := []struct {
 		name    string
 		script  string
@@ -3728,9 +3732,10 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 			wantErr: true,
 		},
 		{name: "all successful probes with no match", script: "printf 'p%s\\000\\nn/dev/null\\000\\n' \"$4\"\n"},
+		{name: "successful probe accepts positive output", script: positive, wantID: wantID},
 		{
 			name:    "command failure refuses positive output",
-			script:  "echo /tmp/sessions/2026/07/01/rollout-2026-07-01T00-00-00-" + wantID + ".jsonl\nexit 2\n",
+			script:  positive + "exit 2\n",
 			wantErr: true,
 		},
 	}
@@ -3744,7 +3749,7 @@ func TestQueryCodexSessionFromHostLsofCompleteness(t *testing.T) {
 			}
 			t.Setenv("PATH", dir)
 
-			gotID, missingDep, err := (&Instance{}).queryCodexSessionFromHostLsof([]int{123, 456})
+			gotID, missingDep, err := inst.queryCodexSessionFromHostLsof([]int{123, 456})
 			if gotID != test.wantID || (err != nil) != test.wantErr {
 				t.Fatalf("lsof probe = (%q, %q, %v), want ID %q, error=%v", gotID, missingDep, err, test.wantID, test.wantErr)
 			}
