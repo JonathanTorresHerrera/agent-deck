@@ -3302,6 +3302,13 @@ func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr 
 				return "", err
 			}
 		}
+		// The disk fallback walks this controller's Codex home. A sandboxed
+		// Codex writes its rollouts in the container's own home, a separate
+		// bind-mounted directory, so an empty container scan is not absence
+		// and no rollout found here is ever this pane's.
+		if i.IsSandboxed() {
+			return "", nil
+		}
 		var pass StatusUpdatePass
 		// Warm evidence before serializing selection; no subprocess holds the
 		// bootstrap mutex, including asynchronous startup detection.
@@ -4759,6 +4766,11 @@ func (i *Instance) updateCodexSessionForPass(excludeIDs map[string]bool, forcePr
 	// burns CPU on large histories and has no stronger ownership signal than the
 	// current binding.
 	if i.CodexSessionID != "" {
+		return missingProbeDep
+	}
+	// The scan below walks this controller's Codex home, which never holds a
+	// sandboxed Codex's rollouts: only the container probe above can bind one.
+	if i.IsSandboxed() {
 		return missingProbeDep
 	}
 

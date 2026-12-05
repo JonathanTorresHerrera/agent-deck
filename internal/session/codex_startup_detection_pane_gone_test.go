@@ -105,6 +105,37 @@ func TestCodexStartupDetectionStopsWhenPaneGone(t *testing.T) {
 		require.Equal(t, foreign, owner)
 	})
 
+	// A sandboxed Codex writes its rollouts in the container's own home, a
+	// separate bind-mounted directory. An empty container scan is not absence,
+	// and no rollout in this controller's home is ever the pane's: startup must
+	// not run the disk fallback there.
+	t.Run("sandboxed_pane_present", func(t *testing.T) {
+		inst, _, tmuxCalls := setup(t)
+		inst.Sandbox = &SandboxConfig{Enabled: true}
+		inst.SandboxContainer = "synthetic"
+		presenceReads := 0
+		codexTmuxSessionPresence = func(*tmux.Session) (bool, error) {
+			presenceReads++
+			return true, nil
+		}
+
+		// The container probe's complete, empty result; no container is contacted.
+		got, err, _ := inst.detectCodexSessionAttempt(func() (string, string, error) { return "", "", nil })
+
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.Equal(t, 1, presenceReads, "the launch guard ran; the disk scan did not")
+		assert.Empty(t, inst.CodexSessionID, "a sandboxed launch adopted a controller-home rollout")
+		assert.True(t, inst.CodexDetectedAt.IsZero())
+		calls, readErr := os.ReadFile(tmuxCalls)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatal(readErr)
+		}
+		assert.NotContains(t, string(calls), "set-environment", "nothing may reach the tmux environment")
+		owner, claimed := claimOf(t, inst)
+		assert.False(t, claimed, "recorded an ownership claim on %q", owner)
+	})
+
 	// The launch can end while the disk scan runs: the rollout it selected is
 	// then a guess for an ended launch and must not be claimed or published.
 	t.Run("ended_during_scan", func(t *testing.T) {

@@ -179,3 +179,38 @@ func TestIssue2394_BootstrapScanStillRunsWithoutLiveProcess(t *testing.T) {
 		t.Fatalf("CodexSessionID = %q, want the scanned rollout %q", inst.CodexSessionID, prior)
 	}
 }
+
+// A sandboxed Codex writes its rollouts in the container's own home, a
+// separate bind-mounted directory, so this controller's sessions tree never
+// holds them: the status pass's disk fallback there could only adopt another
+// conversation. The host control shows the fixture reaches that scan.
+// CI only: the probe is on its throttle, so no container is contacted.
+func TestIssue2394_SandboxStatusSkipsControllerHomeDiskScan(t *testing.T) {
+	for _, sandboxed := range []bool{false, true} {
+		name := "host_control"
+		if sandboxed {
+			name = "sandboxed"
+		}
+		t.Run(name, func(t *testing.T) {
+			inst, codexHome := newUnboundCodexForBootstrap(t)
+			foreign := uniqueSID(t)
+			seedProjectRollout(t, codexHome, foreign, inst.ProjectPath)
+			stubCodexPaneProcessPIDs(t, nil, nil)
+			stubCodexPaneOpenPaths(t, nil, nil)
+			if sandboxed {
+				inst.Sandbox = &SandboxConfig{Enabled: true}
+				inst.SandboxContainer = "synthetic"
+			}
+
+			inst.UpdateCodexSession(map[string]bool{})
+
+			want := foreign
+			if sandboxed {
+				want = ""
+			}
+			if inst.CodexSessionID != want {
+				t.Fatalf("CodexSessionID = %q, want %q (controller-home rollout %q)", inst.CodexSessionID, want, foreign)
+			}
+		})
+	}
+}
