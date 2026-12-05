@@ -269,7 +269,13 @@ func TestCodexSwitchUnavailableDiscoveryRefusesPreflightExport(t *testing.T) {
 	}
 	failure := errors.New("synthetic unavailable pane discovery")
 	stubCodexPaneOpenPaths(t, nil, failure)
-	stubCodexPaneProcessPIDs(t, nil, failure)
+	pidCalls := 0
+	restorePIDs := codexPaneProcessPIDs
+	t.Cleanup(func() { codexPaneProcessPIDs = restorePIDs })
+	codexPaneProcessPIDs = func(*Instance) ([]int, error) {
+		pidCalls++
+		return nil, failure
+	}
 	storage := newTestStorage(t)
 	require.NoError(t, storage.Save([]*Instance{f.inst}))
 	targetHome := filepath.Join(filepath.Dir(f.home), "target-account")
@@ -277,6 +283,7 @@ func TestCodexSwitchUnavailableDiscoveryRefusesPreflightExport(t *testing.T) {
 	priorAccount := f.inst.Account
 	_, err := ExecuteHarnessSwitch(cfg, f.inst, HarnessSwitchOptions{Target: SwitchPreviewTarget{Harness: "codex", Account: "work"}, NoStart: true, Storage: storage})
 	require.ErrorIs(t, err, failure)
+	require.Positive(t, pidCalls, "the switch must reach pane process discovery")
 	require.Equal(t, priorAccount, f.inst.Account)
 	require.Equal(t, old, f.inst.CodexSessionID)
 	rows, _, err := storage.LoadLite()
