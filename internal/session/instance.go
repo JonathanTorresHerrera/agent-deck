@@ -4004,13 +4004,19 @@ func (i *Instance) acceptedCodexSessionIDFromOutput(output []byte) (string, erro
 // a same-ID copy in the selected home. Keep the broader path recognizer used
 // by switch conflict detection separate from this selected-home boundary.
 func (i *Instance) acceptedCodexHostRollout(path string) (string, error) {
-	path = strings.TrimSuffix(path, " (deleted)")
+	path, deleted := strings.CutSuffix(path, " (deleted)")
 	id := codexRolloutFileID(path)
 	if id == "" {
 		return "", nil
 	}
 	if !filepath.IsAbs(path) || !codexPathInSessions(path, i.getCodexHomeDir()) {
 		return "", errCodexProbeForeignHome
+	}
+	if deleted {
+		// A deleted descriptor is not the replacement now occupying its old
+		// name, and an ID lookup cannot reach it either. Without its own
+		// metadata nothing excludes it: it stays competing evidence.
+		return id, nil
 	}
 	if head, ok := readCodexRolloutHead(path); ok {
 		if head.ID != "" && head.ID != id {

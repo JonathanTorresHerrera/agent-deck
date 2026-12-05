@@ -26,7 +26,7 @@ func codexLsofFixtureOutput(pid int, paths []string) []byte {
 }
 
 func TestCodexLiveStatusHome(t *testing.T) {
-	for _, mode := range []string{"selected", "selected_deleted", "foreign", "foreign_deleted", "same_id_two_homes", "selected_alias", "alias_escape", "fresh_writer_lock", "incomplete", "unknown_origin"} {
+	for _, mode := range []string{"selected", "selected_deleted", "foreign", "foreign_deleted", "same_id_two_homes", "selected_alias", "alias_escape", "fresh_writer_lock", "own_rollout_foreign_lock", "incomplete", "unknown_origin"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSharedDaemonFixture(t)
 			bound, id := uniqueSID(t), uniqueSID(t)
@@ -40,7 +40,9 @@ func TestCodexLiveStatusHome(t *testing.T) {
 			want := id
 			switch mode {
 			case "selected_deleted":
-				paths = []string{path + " (deleted)"}
+				// The kernel reports the unlinked file by its resolved old name.
+				paths = []string{canonicalDir(path) + " (deleted)"}
+				require.NoError(t, os.Remove(path))
 			case "foreign":
 				paths, want = []string{foreign}, ""
 			case "foreign_deleted":
@@ -60,6 +62,10 @@ func TestCodexLiveStatusHome(t *testing.T) {
 			case "fresh_writer_lock":
 				fresh := uniqueSID(t)
 				paths, want = []string{f.lock(fresh)}, fresh
+			case "own_rollout_foreign_lock":
+				// A fresh writer in another home holds only its lock, so the
+				// selected home's rollout cannot name the pane's thread.
+				paths, want = []string{path, filepath.Join(t.TempDir(), "thread-writer-locks", uniqueSID(t)+".lock")}, ""
 			case "incomplete":
 				probeErr, want = errors.New("synthetic incomplete descriptors"), ""
 			case "unknown_origin":
@@ -73,6 +79,12 @@ func TestCodexLiveStatusHome(t *testing.T) {
 				// Broad recognition is still needed by switch conflict detection.
 				require.Equal(t, id, codexRolloutThreadInHome(foreign, f.home))
 				require.False(t, codexPathInSessions(foreign, f.home))
+			}
+			if mode == "own_rollout_foreign_lock" {
+				stubCodexPaneProcessPIDs(t, []int{101}, nil)
+				threadID, live := f.inst.liveCodexBootstrapEvidence()
+				require.True(t, live)
+				require.Empty(t, threadID)
 			}
 			require.Equal(t, bound, f.inst.CodexSessionID)
 			require.Equal(t, f.home, f.inst.runtimeCodexHome)
@@ -98,7 +110,8 @@ func TestCodexSharedStatusHome(t *testing.T) {
 			want := mode == "selected_bound" || mode == "selected_deleted" || mode == "selected_alias"
 			switch mode {
 			case "selected_deleted":
-				shared = []string{selected + " (deleted)"}
+				shared = []string{canonicalDir(selected) + " (deleted)"}
+				require.NoError(t, os.Remove(selected))
 			case "foreign_bound":
 				shared = []string{foreign}
 			case "foreign_deleted":
@@ -141,10 +154,38 @@ func TestCodexSharedStatusHome(t *testing.T) {
 	}
 }
 
+// A daemon scan makes status re-read the pane's own descriptors. An other-home
+// writer lock seen on the first read cannot be erased by that narrower refresh.
+func TestCodexStatusRefreshKeepsForeignLock(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	id := uniqueSID(t)
+	f.inst.CodexSessionID, f.inst.runtimeCodexHome = id, f.home
+	path := f.rollout(t, id)
+	lock := filepath.Join(t.TempDir(), "thread-writer-locks", uniqueSID(t)+".lock")
+	f.pane(t, nil, []string{path})
+	seedCodexClaims(t, f.inst, nil)
+	ownReads := 0
+	codexProcessOpenFiles = func(pid int) ([]string, error) {
+		if pid == 101 {
+			return []string{path}, nil
+		}
+		ownReads++
+		if ownReads == 1 {
+			return []string{path, lock}, nil
+		}
+		return []string{path}, nil
+	}
+	previous := codexPaneOpenPaths
+	t.Cleanup(func() { codexPaneOpenPaths = previous })
+	codexPaneOpenPaths = (*Instance).openCodexProcessPaths
+	require.Empty(t, f.inst.LiveCodexThreadID())
+	require.Equal(t, id, f.inst.CodexSessionID)
+}
+
 func TestCodexRotationHome(t *testing.T) {
 	for _, adapter := range []string{"native", "procfd", "lsof"} {
 		t.Run(adapter, func(t *testing.T) {
-			for _, mode := range []string{"selected", "selected_deleted", "foreign", "foreign_deleted", "same_id_two_homes", "selected_alias", "alias_escape", "unknown_origin"} {
+			for _, mode := range []string{"selected", "selected_deleted", "deleted_exec_replacement", "foreign", "foreign_deleted", "same_id_two_homes", "selected_alias", "alias_escape", "unknown_origin"} {
 				t.Run(mode, func(t *testing.T) {
 					f := newSharedDaemonFixture(t)
 					id := uniqueSID(t)
@@ -153,9 +194,19 @@ func TestCodexRotationHome(t *testing.T) {
 					foreign := writeRollout(t, t.TempDir(), id, f.inst.ProjectPath, "", "", time.Now())
 					paths := []string{selected}
 					want := mode == "selected" || mode == "selected_deleted" || mode == "selected_alias"
+					wantErr := errCodexProbeForeignHome
 					switch mode {
 					case "selected_deleted":
-						paths = []string{selected + " (deleted)"}
+						paths = []string{canonicalDir(selected) + " (deleted)"}
+						require.NoError(t, os.Remove(selected))
+					case "deleted_exec_replacement":
+						// A same-ID exec rollout now at the unlinked name is not the
+						// held file. It cannot exclude that file, so a second
+						// conversation leaves the probe ambiguous.
+						paths, wantErr = []string{canonicalDir(selected) + " (deleted)", f.rollout(t, uniqueSID(t))}, errCodexProbeAmbiguous
+						require.NoError(t, os.Remove(selected))
+						header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q,"source":"exec"}}`+"\n", id, f.inst.ProjectPath)
+						require.NoError(t, os.WriteFile(selected, []byte(header), 0o600))
 					case "foreign":
 						paths = []string{foreign}
 					case "foreign_deleted":
@@ -208,7 +259,7 @@ func TestCodexRotationHome(t *testing.T) {
 						require.NoError(t, err)
 						require.Equal(t, id, got)
 					} else {
-						require.ErrorIs(t, err, errCodexProbeForeignHome)
+						require.ErrorIs(t, err, wantErr)
 						require.Empty(t, got)
 					}
 					require.Empty(t, f.inst.CodexSessionID)

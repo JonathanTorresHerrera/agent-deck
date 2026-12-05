@@ -75,8 +75,10 @@ func (i *Instance) openCodexProcessPaths() ([]string, error) {
 		return own, probeErr
 	}
 	// A narrower second observation cannot erase an already observed own
-	// conversation conflict. Preserve it even if the daemon scan failed.
-	if _, conflict := codexThreadIdentityFromPaths(own, i.getCodexHomeDir()); conflict || !codexStatusPathsInHome(own, i.getCodexHomeDir()) {
+	// conversation conflict or other-home writer lock. Preserve it even if
+	// the daemon scan failed.
+	home := i.getCodexHomeDir()
+	if _, conflict := codexThreadIdentityFromPaths(own, home); conflict || !codexStatusPathsInHome(own, home) || codexOwnWriterLockHomeError(own, home) != nil {
 		return own, nil
 	}
 	if sharedErr != nil {
@@ -158,6 +160,11 @@ func (i *Instance) liveCodexThreadIDLocked() string {
 	}
 	home := i.getCodexHomeDir()
 	if !codexStatusPathsInHome(paths, home) {
+		return ""
+	}
+	// An own writer lock in another home can name the pane's thread before
+	// that home has a rollout. A rollout in this home cannot outweigh it.
+	if codexOwnWriterLockHomeError(paths, home) != nil {
 		return ""
 	}
 	id, _ := codexThreadIdentityFromPaths(paths, home)
