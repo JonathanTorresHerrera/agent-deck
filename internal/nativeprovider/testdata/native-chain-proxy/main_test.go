@@ -5,11 +5,57 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
 	native "github.com/asheshgoplani/agent-deck/internal/nativeprovider"
 )
+
+func TestChainClosesBeforePublication(t *testing.T) {
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: t.TempDir() + "/proxy.sock", Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = closeThenPublish(listener.Close, func() error {
+		called = true
+		if conn, err := listener.AcceptUnix(); !errors.Is(err, net.ErrClosed) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatal("publication reached a listener that was not closed")
+		}
+		return nil
+	})
+	if err != nil || !called {
+		t.Fatal("successful listener cleanup must allow publication")
+	}
+}
+
+func TestChainCloseFailureRefusesPublication(t *testing.T) {
+	called := false
+	err := closeThenPublish(func() error { return closed }, func() error {
+		called = true
+		return nil
+	})
+	if err == nil || called {
+		t.Fatal("listener close failure published success")
+	}
+}
+
+func TestChainPreservesPublicationFailure(t *testing.T) {
+	closedListener := false
+	cause := errors.New("publication failed")
+	err := closeThenPublish(func() error { closedListener = true; return nil }, func() error { return cause })
+	if !closedListener || !errors.Is(err, cause) {
+		t.Fatal("publication failure or listener cleanup was lost")
+	}
+}
 
 func TestAcceptedConnectionKeepsOriginalCutoff(t *testing.T) {
 	for _, tc := range []struct {

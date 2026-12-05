@@ -341,3 +341,116 @@ func TestCodexSwitchCachedID(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexLockHome(t *testing.T) {
+	for _, mode := range []string{"fresh_other_home", "same_id_other_home", "peer_other_home", "reversed_other_home", "malformed_other_home", "mismatched_subagent", "cached_subagent_elsewhere", "invalid_lock_name", "fresh_same_home", "matching_same_home", "no_lock", "subagent_other_home", "exec_other_home"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSharedDaemonFixture(t)
+			cached, owned, other := uniqueSID(t), uniqueSID(t), uniqueSID(t)
+			f.inst.CodexSessionID = cached
+			f.inst.runtimeCodexHome = f.home
+			cachedPath := f.rollout(t, cached)
+			ownPath := f.rollout(t, owned)
+			lockHome := filepath.Join(filepath.Dir(f.home), "other-home")
+			if mode == "matching_same_home" || mode == "fresh_same_home" {
+				lockHome = f.home
+			}
+			if mode == "same_id_other_home" || mode == "matching_same_home" {
+				other = owned
+			}
+			lockPath := filepath.Join(lockHome, "thread-writer-locks", other+".lock")
+			if mode == "invalid_lock_name" {
+				lockPath = filepath.Join(lockHome, "thread-writer-locks", "invalid.lock")
+			}
+			before := map[string][]byte{}
+			preserved := []string{cachedPath, ownPath}
+			if mode == "subagent_other_home" || mode == "exec_other_home" || mode == "mismatched_subagent" || mode == "malformed_other_home" {
+				parent, source := owned, `"cli"`
+				if mode == "exec_other_home" {
+					parent, source = "", `"exec"`
+				}
+				path := writeRolloutSource(t, lockHome, other, f.inst.ProjectPath, parent, source, "", time.Now().Add(-48*time.Hour))
+				body, err := os.ReadFile(path)
+				require.NoError(t, err)
+				if mode == "mismatched_subagent" {
+					body = []byte(strings.ReplaceAll(string(body), other, uniqueSID(t)))
+				} else if mode == "malformed_other_home" {
+					body = []byte("malformed rollout\n")
+				}
+				require.NoError(t, os.WriteFile(path, body, 0o600))
+				preserved = append(preserved, path)
+			}
+			if mode == "cached_subagent_elsewhere" {
+				path := f.subagentRollout(t, other, owned)
+				meta, ok := codexThreadMetaForSession(other, f.home)
+				require.True(t, ok)
+				require.Equal(t, "subagent", meta.ThreadSource)
+				preserved = append(preserved, path)
+			}
+			for _, path := range preserved {
+				body, err := os.ReadFile(path)
+				require.NoError(t, err)
+				before[path] = body
+			}
+			paths := []string{ownPath, lockPath}
+			if mode == "reversed_other_home" {
+				paths = []string{lockPath, ownPath}
+			} else if mode == "no_lock" {
+				paths = []string{ownPath}
+			}
+			stubCodexPaneOpenPaths(t, paths, nil)
+			stubCodexPaneProcessPIDs(t, []int{100}, nil)
+			rows := []*Instance{f.inst}
+			if mode == "peer_other_home" {
+				peer := NewInstanceWithTool("peer", f.inst.ProjectPath, "codex")
+				peer.CodexSessionID = other
+				rows = append(rows, peer)
+			}
+			excluded := codexThreadsOwnedByPeers(f.inst, rows)
+			if mode == "peer_other_home" {
+				require.True(t, excluded[other], "peer exclusion must not erase contradictory own lock evidence")
+			}
+			storage := newTestStorage(t)
+			require.NoError(t, storage.Save(rows))
+			priorAccount := f.inst.Account
+			allowed := mode == "matching_same_home" || mode == "no_lock" || mode == "subagent_other_home" || mode == "exec_other_home"
+			id, resolveErr := resolveCurrentCodexIdentityInHome(f.inst, excluded, f.home)
+			require.Equal(t, allowed, observeNativeCodexResume(f.inst, owned, f.home))
+			reconcileErr := reconcileCodexSwitchBinding(f.inst, storage)
+			wantID := cached
+			if allowed {
+				require.NoError(t, resolveErr)
+				require.NoError(t, reconcileErr)
+				require.Equal(t, owned, id)
+				wantID = owned
+			} else {
+				require.Error(t, resolveErr)
+				require.Error(t, reconcileErr)
+				require.Empty(t, id)
+			}
+			require.Equal(t, wantID, f.inst.CodexSessionID)
+			require.Equal(t, f.home, f.inst.runtimeCodexHome)
+			require.Equal(t, priorAccount, f.inst.Account)
+			reloaded, _, err := storage.LoadLite()
+			require.NoError(t, err)
+			require.Len(t, reloaded, len(rows))
+			for _, row := range reloaded {
+				if row.ID == f.inst.ID {
+					require.Equal(t, wantID, row.CodexSessionID, "the identity decision must survive a fresh registry read")
+					require.Equal(t, priorAccount, row.Account)
+				} else {
+					require.Equal(t, rows[1].ID, row.ID)
+					require.Equal(t, other, row.CodexSessionID)
+				}
+			}
+			for path, body := range before {
+				after, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, body, after, "identity and readiness checks must preserve every rollout")
+			}
+			if mode == "fresh_other_home" || mode == "cached_subagent_elsewhere" {
+				require.Empty(t, codexRolloutPathInHome(other, lockHome), "a conflicting fresh lock must remain unflushed")
+			}
+		})
+	}
+}

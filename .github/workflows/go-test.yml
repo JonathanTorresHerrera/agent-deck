@@ -138,6 +138,8 @@ jobs:
         timeout-minutes: 1
         run: |
           unformatted="$(gofmt -l tools/visualcheck/steps.go tools/visualcheck/capture.go tools/visualcheck/main_test.go tests/eval/harness/prebuilt_test.go \
+            tests/eval/harness/runbounded.go tests/eval/harness/runbounded_test.go \
+            tests/eval/harness/prepare.go tests/eval/harness/prepare_test.go tests/eval/session/select_flag_test.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main.go \
             internal/nativeprovider/testdata/native-app-answer-proxy/main_test.go \
             internal/nativeprovider/testdata/native-chain-proxy/main.go \
@@ -146,6 +148,7 @@ jobs:
             internal/session/codex_live_thread_test.go \
             internal/session/codex_shared_daemon.go internal/session/codex_shared_daemon_test.go \
             internal/session/codex_host_probe_evidence_test.go \
+            internal/session/codex_process_edge_probe_test.go internal/session/claude_response_alias_peer_test.go \
             internal/session/codex_probe_completeness_test.go internal/session/codex_proc_fd_completeness_test.go \
             internal/session/codex_native_probe_completeness_test.go internal/session/codex_docker_zombie_probe_test.go \
             internal/session/codex_switch_bound_shared_test.go internal/session/codex_title_thread_rebind_test.go \

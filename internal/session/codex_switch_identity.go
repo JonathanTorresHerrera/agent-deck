@@ -36,6 +36,9 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 		if liveHome != "" {
 			home = liveHome
 		}
+		if err := codexOwnWriterLockHomeError(paths, home); err != nil {
+			return "", err
+		}
 	}
 	if requiredHome != "" && canonicalDir(home) != canonicalDir(requiredHome) {
 		return "", fmt.Errorf("Codex runtime home changed during identity observation; refusing to pair thread and home")
@@ -313,6 +316,9 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 	if err != nil {
 		return false
 	}
+	if codexOwnWriterLockHomeError(paths, home) != nil {
+		return false
+	}
 	expected := codexRolloutPathInHome(id, home)
 	if expected == "" {
 		return false
@@ -339,6 +345,37 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 		}
 	}
 	return false
+}
+
+// Check own locks before filtering paths to a chosen home. A fresh composer
+// can hold a different home's lock before writing any rollout, so rollout-only
+// home discovery cannot establish that the chosen home is unambiguous.
+func codexOwnWriterLockHomeError(paths []string, home string) error {
+	lockDir := canonicalDir(codexWriterLockDir(home))
+	for _, path := range paths {
+		dir := filepath.Dir(path)
+		if filepath.Base(dir) != "thread-writer-locks" {
+			continue
+		}
+		name := filepath.Base(path)
+		id := strings.TrimSuffix(name, ".lock")
+		if id == name || validateExactSessionID(id) != nil {
+			return fmt.Errorf("incomplete Codex runtime home: invalid process-owned writer lock")
+		}
+		// Only positively identified non-conversation metadata may exclude a
+		// lock. Missing or unreadable rollout metadata keeps it as evidence.
+		rollout := codexRolloutPathInHome(id, filepath.Dir(dir))
+		if head, ok := readCodexRolloutHead(rollout); ok && head.ID == id {
+			meta := readCodexRolloutThreadMeta(rollout)
+			if head.Subagent || (meta.valid && meta.Exec) {
+				continue
+			}
+		}
+		if canonicalDir(dir) != lockDir {
+			return fmt.Errorf("ambiguous Codex runtime home: process-owned writer lock in another home; refusing to pair thread and home")
+		}
+	}
+	return nil
 }
 
 // Read only native process-owned rollout paths. A tmux server's environment

@@ -62,7 +62,10 @@ func runPreparedTests(prepare func() (string, error), run func() int, cleanup fu
 // Reuse the harness's existing process-group cancellation and reaping. A nil
 // ProcessState (start failure), signal/timeout, or nonzero exit is still failure.
 func runFixtureBuild(cmd *exec.Cmd, timeout time.Duration) error {
-	output := RunBounded(cmd, timeout)
+	output, timedOut := RunBounded(cmd, timeout)
+	if timedOut {
+		return fmt.Errorf("go build timed out: %s", output)
+	}
 	if cmd.ProcessState == nil {
 		return fmt.Errorf("go build could not start: %s", output)
 	}

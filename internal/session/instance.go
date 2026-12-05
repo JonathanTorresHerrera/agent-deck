@@ -4022,6 +4022,15 @@ case "${1##*/}" in
 		done
 		if [ "$#" -eq 0 ]; then printf 'incomplete\n'; exit 0; fi
 		case "$1" in
+			-e|--eval|-p|--print)
+				# These known Node modes do not identify a script owner. Keep
+				# possible Codex/package launchers uncertain, and verify the
+				# kernel runtime before excluding an unrelated eval process.
+				[ "$#" -ge 2 ] || { printf 'incomplete\n'; exit 0; }
+				for arg in "$@"; do
+					case "$arg" in *[cC][oO][dD][eE][xX]*|*/app-server-daemon/*) printf 'incomplete\n'; exit 0 ;; esac
+				done
+				printf 'unrelated-node\n'; exit 0 ;;
 			''|-*) printf 'incomplete\n'; exit 0 ;;
 			*/app-server-daemon/*) printf 'shared-node\n'; exit 0 ;;
 		esac
@@ -8658,10 +8667,12 @@ func (i *Instance) claudeResponsePathBelongsToPeer(candidate, path string, peers
 	info, infoErr := os.Stat(path)
 	for _, peer := range peers {
 		if peer == nil || peer == i || (i.ID != "" && peer.ID == i.ID) ||
-			!IsClaudeCompatible(peer.Tool) || !peer.TranscriptIsResolvableLocally() || peer.ClaudeSessionID != candidate {
+			!IsClaudeCompatible(peer.Tool) || !peer.TranscriptIsResolvableLocally() || peer.ClaudeSessionID == "" {
 			continue
 		}
-		peerPath := resolveClaudeTranscriptPath(configDir, peer.ProjectPath, candidate)
+		// A different transcript name can be a hard link or symlink to the
+		// peer's file. Compare each peer's own resolved identity before read.
+		peerPath := resolveClaudeTranscriptPath(configDir, peer.ProjectPath, peer.ClaudeSessionID)
 		if peerPath == "" {
 			continue
 		}

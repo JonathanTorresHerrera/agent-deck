@@ -10,7 +10,8 @@ import (
 
 // RunBounded starts cmd in its own process group, captures combined
 // stdout+stderr, and guarantees the process AND its children are killed within
-// timeout. It returns whatever output was captured before exit/kill.
+// timeout. It returns captured output and whether the deadline fired, including
+// when the parent exited successfully but a child kept an output pipe open.
 //
 // This exists for invocations that may launch the agent-deck TUI. The TUI
 // never exits on its own in a non-PTY harness, so a plain cmd.CombinedOutput()
@@ -19,7 +20,7 @@ import (
 // test. Observed in the wild as orphaned `agent-deck -g work --select beta`
 // processes lingering from agent-deck-eval-bin temp dirs. Setpgid + a
 // group-wide SIGKILL on timeout closes that leak.
-func RunBounded(cmd *exec.Cmd, timeout time.Duration) []byte {
+func RunBounded(cmd *exec.Cmd, timeout time.Duration) ([]byte, bool) {
 	var buf bytes.Buffer
 	// Stdout == Stderr (same writer) makes os/exec reuse a single child fd and
 	// a single copy goroutine, so concurrent writes can't race the buffer —
@@ -32,20 +33,27 @@ func RunBounded(cmd *exec.Cmd, timeout time.Duration) []byte {
 
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(&buf, "\n[RunBounded] start error: %v", err)
-		return buf.Bytes()
+		return buf.Bytes(), false
 	}
+	// Record only the process this invocation actually started. Never derive a
+	// process-group target from an unchecked or subsequently replaced handle.
+	spawnedPID := cmd.Process.Pid
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
+	timedOut := false
 	select {
 	case <-done:
 		// Exited on its own before the deadline.
 	case <-time.After(timeout):
+		timedOut = true
 		// SIGKILL the whole process group (negative pid), then reap so the
 		// copy goroutine finishes and buf is safe to read.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if spawnedPID > 1 {
+			_ = syscall.Kill(-spawnedPID, syscall.SIGKILL)
+		}
 		<-done
 	}
-	return buf.Bytes()
+	return buf.Bytes(), timedOut
 }

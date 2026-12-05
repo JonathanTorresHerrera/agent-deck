@@ -1125,93 +1125,95 @@ func TestFiniteOptionRemainsAvailableWhenOtherIsLocalOnly(t *testing.T) {
 func TestPublicationAnchorsCreatedInodeAcrossLinkTransitions(t *testing.T) {
 	for _, kind := range []string{"unchanged", "pending-before-link", "pending-after-link", "final-after-link", "content-after-link", "extra-link"} {
 		t.Run(kind, func(t *testing.T) {
-			root := privateStoreRoot(t)
-			if os.Chmod(root, 0700) != nil {
-				t.Fatal("root")
-			}
-			store, err := openStore(root)
-			if err != nil {
-				t.Fatal("store")
-			}
-			defer store.close(nil)
-			name := "app-proxy-ready.json"
-			pending := "." + name + ".pending"
-			value := map[string]any{"accepted": false}
-			raw, _ := json.Marshal(value)
-			links, unlinks, syncs, injected := 0, 0, 0, 0
-			var original unix.Stat_t
-			replace := func(target string) {
-				if os.Rename(filepath.Join(root, target), filepath.Join(root, "retained-"+target)) != nil {
-					t.Fatal("controlled rename")
+			synctest.Test(t, func(t *testing.T) {
+				root := privateStoreRoot(t)
+				if os.Chmod(root, 0700) != nil {
+					t.Fatal("root")
 				}
-				if os.WriteFile(filepath.Join(root, target), raw, 0600) != nil {
-					t.Fatal("equal-byte replacement")
+				store, err := openStore(root)
+				if err != nil {
+					t.Fatal("store")
 				}
-				injected++
-			}
-			ops := publicationOps{
-				link: func(from int, old string, to int, next string, flags int) error {
-					links++
-					if from != store.fd || to != store.fd || old != pending || next != name || flags != 0 {
-						t.Fatal("fixed link changed")
+				defer store.close(nil)
+				name := "app-proxy-ready.json"
+				pending := "." + name + ".pending"
+				value := map[string]any{"accepted": false}
+				raw, _ := json.Marshal(value)
+				links, unlinks, syncs, injected := 0, 0, 0, 0
+				var original unix.Stat_t
+				replace := func(target string) {
+					if os.Rename(filepath.Join(root, target), filepath.Join(root, "retained-"+target)) != nil {
+						t.Fatal("controlled rename")
 					}
-					if statAt(from, old, &original, atSymlinkNoFollow) != nil || original.Nlink != 1 {
-						t.Fatal("original pending inode")
+					if os.WriteFile(filepath.Join(root, target), raw, 0600) != nil {
+						t.Fatal("equal-byte replacement")
 					}
-					if kind == "pending-before-link" {
-						replace(pending)
-					}
-					return linkAt(from, old, to, next, flags)
-				},
-				unlink: func(fd int, target string, flags int) error {
-					unlinks++
-					var current unix.Stat_t
-					if fd != store.fd || target != pending || flags != 0 || statAt(fd, target, &current, atSymlinkNoFollow) != nil || current.Dev != original.Dev || current.Ino != original.Ino || current.Nlink != 2 {
-						t.Fatal("unowned pending removal")
-					}
-					return unlinkAt(fd, target, flags)
-				},
-				sync: func(fd int) error {
-					syncs++
-					if syncs == 1 {
-						switch kind {
-						case "pending-after-link":
-							replace(pending)
-						case "final-after-link":
-							replace(name)
-						case "content-after-link":
-							if os.WriteFile(filepath.Join(root, pending), []byte(`{"accepted":true}`), 0600) != nil {
-								t.Fatal("content change")
-							}
-							injected++
-						case "extra-link":
-							if os.Link(filepath.Join(root, pending), filepath.Join(root, "extra")) != nil {
-								t.Fatal("extra link")
-							}
-							injected++
+					injected++
+				}
+				ops := publicationOps{
+					link: func(from int, old string, to int, next string, flags int) error {
+						links++
+						if from != store.fd || to != store.fd || old != pending || next != name || flags != 0 {
+							t.Fatal("fixed link changed")
 						}
+						if statAt(from, old, &original, atSymlinkNoFollow) != nil || original.Nlink != 1 {
+							t.Fatal("original pending inode")
+						}
+						if kind == "pending-before-link" {
+							replace(pending)
+						}
+						return linkAt(from, old, to, next, flags)
+					},
+					unlink: func(fd int, target string, flags int) error {
+						unlinks++
+						var current unix.Stat_t
+						if fd != store.fd || target != pending || flags != 0 || statAt(fd, target, &current, atSymlinkNoFollow) != nil || current.Dev != original.Dev || current.Ino != original.Ino || current.Nlink != 2 {
+							t.Fatal("unowned pending removal")
+						}
+						return unlinkAt(fd, target, flags)
+					},
+					sync: func(fd int) error {
+						syncs++
+						if syncs == 1 {
+							switch kind {
+							case "pending-after-link":
+								replace(pending)
+							case "final-after-link":
+								replace(name)
+							case "content-after-link":
+								if os.WriteFile(filepath.Join(root, pending), []byte(`{"accepted":true}`), 0600) != nil {
+									t.Fatal("content change")
+								}
+								injected++
+							case "extra-link":
+								if os.Link(filepath.Join(root, pending), filepath.Join(root, "extra")) != nil {
+									t.Fatal("extra link")
+								}
+								injected++
+							}
+						}
+						return unix.Fsync(fd)
+					},
+				}
+				err = store.publishWith(name, value, time.Now().Add(time.Second), ops)
+				if links != 1 {
+					t.Fatal("publication transition not reached")
+				}
+				if kind == "unchanged" {
+					var final unix.Stat_t
+					if err != nil || unlinks != 1 || syncs != 2 || injected != 0 || !store.absent(pending) || statAt(store.fd, name, &final, atSymlinkNoFollow) != nil || final.Ino != original.Ino || final.Dev != original.Dev || final.Nlink != 1 {
+						t.Fatal("owned publication failed")
 					}
-					return unix.Fsync(fd)
-				},
-			}
-			err = store.publishWith(name, value, time.Now().Add(time.Second), ops)
-			if links != 1 {
-				t.Fatal("publication transition not reached")
-			}
-			if kind == "unchanged" {
-				var final unix.Stat_t
-				if err != nil || unlinks != 1 || syncs != 2 || injected != 0 || !store.absent(pending) || statAt(store.fd, name, &final, atSymlinkNoFollow) != nil || final.Ino != original.Ino || final.Dev != original.Dev || final.Nlink != 1 {
-					t.Fatal("owned publication failed")
+					got, e := store.read(name)
+					if e != nil || !bytes.Equal(got, raw) {
+						t.Fatal("published body")
+					}
+				} else {
+					if err == nil || unlinks != 0 || injected != 1 || store.absent(pending) {
+						t.Fatal("substituted staging custody accepted or removed")
+					}
 				}
-				got, e := store.read(name)
-				if e != nil || !bytes.Equal(got, raw) {
-					t.Fatal("published body")
-				}
-			} else {
-				if err == nil || unlinks != 0 || injected != 1 || store.absent(pending) {
-					t.Fatal("substituted staging custody accepted or removed")
-				}
-			}
+			})
 		})
 	}
 }
@@ -1469,63 +1471,65 @@ func TestPrivateStoreRootDoesNotInheritSymlinkedTempBase(t *testing.T) {
 func TestFailedPublicationRevokesOnlyItsCreatedRecord(t *testing.T) {
 	for _, kind := range []string{"second-sync", "foreign-final"} {
 		t.Run(kind, func(t *testing.T) {
-			root := privateStoreRoot(t)
-			store, err := openStore(root)
-			if err != nil {
-				t.Fatal("store")
-			}
-			defer store.close(nil)
-			name := "app-proxy-answer.json"
-			foreign := []byte(`{"foreign":true}`)
-			var replacement unix.Stat_t
-			syncs := 0
-			ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: func(fd int) error {
-				syncs++
-				if syncs == 2 {
-					if _, err := os.Lstat(filepath.Join(root, "."+name+".pending")); !errors.Is(err, os.ErrNotExist) {
-						t.Fatal("second sync must follow removal of the pending name")
-					}
-					created, err := os.ReadFile(filepath.Join(root, name))
-					if err != nil || !bytes.Equal(created, []byte(`{"status":"passed"}`)) {
-						t.Fatal("second sync must follow creation of the final record")
-					}
-					if kind == "foreign-final" {
-						if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-created")) != nil || os.WriteFile(filepath.Join(root, name), foreign, 0600) != nil || statAt(fd, name, &replacement, atSymlinkNoFollow) != nil {
-							t.Fatal("controlled foreign replacement")
+			synctest.Test(t, func(t *testing.T) {
+				root := privateStoreRoot(t)
+				store, err := openStore(root)
+				if err != nil {
+					t.Fatal("store")
+				}
+				defer store.close(nil)
+				name := "app-proxy-answer.json"
+				foreign := []byte(`{"foreign":true}`)
+				var replacement unix.Stat_t
+				syncs := 0
+				ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: func(fd int) error {
+					syncs++
+					if syncs == 2 {
+						if _, err := os.Lstat(filepath.Join(root, "."+name+".pending")); !errors.Is(err, os.ErrNotExist) {
+							t.Fatal("second sync must follow removal of the pending name")
 						}
+						created, err := os.ReadFile(filepath.Join(root, name))
+						if err != nil || !bytes.Equal(created, []byte(`{"status":"passed"}`)) {
+							t.Fatal("second sync must follow creation of the final record")
+						}
+						if kind == "foreign-final" {
+							if os.Rename(filepath.Join(root, name), filepath.Join(root, "retained-created")) != nil || os.WriteFile(filepath.Join(root, name), foreign, 0600) != nil || statAt(fd, name, &replacement, atSymlinkNoFollow) != nil {
+								t.Fatal("controlled foreign replacement")
+							}
+						}
+						return unix.EIO
 					}
-					return unix.EIO
+					return unix.Fsync(fd)
+				}}
+				if store.publishWith(name, map[string]any{"status": "passed"}, time.Now().Add(time.Second), ops) == nil || syncs != 2 || store.absent("."+name+".pending") {
+					t.Fatal("second sync refusal not reached")
 				}
-				return unix.Fsync(fd)
-			}}
-			if store.publishWith(name, map[string]any{"status": "passed"}, time.Now().Add(time.Second), ops) == nil || syncs != 2 || store.absent("."+name+".pending") {
-				t.Fatal("second sync refusal not reached")
-			}
-			// Reopen through the real admission path, independently of the failed
-			// publisher's cached files. Its success record must not be readable.
-			reopened, err := openStore(root)
-			if err != nil {
-				t.Fatal("reopen store")
-			}
-			defer reopened.close(nil)
-			if got, err := reopened.read(name); err == nil || got != nil {
-				t.Fatal("failed publication retained an admitted record")
-			}
-			got, err := os.ReadFile(filepath.Join(root, name))
-			if kind == "second-sync" {
-				if err != nil || len(got) != 0 {
-					t.Fatal("created success contents were not revoked")
+				// Reopen through the real admission path, independently of the failed
+				// publisher's cached files. Its success record must not be readable.
+				reopened, err := openStore(root)
+				if err != nil {
+					t.Fatal("reopen store")
 				}
-			} else {
-				var after unix.Stat_t
-				if err != nil || !bytes.Equal(got, foreign) || statAt(reopened.fd, name, &after, atSymlinkNoFollow) != nil || stamp(after) != stamp(replacement) {
-					t.Fatal("foreign replacement was invalidated")
+				defer reopened.close(nil)
+				if got, err := reopened.read(name); err == nil || got != nil {
+					t.Fatal("failed publication retained an admitted record")
 				}
-				retained, err := os.ReadFile(filepath.Join(root, "retained-created"))
-				if err != nil || len(retained) != 0 {
-					t.Fatal("retained created inode was not revoked")
+				got, err := os.ReadFile(filepath.Join(root, name))
+				if kind == "second-sync" {
+					if err != nil || len(got) != 0 {
+						t.Fatal("created success contents were not revoked")
+					}
+				} else {
+					var after unix.Stat_t
+					if err != nil || !bytes.Equal(got, foreign) || statAt(reopened.fd, name, &after, atSymlinkNoFollow) != nil || stamp(after) != stamp(replacement) {
+						t.Fatal("foreign replacement was invalidated")
+					}
+					retained, err := os.ReadFile(filepath.Join(root, "retained-created"))
+					if err != nil || len(retained) != 0 {
+						t.Fatal("retained created inode was not revoked")
+					}
 				}
-			}
+			})
 		})
 	}
 }
@@ -1739,65 +1743,67 @@ func TestActiveSharedEndCapsRemainingScenarioBudget(t *testing.T) {
 }
 
 func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
-	root := privateStoreRoot(t)
-	store, err := openStore(root)
-	if err != nil {
-		t.Fatal("store")
-	}
-	defer store.close(nil)
-	if store.publish("app-proxy-ready.json", map[string]any{"status": "ready"}, time.Now().Add(time.Second)) != nil {
-		t.Fatal("positive closed publication")
-	}
-	name := "app-proxy-answer.json"
-	pending := "." + name + ".pending"
-	value := map[string]any{"status": "passed"}
-	want, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal("late close record fixture")
-	}
-	closed := 0
-	ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync, close: func(f *os.File) error {
-		closed++
-		defer f.Close()
-		if !store.absent(pending) {
-			t.Fatal("late close reached before pending unlink")
+	synctest.Test(t, func(t *testing.T) {
+		root := privateStoreRoot(t)
+		store, err := openStore(root)
+		if err != nil {
+			t.Fatal("store")
 		}
-		got, err := store.read(name)
+		defer store.close(nil)
+		if store.publish("app-proxy-ready.json", map[string]any{"status": "ready"}, time.Now().Add(time.Second)) != nil {
+			t.Fatal("positive closed publication")
+		}
+		name := "app-proxy-answer.json"
+		pending := "." + name + ".pending"
+		value := map[string]any{"status": "passed"}
+		want, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal("late close record fixture")
+		}
+		closed := 0
+		ops := publicationOps{link: linkAt, unlink: unlinkAt, sync: unix.Fsync, close: func(f *os.File) error {
+			closed++
+			defer f.Close()
+			if !store.absent(pending) {
+				t.Fatal("late close reached before pending unlink")
+			}
+			got, err := store.read(name)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatal("late close reached before final record readback")
+			}
+			fd := int(f.Fd())
+			if f.Close() != nil {
+				t.Fatal("real created descriptor close")
+			}
+			var st unix.Stat_t
+			if !errors.Is(unix.Fstat(fd, &st), unix.EBADF) {
+				t.Fatal("created descriptor retained")
+			}
+			return unix.EIO
+		}}
+		// The real close happens before the synthetic error. The publisher must
+		// automatically retain its existing refusal marker without adopting a PID,
+		// released descriptor or inode number.
+		if store.publishWith(name, value, time.Now().Add(time.Second), ops) == nil || closed != 1 {
+			t.Fatal("late close refusal not reached")
+		}
+		got, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil || !bytes.Equal(got, want) {
-			t.Fatal("late close reached before final record readback")
+			t.Fatal("late close recovery changed the final record")
 		}
-		fd := int(f.Fd())
-		if f.Close() != nil {
-			t.Fatal("real created descriptor close")
+		var before, after unix.Stat_t
+		if statAt(store.fd, pending, &before, atSymlinkNoFollow) != nil || store.retainPublicationPending(pending) != nil || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || stamp(before) != stamp(after) {
+			t.Fatal("existing pending marker was modified")
 		}
-		var st unix.Stat_t
-		if !errors.Is(unix.Fstat(fd, &st), unix.EBADF) {
-			t.Fatal("created descriptor retained")
+		reopened, err := openStore(root)
+		if err != nil {
+			t.Fatal("reopen store")
 		}
-		return unix.EIO
-	}}
-	// The real close happens before the synthetic error. The publisher must
-	// automatically retain its existing refusal marker without adopting a PID,
-	// released descriptor or inode number.
-	if store.publishWith(name, value, time.Now().Add(time.Second), ops) == nil || closed != 1 {
-		t.Fatal("late close refusal not reached")
-	}
-	got, err := os.ReadFile(filepath.Join(root, name))
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatal("late close recovery changed the final record")
-	}
-	var before, after unix.Stat_t
-	if statAt(store.fd, pending, &before, atSymlinkNoFollow) != nil || store.retainPublicationPending(pending) != nil || statAt(store.fd, pending, &after, atSymlinkNoFollow) != nil || stamp(before) != stamp(after) {
-		t.Fatal("existing pending marker was modified")
-	}
-	reopened, err := openStore(root)
-	if err != nil {
-		t.Fatal("reopen store")
-	}
-	defer reopened.close(nil)
-	if got, err := reopened.read(name); err == nil || got != nil {
-		t.Fatal("failed-close record remained admitted")
-	}
+		defer reopened.close(nil)
+		if got, err := reopened.read(name); err == nil || got != nil {
+			t.Fatal("failed-close record remained admitted")
+		}
+	})
 }
 
 // The returned descriptor is transferred only by an explicit successful accept
@@ -1952,7 +1958,10 @@ func TestAcceptCleanup(t *testing.T) {
 			ops := acceptOps{
 				accept: func(int, int) (int, unix.Sockaddr, error) {
 					if kind == "accept_error_owns_no_descriptor" {
-						return 0, nil, cause
+						if fd <= 2 {
+							t.Fatal("owned error fixture must not use a standard descriptor")
+						}
+						return fd, nil, cause
 					}
 					*transferred = true
 					return fd, nil, nil
@@ -1999,6 +2008,10 @@ func TestAcceptCleanup(t *testing.T) {
 				if closes != 0 || converts != 0 || *transferred {
 					t.Fatal("error-return descriptor treated as owned")
 				}
+				var stillOpen unix.Stat_t
+				if unix.Fstat(fd, &stillOpen) != nil {
+					t.Fatal("untransferred error-return descriptor was closed")
+				}
 				return
 			}
 			wantConverts := 1
@@ -2010,6 +2023,9 @@ func TestAcceptCleanup(t *testing.T) {
 			}
 			if _, e := temporary.Stat(); !errors.Is(e, os.ErrClosed) {
 				t.Fatal("temporary accepted descriptor leaked")
+			}
+			if kind == "close_fails" && converted == nil {
+				t.Fatal("close failure fixture did not produce a converted connection")
 			}
 			if converted != nil && !errors.Is(converted.SetDeadline(time.Now()), net.ErrClosed) {
 				t.Fatal("converted accepted connection leaked")
@@ -2113,6 +2129,96 @@ func TestAcceptContext(t *testing.T) {
 			if !errors.Is(err, refused) || !errors.Is(err, want) || conn != nil || !end.IsZero() || cutoff != 0 || accepts != 0 || converts != 0 || closes != 0 {
 				t.Fatal("ended scenario reached accept or descriptor cleanup")
 			}
+		})
+	}
+}
+
+func TestAcceptRetryCaps(t *testing.T) {
+	for _, kind := range []string{"within", "local-end"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, observe, response := fixture(t)
+				clock, start := int64(100*time.Second), s.now()
+				s.now = func() time.Time { return start.Add(time.Duration(clock - int64(100*time.Second))) }
+				s.sharedClock = func() (int64, error) { return clock, nil }
+				s.sharedEnd = int64(153 * time.Second)
+				s.end = start.Add(52 * time.Second)
+				for i := 0; i < 2; i++ {
+					if _, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil); err != nil || done {
+						t.Fatal("observation setup")
+					}
+				}
+				fd, transferred := acceptedPairFixture(t)
+				accepts, closes := 0, 0
+				var temporary *os.File
+				ops := acceptOps{
+					accept: func(listener, flags int) (int, unix.Sockaddr, error) {
+						accepts++
+						if listener != 73 || flags != unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC || *transferred {
+							t.Fatal("exact retry fixture")
+						}
+						if accepts == 1 {
+							if clock != int64(100*time.Second) {
+								t.Fatal("first retry clock")
+							}
+							return -1, nil, unix.EAGAIN
+						}
+						if accepts != 2 || clock != int64(150*time.Second) {
+							t.Fatal("successful retry clock")
+						}
+						*transferred = true
+						return fd, nil, nil
+					},
+					convert: func(file *os.File) (net.Conn, error) { temporary = file; return net.FileConn(file) },
+					close:   func(file *os.File) error { closes++; return file.Close() },
+				}
+				read := func(callback func(uintptr) bool) error {
+					if callback(73) {
+						t.Fatal("empty accept did not rearm")
+					}
+					clock = int64(150 * time.Second)
+					if !callback(73) {
+						t.Fatal("ready retry did not settle")
+					}
+					return nil
+				}
+				conn, end, cutoff, err := s.acceptConnection(context.Background(), read, ops)
+				if err != nil || conn == nil || accepts != 2 || closes != 1 || !*transferred || temporary == nil {
+					t.Fatal("retry acceptance fixture")
+				}
+				defer conn.Close()
+				if _, err := temporary.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Fatal("retry temporary descriptor remained open")
+				}
+				if !end.Equal(start.Add(52*time.Second)) || cutoff != int64(153*time.Second) || end.Sub(s.now()) != 2*time.Second || cutoff-clock != int64(3*time.Second) {
+					t.Fatal("retry did not preserve the nearer local cap")
+				}
+				clock = int64(151 * time.Second)
+				if kind == "local-end" {
+					clock = int64(152 * time.Second)
+				}
+				if clock >= cutoff {
+					t.Fatal("local expiry fixture exhausted the shared budget")
+				}
+				calls := 0
+				forward := s.connectionForward(cutoff, func() error { return nil }, func(_ context.Context, request native.Request, original *native.Request) (native.Response, error) {
+					calls++
+					if request.Operation != "answer" || original != nil {
+						t.Fatal("finite retry Answer")
+					}
+					return native.Response{}, native.ErrUncertain
+				})
+				active, cancel := context.WithDeadline(context.Background(), end)
+				defer cancel()
+				frame, done, err := s.exchange(active, requestBytes(t, answerFor(s, observe)), forward, nil)
+				if kind == "local-end" {
+					if !errors.Is(err, refused) || calls != 0 || frame != nil || done || s.uncertain || !s.failed || s.counts.Answer != 0 || s.original != nil {
+						t.Fatal("local expiry reached native Answer despite the remaining shared budget")
+					}
+				} else if err != nil || calls != 1 || frame != nil || done || !s.uncertain || s.failed || s.counts.Answer != 1 {
+					t.Fatal("in-budget retry did not forward exactly once")
+				}
+			})
 		})
 	}
 }

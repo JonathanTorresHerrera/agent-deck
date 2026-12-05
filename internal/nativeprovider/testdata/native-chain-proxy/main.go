@@ -199,6 +199,15 @@ func acceptedConnectionContext(parent context.Context, accepted time.Time, setDe
 	return active, cancel, nil
 }
 
+// A successful record cannot precede release of the listener we own. Deferred
+// cleanup still covers every earlier failure in run.
+func closeThenPublish(closeListener func() error, publishResult func() error) error {
+	if closeListener() != nil {
+		return closed
+	}
+	return publishResult()
+}
+
 func run() error {
 	var admitted admission
 	var ready readiness
@@ -309,8 +318,10 @@ func run() error {
 			if !evidence.passed(counts) {
 				return closed
 			}
-			return publish("proxy-result.json", map[string]any{"protocol": protocol, "passed": true, "requests": counts,
-				"lostAnswerAck": true, "nativePid": ready.PID, "nativeSource": admitted.Source, "connections": number + 1})
+			return closeThenPublish(listener.Close, func() error {
+				return publish("proxy-result.json", map[string]any{"protocol": protocol, "passed": true, "requests": counts,
+					"lostAnswerAck": true, "nativePid": ready.PID, "nativeSource": admitted.Source, "connections": number + 1})
+			})
 		}
 	}
 	return closed

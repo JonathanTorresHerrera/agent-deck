@@ -91,6 +91,7 @@ func TestFixtureBuildRequiresSuccessfulProcessExit(t *testing.T) {
 		{"nonzero", exec.Command("sh", "-c", "exit 9"), time.Second, true},
 		{"start failure", exec.Command(filepath.Join(t.TempDir(), "absent")), time.Second, true},
 		{"deadline", exec.Command("sh", "-c", "exec sleep 30"), 100 * time.Millisecond, true},
+		{"exited parent with inherited pipe", exec.Command("sh", "-c", "sleep 30 & exit 0"), time.Second, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := time.Now()
@@ -100,6 +101,9 @@ func TestFixtureBuildRequiresSuccessfulProcessExit(t *testing.T) {
 			}
 			if tc.name == "nonzero" && !strings.Contains(err.Error(), "exit status 9") {
 				t.Fatalf("nonzero exit lost its diagnostic: %v", err)
+			}
+			if tc.name == "exited parent with inherited pipe" && (tc.command.ProcessState == nil || !tc.command.ProcessState.Success() || !strings.Contains(err.Error(), "timed out")) {
+				t.Fatalf("successful parent must not hide an inherited-pipe timeout: %v", err)
 			}
 			if elapsed := time.Since(started); elapsed > 3*time.Second {
 				t.Fatalf("bounded command took %v", elapsed)

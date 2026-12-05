@@ -614,11 +614,12 @@ func attachedShellPaneCleared(pane string, spec widthSpec, tmuxName string) bool
 	}
 	status := strings.Join(strings.Fields(strings.TrimPrefix(footer, owner)), " ")
 	switch spec.width {
-	case 80:
-		// At 80 columns tmux clips the left part of the detach hint.
-		return status == "ch · ctrl+s switch │ 📁 shell-live | shell-live"
-	case 120, 200:
-		return status == "0:sh* ctrl+q detach · ctrl+s switch │ 📁 shell-live | shell-live"
+	case 80, 120, 200:
+		// Admit the owned, cleared shell independently of hint wording.
+		// Capture changes to those hints so the golden comparison reports
+		// them, rather than timing out before later screens can be reached.
+		hints, target, divided := strings.Cut(status, "│")
+		return divided && strings.TrimSpace(hints) != "" && strings.TrimSpace(target) == "📁 shell-live | shell-live"
 	default:
 		return false
 	}
@@ -719,7 +720,7 @@ func forkPreviewSettled(pane string, width int) bool {
 	// already show the live waiting status. Admit both in the same frame.
 	// The alpha row also retains capture's running-count condition; require
 	// its reloading condition here rather than rereading an accepted pane.
-	if !forkTreeSettled(pane, width) || strings.Contains(pane, "⟳ Reloading...") {
+	if !forkTreeSettled(pane, width) || strings.Contains(pane, "⟳ Reloading...") || strings.Contains(pane, "checking...") {
 		return false
 	}
 	// The client can be waiting before the remote-name probe's early empty
@@ -771,21 +772,31 @@ func forkTreeSettled(pane string, width int) bool {
 	for _, line := range listBodyLines(pane) {
 		col := strings.TrimSpace(stripANSI(sessionsColumn(line)))
 		if strings.ContainsAny(col, "▾▸") {
-			inAlpha = col == "1·▾ alpha (8) ● 1 ◐ 2"
+			fields := strings.Fields(col)
+			inAlpha = len(fields) > 1 && fields[1] == "alpha"
 			if inAlpha {
-				if foundAlpha {
+				if foundAlpha || col != "1·▾ alpha (8) ● 1 ◐ 2" {
 					return false
 				}
 				foundAlpha = true
 			}
 		}
-		if strings.HasPrefix(col, "▶") {
-			// Match the selected child, including the title boundary, only in
-			// alpha's own rows. Preview text or a parent row cannot supply it.
+		// Identify a fork independently of its selection/status marker so
+		// a stale unselected copy cannot hide beside the selected row.
+		row := strings.TrimSpace(strings.TrimPrefix(col, "▶"))
+		isFork := false
+		if strings.HasPrefix(row, "└─ ") || strings.HasPrefix(row, "├─ ") {
+			_, child, _ := strings.Cut(row, " ")
+			_, label, _ := strings.Cut(child, " ")
+			isFork = strings.HasPrefix(label, title+" [")
+		}
+		if isFork {
 			if foundFork || !inAlpha || !strings.HasPrefix(col, "▶└─ ◐ "+title+" [") {
 				return false
 			}
 			foundFork = true
+		} else if strings.HasPrefix(col, "▶") {
+			return false
 		}
 	}
 	return foundAlpha && foundFork

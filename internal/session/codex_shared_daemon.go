@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -437,6 +438,41 @@ func codexProcessProcKind(raw []byte, readExecutable func() (string, error)) (co
 	return false, false, nil
 }
 
+// An empty argv is incomplete unless the kernel confirms an exited zombie.
+// This exclusion grants no ownership and reads neither its executable nor FDs.
+func codexProcessProcProbe(raw []byte, readExecutable func() (string, error), readStatus func() ([]byte, error)) (codex, shared bool, err error) {
+	if strings.Trim(string(raw), "\x00") != "" {
+		return codexProcessProcKind(raw, readExecutable)
+	}
+	status, statusErr := readStatus()
+	if statusErr == nil && codexProcStatusIsZombie(status) {
+		return false, false, nil
+	}
+	return false, false, errors.New("codex process probe: incomplete executable identity")
+}
+
+func codexProcStatusIsZombie(status []byte) bool {
+	if len(status) == 0 || len(status) > 16*1024 || status[len(status)-1] != '\n' {
+		return false
+	}
+	lines := strings.Split(strings.TrimSuffix(string(status), "\n"), "\n")
+	if len(lines) > 128 {
+		return false
+	}
+	seen := false
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "State:" {
+			continue
+		}
+		if seen || len(fields) != 3 || fields[1] != "Z" || fields[2] != "(zombie)" {
+			return false
+		}
+		seen = true
+	}
+	return seen
+}
+
 // codexProcessKind reads a process's command line once and reports whether
 // it is a Codex process and whether it is the shared app-server daemon.
 //
@@ -447,8 +483,15 @@ func codexProcessProcKind(raw []byte, readExecutable func() (string, error)) (co
 // prints. ps stays the fallback where /proc is unavailable.
 func codexProcessKind(pid int) (codex, shared bool, err error) {
 	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
-		return codexProcessProcKind(raw, func() (string, error) {
+		return codexProcessProcProbe(raw, func() (string, error) {
 			return os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+		}, func() ([]byte, error) {
+			file, err := os.Open("/proc/" + strconv.Itoa(pid) + "/status")
+			if err != nil {
+				return nil, err
+			}
+			defer file.Close()
+			return io.ReadAll(io.LimitReader(file, 16*1024+1))
 		})
 	} else if errors.Is(err, os.ErrNotExist) && procFSAvailable() {
 		return false, false, fmt.Errorf("codex process probe: inspect pid %d: %w", pid, err)

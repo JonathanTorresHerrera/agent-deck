@@ -48,3 +48,36 @@ for this inactive qualifier would widen this change. The qualifier keeps its
 status-specific wire fields, bounded Unicode/HTML encoding regressions, and
 `native.DecodeResponse` validation before framing. This decision does not waive
 actual App/native Answer, Windows, installation or recovery qualification.
+
+### Review 6199301459 at `1af5b037`
+
+The review covered all 69 changed paths. Its seven Major and eight Minor
+findings are addressed in the next source revision, subject to that revision's
+own CI:
+
+- Own writer locks are checked across runtime homes before switch or resume
+  filters can discard conflicting evidence. Missing or invalid evidence keeps
+  identity uncertain; exact same-home ownership remains eligible.
+- A host process with empty argv is excluded only on bounded, explicit kernel
+  zombie evidence. Known Docker Node eval modes require the existing executable
+  check before exclusion. Unknown launch layouts still refuse identity.
+- Claude recovery compares each eligible peer's actual file even when the
+  transcript IDs differ, preventing an alias from exposing a peer's reply.
+- The chain qualifier closes its listener before publishing success. A timed
+  out Eval fixture build fails even if its parent exited zero while a child
+  retained the output pipe.
+- Visual capture accepts changed hint wording for golden comparison while
+  retaining the owner and cleared-body checks. It rejects transient status and
+  duplicate group/fork rows, including unselected copies. Synthetic shell tests
+  use a deterministic hostname rule without removing the owner scrub.
+- Answer fault tests freeze their clocks and assert actual descriptor and
+  converted-connection ownership. Added retry controls retain different local
+  and shared caps and refuse the expired local cap without another Answer.
+
+All previous regression names remain. These are source repairs, not proof of
+current CI, full native/App Answer, Windows or live installation acceptance.
+The encoder suggestion retains the reasoned public-API deferral above.
+The direct Eval fallback still shares the outer Go watchdog, and actual private
+App/end-to-end evidence remains open. The review's TruffleHog exit 1 on three
+named and five unspecified files is an incomplete scan, not a clean result or
+a reported secret; five configuration warnings also remain separate.

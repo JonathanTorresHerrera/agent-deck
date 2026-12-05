@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -329,6 +330,9 @@ func TestForkPreviewSettled(t *testing.T) {
 		{"wide missing output", 200, frame(title, name, "Status:  clean"), false},
 		{"medium still starting", 120, frame(title, name, output, "Starting Claude session..."), false},
 		{"wide still starting", 200, frame(title, name, output, "Starting Claude session..."), false},
+		{"narrow checking again", 80, frame(title, name, "Status:  clean", "checking..."), false},
+		{"medium checking again", 120, frame(title, name, output, "checking..."), false},
+		{"wide checking again", 200, frame(title, name, output, "checking..."), false},
 		{"not waiting", 120, frame(name, output, "claude-waiting (fork)  ● running"), false},
 	}
 	for _, c := range cases {
@@ -410,6 +414,13 @@ func TestForkPreviewSettled(t *testing.T) {
 			belowOtherGroup[fork] = "2·▾ beta (4) ◐ 2 │\n" + belowOtherGroup[fork]
 			duplicate := append([]string(nil), lines...)
 			duplicate[fork] += "\n" + duplicate[fork]
+			duplicateAlpha := append([]string(nil), lines...)
+			duplicateAlpha[alpha] = strings.Replace(duplicateAlpha[alpha], "◐ 2", "◐ 1", 1) + "\n" + duplicateAlpha[alpha]
+			duplicateUnselected := append([]string(nil), lines...)
+			unselectedFork := strings.Replace(lines[fork], "▶", " ", 1)
+			duplicateUnselected[fork] += "\n" + unselectedFork
+			duplicateIdle := append([]string(nil), lines...)
+			duplicateIdle[fork] += "\n" + strings.Replace(unselectedFork, "◐", "○", 1)
 			observed := leftChanged(fork, "◐", "○")
 			observed = strings.Replace(observed, "1·▾ alpha (8) ● 1 ◐ 2", "1·▾ alpha (8) ● 1 ◐ 1", 1)
 			for _, bad := range []struct {
@@ -431,6 +442,9 @@ func TestForkPreviewSettled(t *testing.T) {
 				{"other group waiting two", leftChanged(alpha, "alpha", "beta")},
 				{"fork below another group", strings.Join(belowOtherGroup, "\n")},
 				{"duplicate selected fork", strings.Join(duplicate, "\n")},
+				{"duplicate alpha with stale counts", strings.Join(duplicateAlpha, "\n")},
+				{"duplicate unselected fork", strings.Join(duplicateUnselected, "\n")},
+				{"duplicate idle unselected fork", strings.Join(duplicateIdle, "\n")},
 				{"running count unsettled", leftChanged(alpha, "● 1", "● 0")},
 				{"reload in progress", pane + "\n⟳ Reloading..."},
 			} {
@@ -487,7 +501,24 @@ func TestCaptureForkPreviewRecordsAcceptedPane(t *testing.T) {
 	}
 }
 
+// Synthetic golden tests must not scrub a coincidental real host name (for
+// example a host called "switch") out of fixed UI text. Keep every other rule,
+// including the owned shell-label scrub, unchanged and restore on cleanup.
+func fixedFixtureHostname(t *testing.T) {
+	t.Helper()
+	original := scrubRules
+	rules := make([]scrubRule, 0, len(original)+1)
+	for _, rule := range original {
+		if rule.name != "hostname" {
+			rules = append(rules, rule)
+		}
+	}
+	scrubRules = append(rules, scrubRule{"hostname", regexp.MustCompile(regexp.QuoteMeta("synthetic-host.example")), "<hostname>"})
+	t.Cleanup(func() { scrubRules = original })
+}
+
 func TestAttachedShellPaneCleared(t *testing.T) {
+	fixedFixtureHostname(t)
 	const owner = "agentdeck_shell-live_b4a97a39"
 	for _, spec := range widthSpecs {
 		t.Run(spec.name, func(t *testing.T) {
@@ -502,6 +533,10 @@ func TestAttachedShellPaneCleared(t *testing.T) {
 			pane := strings.Replace(golden, "agentdeck_shell-live_<id>", owner, 1)
 			if !attachedShellPaneCleared(pane, spec, owner) || scrubFrame(pane) != golden {
 				t.Fatal("actual width golden must admit the owned cleared shell")
+			}
+			changedHint := strings.Replace(pane, "ctrl+s switch", "ctrl+s switch session", 1)
+			if changedHint == pane || !attachedShellPaneCleared(changedHint, spec, owner) || scrubFrame(changedHint) == golden {
+				t.Fatal("hint changes must reach the golden comparison as a real difference")
 			}
 			if attachedShellPaneCleared(pane, spec, "") {
 				t.Fatal("missing owned shell identity must not admit a pane")
@@ -549,6 +584,7 @@ func TestAttachedShellPaneCleared(t *testing.T) {
 }
 
 func TestCaptureAttachedShellRecordsAcceptedPane(t *testing.T) {
+	fixedFixtureHostname(t)
 	const owner = "agentdeck_shell-live_b4a97a39"
 	for _, spec := range widthSpecs {
 		t.Run(spec.name, func(t *testing.T) {
