@@ -810,9 +810,10 @@ when set, `account_config_dir`, `claude_session_id`, `ambient_config_dir`,
 session's account and config dirs, so an existing regular file whose mode is
 broader than 0600 is made 0600 before anything is appended, and a note on
 stderr says so. If that fails, the command exits 1 and appends nothing. A path
-that is not a regular file, such as a pipe, a terminal or `/dev/stdout`, keeps
-its mode. Each line is a single write, so runs that share the file never
-interleave inside a line:
+that is not a regular file, such as a pipe or a terminal, keeps its mode.
+`/dev/stdout` counts as what it points to: redirected to a regular file, that
+file is made 0600 too. Each line is a single write, so runs that share the file
+never interleave inside a line:
 
 ```json
 {"time":"2026-12-03T22:45:00.123456789Z","session_id":"s-0001","account":"work","expected_config_dir":"/srv/claude/work","effective_config_dir":"/srv/claude/personal","effective_source":"env","verdict":"mismatch","reason":""}

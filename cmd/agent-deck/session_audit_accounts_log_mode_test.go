@@ -87,8 +87,8 @@ func TestProcessAccountLogTightensABroaderExistingFile(t *testing.T) {
 }
 
 // A --log file whose mode is 0600 or narrower, a new one, and a path that is
-// not a regular file (a named pipe here, as a terminal or /dev/stdout would
-// be) keep the mode they have, and nothing is printed about them.
+// not a regular file (a named pipe here, as a terminal would be) keep the mode
+// they have, and nothing is printed about them.
 func TestProcessAccountLogLeavesOtherModesAlone(t *testing.T) {
 	for _, mode := range []os.FileMode{0o600, 0o200} {
 		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {

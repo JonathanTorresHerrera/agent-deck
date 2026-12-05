@@ -46,7 +46,8 @@ func handleSessionAuditAccounts(profile string, args []string) {
 		fmt.Println()
 		fmt.Println("--log creates a missing file with mode 0600. An existing regular file whose mode is broader than")
 		fmt.Println("0600 is made 0600 before anything is appended, with a note on stderr; if that fails, the command")
-		fmt.Println("fails. A path that is not a regular file (a pipe, a terminal, /dev/stdout) keeps its mode.")
+		fmt.Println("fails. A path that is not a regular file (a pipe, a terminal) keeps its mode. /dev/stdout counts")
+		fmt.Println("as what it points to: redirected to a regular file, that file is made 0600 too.")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -138,7 +139,9 @@ type processAccountLogLine struct {
 // private: a missing one is created with mode 0600, and an existing regular
 // file whose mode is broader than 0600 is made 0600 before anything is
 // appended, with a note on stderr. If that fails, nothing is appended. A path
-// that is not a regular file (a pipe, a terminal, /dev/stdout) keeps its mode.
+// that is not a regular file (a pipe, a terminal) keeps its mode. /dev/stdout
+// counts as what it points to: redirected to a regular file, that file is made
+// 0600 too.
 func appendProcessAccountLog(path string, rows []session.AccountAuditRow, now time.Time) error {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
