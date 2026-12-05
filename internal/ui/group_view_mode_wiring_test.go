@@ -328,6 +328,10 @@ func TestSkipDividerNavigationGlidesPast(t *testing.T) {
 }
 
 func TestCycleGroupViewPreservesRemoteSessionSelection(t *testing.T) {
+	// The t key saves the view mode in the profile, and this test leaves it on
+	// active-on-top: give it a profile of its own, so later tests do not start
+	// in that mode.
+	setXDGTestHome(t)
 	home, _ := buildTwoGroupHome(t)
 	setOnlySessionRunning(t, home, "a1")
 	addRemoteFixture(home)
