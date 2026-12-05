@@ -771,43 +771,45 @@ func TestMetadataAdmissionJoinsParentBindingReadyAndSharedEnd(t *testing.T) {
 }
 
 func TestPublishedRecordsAreExclusiveAndSettled(t *testing.T) {
-	root := privateStoreRoot(t)
-	if os.Chmod(root, 0700) != nil {
-		t.Fatal("root")
-	}
-	store, err := openStore(root)
-	if err != nil {
-		t.Fatal("store")
-	}
-	defer store.close(nil)
-	value := map[string]any{"protocol": "fixed-control", "accepted": false}
-	end := time.Now().Add(time.Second)
-	if store.publish("app-proxy-ready.json", value, end) != nil {
-		t.Fatal("publication")
-	}
-	original, err := store.read("app-proxy-ready.json")
-	var originalStat unix.Stat_t
-	if err != nil || statAt(store.fd, "app-proxy-ready.json", &originalStat, atSymlinkNoFollow) != nil {
-		t.Fatal("original publication")
-	}
-	if store.publish("app-proxy-ready.json", map[string]any{"protocol": "different-control", "accepted": true}, end) == nil {
-		t.Fatal("overwrite")
-	}
-	after, err := store.read("app-proxy-ready.json")
-	var afterStat unix.Stat_t
-	if err != nil || statAt(store.fd, "app-proxy-ready.json", &afterStat, atSymlinkNoFollow) != nil ||
-		!bytes.Equal(after, original) || afterStat.Dev != originalStat.Dev || afterStat.Ino != originalStat.Ino {
-		t.Fatal("refused duplicate changed original publication")
-	}
-	if _, err := os.Lstat(filepath.Join(root, ".app-proxy-ready.json.pending")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("pending retained on success")
-	}
-	if store.publish("app-proxy-answer.json", value, time.Now()) == nil {
-		t.Fatal("late publication")
-	}
-	if _, err := os.Lstat(filepath.Join(root, "app-proxy-answer.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("late result exists")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		root := privateStoreRoot(t)
+		if os.Chmod(root, 0700) != nil {
+			t.Fatal("root")
+		}
+		store, err := openStore(root)
+		if err != nil {
+			t.Fatal("store")
+		}
+		defer store.close(nil)
+		value := map[string]any{"protocol": "fixed-control", "accepted": false}
+		end := time.Now().Add(time.Second)
+		if store.publish("app-proxy-ready.json", value, end) != nil {
+			t.Fatal("publication")
+		}
+		original, err := store.read("app-proxy-ready.json")
+		var originalStat unix.Stat_t
+		if err != nil || statAt(store.fd, "app-proxy-ready.json", &originalStat, atSymlinkNoFollow) != nil {
+			t.Fatal("original publication")
+		}
+		if store.publish("app-proxy-ready.json", map[string]any{"protocol": "different-control", "accepted": true}, end) == nil {
+			t.Fatal("overwrite")
+		}
+		after, err := store.read("app-proxy-ready.json")
+		var afterStat unix.Stat_t
+		if err != nil || statAt(store.fd, "app-proxy-ready.json", &afterStat, atSymlinkNoFollow) != nil ||
+			!bytes.Equal(after, original) || afterStat.Dev != originalStat.Dev || afterStat.Ino != originalStat.Ino {
+			t.Fatal("refused duplicate changed original publication")
+		}
+		if _, err := os.Lstat(filepath.Join(root, ".app-proxy-ready.json.pending")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("pending retained on success")
+		}
+		if store.publish("app-proxy-answer.json", value, time.Now()) == nil {
+			t.Fatal("late publication")
+		}
+		if _, err := os.Lstat(filepath.Join(root, "app-proxy-answer.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("late result exists")
+		}
+	})
 }
 
 func TestSharedClockRollbackExpiryAndNamespaceFailureStopBeforeForward(t *testing.T) {
@@ -821,7 +823,7 @@ func TestSharedClockRollbackExpiryAndNamespaceFailureStopBeforeForward(t *testin
 			case "expired":
 				s.sharedClock = func() (int64, error) { return s.sharedEnd, nil }
 			case "clock-failure":
-				s.sharedClock = func() (int64, error) { return 0, errors.New("private-clock-canary") }
+				s.sharedClock = func() (int64, error) { return s.sharedLast, errors.New("private-clock-canary") }
 			case "namespace":
 				s.namespaceCheck = func() error { return refused }
 			}
@@ -1795,5 +1797,322 @@ func TestPublicationPendingMarkerRefusesAfterDescriptorRelease(t *testing.T) {
 	defer reopened.close(nil)
 	if got, err := reopened.read(name); err == nil || got != nil {
 		t.Fatal("failed-close record remained admitted")
+	}
+}
+
+// The returned descriptor is transferred only by an explicit successful accept
+// callback. Cleanup never closes a descriptor that the adapter already owns.
+func acceptedPairFixture(t *testing.T) (int, *bool) {
+	t.Helper()
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("accepted pair fixture")
+	}
+	transferred := false
+	peer := os.NewFile(uintptr(pair[1]), "accepted-pair-peer")
+	t.Cleanup(func() {
+		if !transferred {
+			if err := unix.Close(pair[0]); err != nil {
+				t.Error("untransferred fixture close")
+			}
+		}
+		if err := peer.Close(); err != nil {
+			t.Error("accepted peer fixture close")
+		}
+	})
+	return pair[0], &transferred
+}
+
+func TestAcceptBudget(t *testing.T) {
+	for _, kind := range []string{"answer_at_104", "answer_at_106", "return_at_106", "conversion_at_106", "wait_rearms_at_150", "interrupted_rearms_at_150"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, observe, response := fixture(t)
+				clock, start := int64(100*time.Second), s.now()
+				s.now = func() time.Time { return start.Add(time.Duration(clock - int64(100*time.Second))) }
+				s.sharedClock = func() (int64, error) { return clock, nil }
+				for i := 0; i < 2; i++ {
+					if _, done, err := s.exchange(context.Background(), requestBytes(t, observe), func(context.Context, native.Request, *native.Request) (native.Response, error) { return response, nil }, nil); err != nil || done {
+						t.Fatal("observation setup")
+					}
+				}
+				fd, transferred := acceptedPairFixture(t)
+				accepts, closes, reads := 0, 0, 0
+				var temporary *os.File
+				var converted net.Conn
+				ops := acceptOps{
+					accept: func(listener, flags int) (int, unix.Sockaddr, error) {
+						accepts++
+						if listener != 73 || flags != unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC || *transferred {
+							t.Fatal("exact nonblocking accept fixture")
+						}
+						if accepts == 1 && kind == "wait_rearms_at_150" {
+							return -1, nil, unix.EAGAIN
+						}
+						if accepts == 1 && kind == "interrupted_rearms_at_150" {
+							clock = int64(150 * time.Second)
+							return -1, nil, unix.EINTR
+						}
+						*transferred = true
+						if kind == "return_at_106" {
+							clock = int64(106 * time.Second)
+						}
+						return fd, nil, nil
+					},
+					convert: func(file *os.File) (net.Conn, error) {
+						temporary = file
+						var err error
+						converted, err = net.FileConn(file)
+						if kind == "conversion_at_106" {
+							clock = int64(106 * time.Second)
+						}
+						return converted, err
+					},
+					close: func(file *os.File) error { closes++; return file.Close() },
+				}
+				read := func(callback func(uintptr) bool) error {
+					reads++
+					if callback(73) {
+						return nil
+					}
+					if kind != "wait_rearms_at_150" {
+						t.Fatal("unexpected readiness wait")
+					}
+					clock = int64(150 * time.Second)
+					if !callback(73) {
+						t.Fatal("ready connection did not settle")
+					}
+					return nil
+				}
+				conn, end, cutoff, err := s.acceptConnection(context.Background(), read, ops)
+				wantAccepts := 1
+				if kind == "wait_rearms_at_150" || kind == "interrupted_rearms_at_150" {
+					wantAccepts = 2
+				}
+				if accepts != wantAccepts || reads != 1 || closes != 1 || !*transferred || temporary == nil {
+					t.Fatal("acceptance or temporary descriptor census")
+				}
+				if _, e := temporary.Stat(); !errors.Is(e, os.ErrClosed) {
+					t.Fatal("temporary accepted descriptor remained open")
+				}
+				if kind == "return_at_106" || kind == "conversion_at_106" {
+					if !errors.Is(err, refused) || conn != nil || !end.IsZero() || cutoff != 0 || converted == nil || !errors.Is(converted.SetDeadline(start), net.ErrClosed) || s.counts.Answer != 0 || s.original != nil {
+						t.Fatal("post-accept delay renewed the connection budget")
+					}
+					return
+				}
+				if err != nil || conn == nil {
+					t.Fatal("accepted connection fixture")
+				}
+				defer conn.Close()
+				acceptedAt := int64(100 * time.Second)
+				if wantAccepts == 2 {
+					acceptedAt = int64(150 * time.Second)
+				}
+				if cutoff != acceptedAt+int64(5*time.Second) || !end.Equal(start.Add(time.Duration(acceptedAt-int64(100*time.Second)) + 5*time.Second)) {
+					t.Fatal("connection wait charged or acceptance cutoff changed")
+				}
+				clock = acceptedAt + int64(4*time.Second)
+				if kind == "answer_at_106" {
+					clock = acceptedAt + int64(6*time.Second)
+				}
+				answer := answerFor(s, observe)
+				calls := 0
+				forward := s.connectionForward(cutoff, func() error { return nil }, func(_ context.Context, request native.Request, original *native.Request) (native.Response, error) {
+					calls++
+					if request.Operation != "answer" || original != nil {
+						t.Fatal("actual finite Answer fixture")
+					}
+					return native.Response{}, native.ErrUncertain
+				})
+				active, cancel := context.WithDeadline(context.Background(), end)
+				defer cancel()
+				frame, done, err := s.exchange(active, requestBytes(t, answer), forward, nil)
+				if kind == "answer_at_106" {
+					if !errors.Is(err, refused) || calls != 0 || frame != nil || done || s.uncertain || !s.failed {
+						t.Fatal("expired accepted connection reached native Answer")
+					}
+				} else if err != nil || calls != 1 || frame != nil || done || !s.uncertain || s.failed || s.counts.Answer != 1 {
+					t.Fatal("in-budget accepted connection did not forward once")
+				}
+			})
+		})
+	}
+}
+
+func TestAcceptCleanup(t *testing.T) {
+	for _, kind := range []string{"conversion_fails", "conversion_returns_connection_with_error", "close_fails", "read_fails_after_accept", "accept_error_owns_no_descriptor"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, _ := fixture(t)
+			fd, transferred := acceptedPairFixture(t)
+			cause := errors.New("controlled-accept-custody-error")
+			closes, converts := 0, 0
+			var temporary *os.File
+			var converted net.Conn
+			ops := acceptOps{
+				accept: func(int, int) (int, unix.Sockaddr, error) {
+					if kind == "accept_error_owns_no_descriptor" {
+						return 0, nil, cause
+					}
+					*transferred = true
+					return fd, nil, nil
+				},
+				convert: func(file *os.File) (net.Conn, error) {
+					converts++
+					if kind == "conversion_fails" {
+						return nil, cause
+					}
+					var err error
+					converted, err = net.FileConn(file)
+					if err != nil {
+						return converted, err
+					}
+					if kind == "conversion_returns_connection_with_error" {
+						return converted, cause
+					}
+					return converted, nil
+				},
+				close: func(file *os.File) error {
+					closes++
+					temporary = file
+					err := file.Close()
+					if kind == "close_fails" {
+						return errors.Join(err, cause)
+					}
+					return err
+				},
+			}
+			read := func(callback func(uintptr) bool) error {
+				if !callback(73) {
+					t.Fatal("failure fixture unexpectedly waited")
+				}
+				if kind == "read_fails_after_accept" {
+					return cause
+				}
+				return nil
+			}
+			conn, end, cutoff, err := s.acceptConnection(context.Background(), read, ops)
+			if !errors.Is(err, refused) || !errors.Is(err, cause) || conn != nil || !end.IsZero() || cutoff != 0 {
+				t.Fatal("acceptance failure or cleanup error was lost")
+			}
+			if kind == "accept_error_owns_no_descriptor" {
+				if closes != 0 || converts != 0 || *transferred {
+					t.Fatal("error-return descriptor treated as owned")
+				}
+				return
+			}
+			wantConverts := 1
+			if kind == "read_fails_after_accept" {
+				wantConverts = 0
+			}
+			if closes != 1 || converts != wantConverts || temporary == nil || !*transferred {
+				t.Fatal("owned accepted descriptor cleanup census")
+			}
+			if _, e := temporary.Stat(); !errors.Is(e, os.ErrClosed) {
+				t.Fatal("temporary accepted descriptor leaked")
+			}
+			if converted != nil && !errors.Is(converted.SetDeadline(time.Now()), net.ErrClosed) {
+				t.Fatal("converted accepted connection leaked")
+			}
+		})
+	}
+}
+
+func TestPollableAccept(t *testing.T) {
+	root := privateStoreRoot(t)
+	listener, err := listenPrivateUnix(filepath.Join(root, "accept.sock"))
+	if err != nil {
+		t.Fatal("listener fixture")
+	}
+	defer listener.Close()
+	listener.SetUnlinkOnClose(false)
+	file, err := listener.File()
+	if err != nil {
+		t.Fatal("owned listener duplicate")
+	}
+	defer file.Close()
+	if file.SetReadDeadline(time.Now().Add(time.Second)) != nil {
+		t.Fatal("pollable listener deadline")
+	}
+	raw, err := file.SyscallConn()
+	if err != nil {
+		t.Fatal("pollable listener raw connection")
+	}
+	checkNonblocking := func() {
+		if err := raw.Control(func(fd uintptr) {
+			flags, _, errno := unix.Syscall(unix.SYS_FCNTL, fd, unix.F_GETFL, 0)
+			if errno != 0 || flags&unix.O_NONBLOCK == 0 {
+				t.Error("listener became blocking")
+			}
+		}); err != nil {
+			t.Fatal("listener flags unavailable")
+		}
+	}
+	checkNonblocking()
+	var client *net.UnixConn
+	defer func() {
+		if client != nil {
+			if err := client.Close(); err != nil {
+				t.Error("queued local client close")
+			}
+		}
+	}()
+	attempts := 0
+	accept := func(fd, flags int) (int, unix.Sockaddr, error) {
+		attempts++
+		accepted, address, err := unix.Accept4(fd, flags)
+		if attempts == 1 {
+			if err != unix.EAGAIN {
+				t.Error("empty listener must require readiness")
+				return accepted, address, err
+			}
+			var dialErr error
+			client, dialErr = net.DialUnix("unix", nil, &net.UnixAddr{Name: filepath.Join(root, "accept.sock"), Net: "unix"})
+			if dialErr != nil {
+				return -1, nil, dialErr
+			}
+		}
+		return accepted, address, err
+	}
+	s, _, _ := fixture(t)
+	conn, end, cutoff, err := s.acceptConnection(context.Background(), raw.Read, acceptOps{accept: accept, convert: net.FileConn, close: (*os.File).Close})
+	if err != nil || conn == nil || end.IsZero() || cutoff != int64(105*time.Second) || attempts != 2 || client == nil {
+		t.Fatal("actual pollable listener acceptance")
+	}
+	defer conn.Close()
+	checkNonblocking()
+}
+
+func TestAcceptContext(t *testing.T) {
+	for _, kind := range []string{"canceled", "deadline"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, _ := fixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			want := context.Canceled
+			if kind == "deadline" {
+				cancel()
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				want = context.DeadlineExceeded
+			} else {
+				cancel()
+			}
+			defer cancel()
+			accepts, converts, closes := 0, 0, 0
+			read := func(callback func(uintptr) bool) error {
+				if !callback(73) {
+					t.Fatal("ended scenario waited for a connection")
+				}
+				return nil
+			}
+			ops := acceptOps{
+				accept:  func(int, int) (int, unix.Sockaddr, error) { accepts++; return -1, nil, refused },
+				convert: func(*os.File) (net.Conn, error) { converts++; return nil, refused },
+				close:   func(*os.File) error { closes++; return refused },
+			}
+			conn, end, cutoff, err := s.acceptConnection(ctx, read, ops)
+			if !errors.Is(err, refused) || !errors.Is(err, want) || conn != nil || !end.IsZero() || cutoff != 0 || accepts != 0 || converts != 0 || closes != 0 {
+				t.Fatal("ended scenario reached accept or descriptor cleanup")
+			}
+		})
 	}
 }

@@ -475,6 +475,22 @@ func TestCodexNotify_LossyPSRequiresStoredBinding(t *testing.T) {
 	})
 }
 
+func TestCodexNotifyUnresolvedNode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"codex_script", []string{"node", "--no-warnings", "/opt/bin/codex.js", "app-server"}},
+		{"daemon_package", []string{"node", "--no-warnings", "/srv/app-server-daemon/bin/server", "app-server"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCodexNotifyRequiresStoredBinding(t, func() ([]string, error) {
+				return tc.argv, nil
+			})
+		})
+	}
+}
+
 func testCodexNotifyRequiresStoredBinding(t *testing.T, readArgv func() ([]string, error)) {
 	t.Helper()
 	for _, mode := range []string{"unbound environment", "bound environment", "bound thread owner", "no store", "missing payload thread"} {
@@ -585,6 +601,8 @@ func TestClassifyCodexNotifySource(t *testing.T) {
 		// markers still count: reading it as the daemon withholds trust.
 		{"node running the codex TUI", map[int][]string{100: {"/usr/bin/node", "/opt/bin/codex", "--yolo"}}, nil, codexNotifyFromUnknown},
 		{"node running the codex daemon", map[int][]string{100: {"/usr/bin/node", "/opt/bin/codex", "app-server"}}, nil, codexNotifyFromDaemon},
+		{"known unrelated Node script", map[int][]string{100: {"node", "/opt/worker.js", "/opt/codex.js", "app-server"}}, nil, codexNotifyFromUnknown},
+		{"known extensionless Node script", map[int][]string{100: {"node", "/opt/worker", "/srv/app-server-daemon/bin/server"}}, nil, codexNotifyFromUnknown},
 		{"unreadable parent", map[int][]string{}, nil, codexNotifyFromUnknown},
 		{"wrapper chain too long", map[int][]string{100: {"sh"}, 99: {"sh"}, 98: {"sh"}, 97: {"sh"}, 96: {tui}},
 			map[int]int{100: 99, 99: 98, 98: 97, 97: 96}, codexNotifyFromUnknown},

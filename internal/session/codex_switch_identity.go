@@ -29,7 +29,11 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	home := inst.getCodexHomeDir()
 	paths, probeErr := codexPaneOwnPaths(inst)
 	if probeErr == nil {
-		if liveHome := codexProcessHomeFromPaths(inst, paths); liveHome != "" {
+		liveHome, err := codexProcessHomeFromPaths(inst, paths)
+		if err != nil {
+			return "", err
+		}
+		if liveHome != "" {
 			home = liveHome
 		}
 	}
@@ -39,7 +43,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	cwd := canonicalDir(inst.EffectiveWorkingDir())
 	valid := func(path string) bool {
 		head, ok := readCodexRolloutHead(path)
-		return ok && head.UserThread && !excluded[head.ID] && canonicalDir(head.Cwd) == cwd && validateExactSessionID(head.ID) == nil
+		return ok && head.UserThread && head.ID == extractCodexSessionIDFromPath(path) && !excluded[head.ID] && canonicalDir(head.Cwd) == cwd && validateExactSessionID(head.ID) == nil
 	}
 	// Parent Codex processes also keep their child review rollouts open.
 	// Filter by session_meta before counting ownership; raw FD/thread counts
@@ -74,6 +78,16 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 		}
 		for id := range userIDs {
 			return id, nil
+		}
+		// A held writer lock is own-process evidence even when the rollout
+		// descriptor is closed. Resolve that exact user rollout before an
+		// unrelated same-project sibling can make the disk scan ambiguous.
+		if ownThread != "" {
+			path := codexRolloutPathInHome(ownThread, home)
+			head, ok := readCodexRolloutHead(path)
+			if ok && head.ID == ownThread && head.UserThread && !excluded[ownThread] && canonicalDir(head.Cwd) == cwd {
+				return ownThread, nil
+			}
 		}
 	}
 
@@ -138,9 +152,9 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 		path := codexRolloutPathInHome(inst.CodexSessionID, home)
 		if path != "" {
 			head, ok := readCodexRolloutHead(path)
-			// Legacy exact-ID artifacts may omit cwd/source; an explicit subagent is
-			// always rejected, including when it was previously cached.
-			if ok && !head.Subagent && (head.Cwd == "" || canonicalDir(head.Cwd) == cwd) && !excluded[inst.CodexSessionID] {
+			// Legacy files selected by exact filename may omit header ID/cwd/source.
+			// A contradictory explicit ID or subagent is still rejected.
+			if ok && (head.ID == "" || head.ID == inst.CodexSessionID) && !head.Subagent && (head.Cwd == "" || canonicalDir(head.Cwd) == cwd) && !excluded[inst.CodexSessionID] {
 				return inst.CodexSessionID, nil
 			}
 		}
@@ -337,30 +351,40 @@ func codexProcessHome(inst *Instance) string {
 	if err != nil {
 		return ""
 	}
-	return codexProcessHomeFromPaths(inst, paths)
+	home, _ := codexProcessHomeFromPaths(inst, paths)
+	return home
 }
 
-func codexProcessHomeFromPaths(inst *Instance, paths []string) string {
+// Errors distinguish incomplete or conflicting homes from absent rollout
+// evidence. A switch must not hide that uncertainty behind its prior home pin.
+func codexProcessHomeFromPaths(inst *Instance, paths []string) (string, error) {
 	home := ""
 	for _, path := range paths {
-		if extractCodexSessionIDFromPath(path) == "" {
-			continue
-		}
-		head, ok := readCodexRolloutHead(path)
-		if !ok || !head.UserThread || canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir()) {
+		fileID := extractCodexSessionIDFromPath(path)
+		if fileID == "" {
 			continue
 		}
 		sessions := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(path))))
 		if filepath.Base(sessions) != "sessions" {
 			continue
 		}
+		head, ok := readCodexRolloutHead(path)
+		if !ok {
+			return "", fmt.Errorf("incomplete Codex runtime home: unreadable process-owned rollout; refusing to pair thread and home")
+		}
+		if head.ID != "" && head.ID != fileID {
+			return "", fmt.Errorf("incomplete Codex runtime home: process-owned rollout ID contradicts its filename")
+		}
+		if !head.UserThread || canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir()) {
+			continue
+		}
 		candidate := filepath.Dir(sessions)
 		if home != "" && canonicalDir(home) != canonicalDir(candidate) {
-			return ""
+			return "", fmt.Errorf("ambiguous Codex runtime home: multiple process-owned homes; refusing to pair thread and home")
 		}
 		home = candidate
 	}
-	return home
+	return home, nil
 }
 
 func cachedCodexPeerIDs(inst *Instance) map[string]bool {

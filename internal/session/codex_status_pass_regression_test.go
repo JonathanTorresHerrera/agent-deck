@@ -18,7 +18,7 @@ func statusPassFixture(t *testing.T, n int) (string, string) {
 	resetCodexOwnershipCache(t)
 	// These tests exercise cold bootstrap's peer scan, not real process
 	// discovery. A fake pane PID of 1 does not fake Linux /proc/1/exe.
-	stubCodexPaneProcessPIDs(t, nil, nil)
+	stubCodexPaneProcesses(t, nil, nil)
 	dir := t.TempDir()
 	t.Setenv("CODEX_HOME", dir)
 	t.Setenv("STATUS_FIXTURE", dir)

@@ -57,7 +57,9 @@ func CodexAppServerArgvKind(argv []string) (daemon, uncertain bool) {
 		}
 	}
 	if k < 0 {
-		return false, false
+		// Unsupported Node options may hide the daemon's script position.
+		// Withhold inherited environment authority without calling it an owner.
+		return false, codexUnresolvedNodeLauncher(argv)
 	}
 	return codexDaemonCommandKind(argv[k+1:])
 }
@@ -251,7 +253,7 @@ func codexUnresolvedNodeLauncher(argv []string) bool {
 	}
 	switch strings.ToLower(filepath.Base(argv[0])) {
 	case "node", "nodejs":
-		return strings.Contains(strings.ToLower(strings.Join(argv[1:], " ")), "codex")
+		return codexArgvHasPackageMarker(argv) || strings.Contains(strings.ToLower(strings.Join(argv[1:], " ")), "codex")
 	}
 	return false
 }

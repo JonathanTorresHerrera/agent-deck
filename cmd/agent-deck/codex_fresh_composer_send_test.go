@@ -305,10 +305,18 @@ wait "$owner_pid"
 				t.Fatalf("start non-Codex shell pane: %v", err)
 			}
 			t.Cleanup(func() { _ = tmuxSess.Kill() })
+			witnessReady := func(path string) bool {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return false
+				}
+				pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+				return err == nil && pid > 1
+			}
 			deadline := time.Now().Add(10 * time.Second)
-			for inst.LiveCodexThreadID() != ownedThread {
+			for !witnessReady(pidFile) || !witnessReady(ownedPIDFile) || inst.LiveCodexThreadID() != ownedThread {
 				if time.Now().After(deadline) {
-					t.Fatal("complete mixed process scan did not identify only the native owner")
+					t.Fatal("mixed process witnesses or complete native-owner scan did not become ready")
 				}
 				time.Sleep(100 * time.Millisecond)
 			}

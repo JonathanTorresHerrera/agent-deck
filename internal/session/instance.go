@@ -4027,8 +4027,10 @@ case "${1##*/}" in
 		esac
 		case "${1##*/}" in
 			[cC][oO][dD][eE][xX].[jJ][sS]) shift ;;
-			*.js|*.mjs|*.cjs) printf 'unrelated-node\n'; exit 0 ;;
-			*) printf 'incomplete\n'; exit 0 ;;
+			[cC][oO][dD][eE][xX]|[cC][oO][dD][eE][xX].[eE][xX][eE]) printf 'incomplete\n'; exit 0 ;;
+			# A known Node script need not have an extension. Its kernel
+			# runtime is verified below before excluding its descriptors.
+			*) printf 'unrelated-node\n'; exit 0 ;;
 		esac
 		;;
 	*) printf 'unconfirmed\n'; exit 0 ;;

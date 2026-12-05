@@ -156,6 +156,7 @@ jobs:
             internal/session/codex_status_pass_regression_test.go internal/session/claude_response_peer_recovery_test.go \
             internal/session/claude_response_moved_project_test.go \
             internal/session/harness_switch.go internal/session/codex_switch_reconcile_home_test.go \
+            internal/session/codex_switch_own_home_test.go \
             internal/session/codex_live_rollout_test.go \
             internal/session/instance.go internal/session/codex_docker_daemon_probe_test.go \
             internal/session/codex_docker_owner_probe_test.go \

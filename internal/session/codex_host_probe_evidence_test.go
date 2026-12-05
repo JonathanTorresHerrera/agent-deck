@@ -100,6 +100,7 @@ func TestCodexDaemonFDUncertaintyRetainsOnlyCompleteOwnEvidence(t *testing.T) {
 		{"listing failure withholds own", "one", "none", true, false, false, false},
 		{"complete own still wins", "one", "own", false, false, false, false},
 		{"complete sole daemon cannot bootstrap", "none", "none", false, false, false, false},
+		{"failed daemon cannot confirm existing binding", "none", "none", false, false, true, true},
 		{"complete sole daemon confirms existing binding", "none", "daemon", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

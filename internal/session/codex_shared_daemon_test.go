@@ -1103,6 +1103,27 @@ func TestCodexDaemonMarkersRespectCommandPosition(t *testing.T) {
 	}
 }
 
+func TestCodexNodeUncertainty(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		argv              []string
+		daemon, uncertain bool
+	}{
+		{"unsupported_codex_option", []string{"node", "--no-warnings", "/opt/bin/codex.js", "app-server"}, false, true},
+		{"unsupported_package_option", []string{"node", "--no-warnings", "/srv/app-server-daemon/bin/server", "app-server"}, false, true},
+		{"confirmed_codex_daemon", []string{"node", "/opt/bin/codex.js", "app-server"}, true, false},
+		{"confirmed_package_daemon", []string{"node", "/srv/app-server-daemon/bin/server", "app-server"}, true, false},
+		{"known_script_data", []string{"node", "/opt/worker.js", "codex", "/srv/app-server-daemon/bin/server"}, false, false},
+		{"known_extensionless_data", []string{"node", "/opt/worker", "codex", "/srv/app-server-daemon/bin/server"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			daemon, uncertain := CodexAppServerArgvKind(tc.argv)
+			require.Equal(t, tc.daemon, daemon)
+			require.Equal(t, tc.uncertain, uncertain)
+		})
+	}
+}
+
 func TestCodexPSNodeScriptBoundariesRefuseOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name, args string

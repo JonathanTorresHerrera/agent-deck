@@ -338,3 +338,49 @@ func TestCodexDockerProcProbeUnrelatedNodeRequiresRuntimeEvidence(t *testing.T) 
 		})
 	}
 }
+
+func TestCodexDockerNodeExclusion(t *testing.T) {
+	for _, tc := range []struct {
+		name, executable string
+		argv             []string
+		complete, read   bool
+	}{
+		{"known_extensionless", "/usr/bin/node", []string{"node", "/opt/worker"}, true, true},
+		{"known_extensionless_maps", "/usr/bin/node", []string{"node", "--enable-source-maps", "/opt/worker"}, true, true},
+		{"known_extensionless_nodejs", "/usr/bin/nodejs", []string{"nodejs", "/opt/First Last/worker"}, true, true},
+		{"unsupported_option", "/usr/bin/node", []string{"node", "--no-warnings", "/opt/worker"}, false, false},
+		{"unsupported_codex_basename", "/usr/bin/node", []string{"node", "/opt/bin/codex", "app-server"}, false, false},
+		{"missing_image", "", []string{"node", "/opt/worker"}, false, false},
+		{"shell_image", "/bin/sh", []string{"node", "/opt/worker"}, false, true},
+		{"native_image", "/opt/bin/codex", []string{"node", "/opt/worker"}, false, true},
+		{"deleted_image", "/usr/bin/node (deleted)", []string{"node", "/opt/worker"}, false, true},
+		{"relative_image", "node", []string{"node", "/opt/worker"}, false, true},
+		{"package_image", "/srv/app-server-daemon/bin/node", []string{"node", "/opt/worker"}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContainerOwnerProbeFixture(t)
+			f.writeProcess(t, "100", tc.argv, containerProbeRider)
+			exe := filepath.Join(f.root, "100", "exe")
+			if tc.executable != "" {
+				if err := os.Symlink(tc.executable, exe); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.writeProcess(t, "200", []string{"codex", "resume"}, containerProbeOwn)
+			writeContainerProbeExecutable(t, filepath.Join(f.root, "200"), "/opt/bin/codex")
+			out, calls := f.probe(t)
+			want := containerProbeOwn
+			if !tc.complete {
+				want += "\n" + codexProbeIncompleteSentinel
+			}
+			wantCalls := ""
+			if tc.read {
+				wantCalls = exe + "\n"
+			}
+			wantCalls += filepath.Join(f.root, "200", "exe") + "\n" + filepath.Join(f.root, "200", "fd", "3") + "\n"
+			if out != want || calls != wantCalls {
+				t.Fatalf("only the verified native owner may supply a rollout: output=%q want=%q calls=%q want=%q", out, want, calls, wantCalls)
+			}
+		})
+	}
+}

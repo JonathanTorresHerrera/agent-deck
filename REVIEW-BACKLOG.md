@@ -20,8 +20,31 @@ Those two commits came after the PR review pass, so they got their own review: C
 
 Refuted: "the narrowed `ps` fallback can miss a daemon" (Codex routine pass, HIGH). `/app-server-daemon/` itself contains `app-server`, so every daemon marker passes the new guard and still reaches the `comm` re-read. Codex's own escalation pass refuted it too.
 
-## PR #29 current-head review (2026-11-29)
+## PR #29 historical review (2026-11-29)
 
 CodeRabbit review 6102303545 covered base `a0f8013f` through `d7f4261c`, with all 23 changed paths explicitly selected. Its five findings are addressed in the source follow-up: applied Answer recovery is required before the qualification fixture reports success (4730851772); classifier test shells use a held-stdin builtin without child processes (4730851778); package daemons are recognized before substring filtering (4730851780); an unattributable newer live-pane rollout returns uncertainty instead of certifying a cached ID for account export/resume (4730851783); and the historical disk-branch claim above is corrected (4730851787). The existing binding remains intact when identity is uncertain. Focused regressions cover refused/indeterminate Answer recovery, unchanged count requirements, process classification and switch refusal before start/stop, target installation or registry identity changes.
 
 This records source repairs, not new CI or operational acceptance. TruffleHog 3.99.8 did not complete: the review reports exit 1 on `tests/eval/README.md`, `internal/nativeprovider/testdata/native-chain-proxy/main.go`, `cmd/agent-deck/testdata/goldens/help_session.golden`, and one unnamed file. This is an incomplete scanner result, not a clean scan or a reported secret. Existing configuration warnings also remain. Historical native latency, Eval timeout, apt setup and built-in rest-shard retry observations are retained separately; this follow-up does not establish their causes or activate a provider.
+
+## PR #29 follow-up qualification (2026-12-05)
+
+Review 6198684899 covered all 68 changed paths at `9a88d4a8`. The next source
+revision addresses unresolved Node launcher evidence in notifications, verified
+unrelated Docker scripts, and the pairing of process-owned threads with their
+runtime home. Switch regressions retain storage-reload and transcript-preservation
+checks. Fixture repairs wait for both process witnesses and stub both process
+discovery paths, without changing their deadlines or ownership assertions.
+
+The inactive Answer qualifier must retain a clock bound sampled before its
+successful nonblocking accept. Waiting for a connection is outside that bound;
+descriptor conversion, decoding and forwarding consume it. New regression cases
+must retain the existing cases and cover delayed forwarding and owned-descriptor
+cleanup. Source review and current CI are separate requirements; the prior
+revision's results do not qualify these changes.
+
+The response-encoder reuse suggestion is deferred: `nativeprovider` exposes no
+response encoder, and its canonical encoder is private. Adding a public API only
+for this inactive qualifier would widen this change. The qualifier keeps its
+status-specific wire fields, bounded Unicode/HTML encoding regressions, and
+`native.DecodeResponse` validation before framing. This decision does not waive
+actual App/native Answer, Windows, installation or recovery qualification.

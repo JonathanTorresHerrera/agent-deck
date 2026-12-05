@@ -727,6 +727,81 @@ func (s *scenario) activeDeadline(ctx context.Context) (time.Time, int64, error)
 	return deadline, cutoff, nil
 }
 
+// The listener's owned File duplicate provides RawConn.Read readiness; the
+// listener itself only supports RawConn.Control. Each nonblocking attempt gets
+// its own pre-accept samples. A failed attempt cannot start the next connection's
+// budget, and descriptor conversion cannot renew a successful attempt's cutoff.
+type acceptOps struct {
+	accept  func(int, int) (int, unix.Sockaddr, error)
+	convert func(*os.File) (net.Conn, error)
+	close   func(*os.File) error
+}
+
+func (s *scenario) acceptConnection(ctx context.Context, read func(func(uintptr) bool) error, ops acceptOps) (conn *net.UnixConn, end time.Time, cutoff int64, err error) {
+	if read == nil || ops.accept == nil || ops.convert == nil || ops.close == nil {
+		return nil, time.Time{}, 0, refused
+	}
+	accepted := -1
+	readErr := read(func(fd uintptr) bool {
+		for {
+			end, cutoff, err = s.activeDeadline(ctx)
+			if err != nil {
+				return true
+			}
+			next, _, acceptErr := ops.accept(int(fd), unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
+			if acceptErr == unix.EAGAIN || acceptErr == unix.EINTR {
+				end, cutoff = time.Time{}, 0
+				if acceptErr == unix.EINTR {
+					// Like net's accept loop, retry interrupted attempts without
+					// waiting for a new readiness edge; take fresh clock samples.
+					continue
+				}
+				return false
+			}
+			if acceptErr != nil || next < 0 {
+				err = errors.Join(refused, acceptErr)
+			} else {
+				accepted = next
+			}
+			return true
+		}
+	})
+	if accepted < 0 {
+		return nil, time.Time{}, 0, errors.Join(refused, err, readErr)
+	}
+	// Only a descriptor returned by this invocation's successful Accept4 is
+	// owned here. FileConn duplicates it; no borrowed listener FD is closed.
+	file := os.NewFile(uintptr(accepted), "native-app-answer-accepted")
+	if file == nil {
+		return nil, time.Time{}, 0, errors.Join(refused, unix.Close(accepted))
+	}
+	var converted net.Conn
+	defer func() {
+		if closeErr := ops.close(file); closeErr != nil {
+			err = errors.Join(refused, err, closeErr)
+		}
+		if err != nil {
+			if converted != nil {
+				err = errors.Join(err, converted.Close())
+			}
+			conn, end, cutoff = nil, time.Time{}, 0
+		}
+	}()
+	if err != nil || readErr != nil {
+		return nil, time.Time{}, 0, errors.Join(refused, err, readErr)
+	}
+	converted, err = ops.convert(file)
+	if err != nil || converted == nil {
+		return nil, time.Time{}, 0, errors.Join(refused, err)
+	}
+	var ok bool
+	conn, ok = converted.(*net.UnixConn)
+	if !ok || s.fence(ctx) != nil || !s.now().Before(end) || s.sharedLast >= cutoff {
+		return nil, time.Time{}, 0, refused
+	}
+	return conn, end, cutoff, nil
+}
+
 func encode(response native.Response, request native.Request, source native.Source, original *native.Request) ([]byte, error) {
 	v := map[string]any{"protocol": response.Protocol, "operation": response.Operation, "requestKey": response.RequestKey, "binding": response.Binding, "incarnation": response.Incarnation, "epoch": response.Epoch, "status": response.Status}
 	switch response.Status {
@@ -1029,6 +1104,27 @@ func run() (err error) {
 	if listener.SetDeadline(end) != nil {
 		return refused
 	}
+	// File returns an owned nonblocking duplicate. Never call its Fd method,
+	// which would switch the shared socket description to blocking mode.
+	acceptFile, err := listener.File()
+	if err != nil {
+		return refused
+	}
+	acceptFileClosed := false
+	defer func() {
+		if !acceptFileClosed {
+			if closeErr := acceptFile.Close(); closeErr != nil {
+				err = errors.Join(refused, err, closeErr)
+			}
+		}
+	}()
+	if acceptFile.SetReadDeadline(end) != nil {
+		return refused
+	}
+	acceptRaw, err := acceptFile.SyscallConn()
+	if err != nil {
+		return refused
+	}
 	local, err := store.socket("app-proxy.sock")
 	if err != nil {
 		return err
@@ -1050,9 +1146,9 @@ func run() (err error) {
 		if s.fence(ctx) != nil || store.revalidate() != nil {
 			return refused
 		}
-		conn, e := listener.AcceptUnix()
+		conn, activeEnd, connectionSharedEnd, e := s.acceptConnection(ctx, acceptRaw.Read, acceptOps{accept: unix.Accept4, convert: net.FileConn, close: (*os.File).Close})
 		if e != nil {
-			return refused
+			return e
 		}
 		done, e := func() (done bool, err error) {
 			defer func() {
@@ -1060,10 +1156,6 @@ func run() (err error) {
 					err = refused
 				}
 			}()
-			activeEnd, connectionSharedEnd, e := s.activeDeadline(ctx)
-			if e != nil {
-				return false, refused
-			}
 			if conn.SetDeadline(activeEnd) != nil || peer(conn, ready.UID) != nil {
 				return false, refused
 			}
@@ -1113,10 +1205,12 @@ func run() (err error) {
 			if !s.uncertain || s.recovered == nil || s.counts.Answer != 1 || s.counts.Receipt != 1 || s.counts.Observe < 2 || s.counts.Observe > 5 || s.connections != s.counts.Observe+2 {
 				return refused
 			}
+			acceptErr := acceptFile.Close()
+			acceptFileClosed = true
 			e = listener.Close()
 			listenerClosed = true
-			if e != nil {
-				return refused
+			if acceptErr != nil || e != nil {
+				return errors.Join(refused, acceptErr, e)
 			}
 			if store.revalidate() != nil || s.fence(ctx) != nil {
 				return refused
