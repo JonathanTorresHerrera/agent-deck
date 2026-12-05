@@ -78,6 +78,11 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			return "", fmt.Errorf("%w: ambiguous Codex session ID: multiple process-owned user threads; refusing to guess", errCodexIdentityConflict)
 		}
 		for id := range userIDs {
+			// These headers were read again after codexSwitchThreadFromPaths. A
+			// rollout replaced in between cannot override its own-thread evidence.
+			if ownThread != id {
+				return "", fmt.Errorf("%w: ambiguous Codex session ID: multiple process-owned threads; refusing to guess", errCodexIdentityConflict)
+			}
 			return id, nil
 		}
 		// A held writer lock is own-process evidence even when the rollout
@@ -304,6 +309,10 @@ func reconcileCodexSwitchBinding(inst *Instance, storage *Storage) error {
 		}
 	}
 	inst.CodexSessionID = id
+	// Later lookups and exports, some after the source stops, must stay on the
+	// physical home this observation paired with the thread. A configured alias
+	// may be retargeted after the comparison.
+	inst.runtimeCodexHome = pinnedHome
 	reconciled = true
 	return nil
 }
@@ -364,7 +373,9 @@ func observeNativeCodexResume(inst *Instance, id, home string) bool {
 		return false
 	}
 	head, ok := readCodexRolloutHead(expected)
-	if !ok || head.ID != id || head.Subagent || head.Exec || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir())) {
+	// A legacy header selected by exact filename may omit its ID, as the cached
+	// resolver and export accept. A contradictory explicit ID is still refused.
+	if !ok || (head.ID != "" && head.ID != id) || head.Subagent || head.Exec || (head.Cwd != "" && canonicalDir(head.Cwd) != canonicalDir(inst.EffectiveWorkingDir())) {
 		return false
 	}
 	var conversationPaths []string
