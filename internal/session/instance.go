@@ -3259,11 +3259,38 @@ func (i *Instance) resolveCodexDetectionCandidate(sessionID string, probeErr err
 
 // Caller holds i.mu across observation, selection and publication.
 func (i *Instance) resolveCodexDetectionCandidateLocked(sessionID string, probeErr error) string {
+	sessionID, _ = i.resolveCodexLaunchCandidateLocked(sessionID, probeErr, false)
+	return sessionID
+}
+
+// errCodexLaunchPaneGone ends startup detection: its launch was stopped, or
+// Codex exited and closed its host pane.
+var errCodexLaunchPaneGone = errors.New("codex startup detection: tmux session is gone")
+
+// requirePane is set only by startup detection, which serves one launch.
+// Status reconciliation reads a confirmed absent pane as cold. Startup
+// detection must not: once the launch's pane is gone, the newest same-project
+// rollout a disk scan finds can belong to a sibling or an exec job. The read
+// follows the cold verdict, so a pane that verdict found gone is gone here too;
+// it precedes the bootstrap mutex and the ownership claim.
+func (i *Instance) resolveCodexLaunchCandidateLocked(sessionID string, probeErr error, requirePane bool) (string, error) {
 	sessionID = i.filterCodexProcessProbeCandidate(sessionID)
 	if sessionID == "" && probeErr == nil {
 		if threadID, live := i.liveCodexBootstrapEvidenceLocked(); live {
 			i.recordCodexOwnership(threadID)
-			return threadID
+			return threadID, nil
+		}
+		if requirePane {
+			if i.tmuxSession == nil {
+				return "", errCodexLaunchPaneGone
+			}
+			exists, err := codexTmuxSessionPresence(i.tmuxSession)
+			if err != nil {
+				return "", fmt.Errorf("codex startup detection: tmux presence is unknown: %w", err)
+			}
+			if !exists {
+				return "", errCodexLaunchPaneGone
+			}
 		}
 		var pass StatusUpdatePass
 		// Warm evidence before serializing selection; no subprocess holds the
@@ -3273,14 +3300,14 @@ func (i *Instance) resolveCodexDetectionCandidateLocked(sessionID string, probeE
 		defer codexBootstrapMu.Unlock()
 		exclude := i.codexExclusions(&pass)
 		if exclude == nil {
-			return ""
+			return "", nil
 		}
 		sessionID = i.queryCodexSession(exclude, true)
 		i.recordCodexOwnership(sessionID)
-		return sessionID
+		return sessionID, nil
 	}
 	i.recordCodexOwnership(sessionID)
-	return sessionID
+	return sessionID, nil
 }
 
 // One bounded attempt shares the same lock as live binding readers. The probe
@@ -3289,7 +3316,10 @@ func (i *Instance) detectCodexSessionAttempt(probe func() (string, string, error
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	sessionID, _, probeErr := probe()
-	sessionID = i.resolveCodexDetectionCandidateLocked(sessionID, probeErr)
+	sessionID, paneErr := i.resolveCodexLaunchCandidateLocked(sessionID, probeErr, true)
+	if paneErr != nil {
+		return "", paneErr, i.tmuxSession
+	}
 	if sessionID != "" {
 		i.CodexSessionID = sessionID
 		i.CodexDetectedAt = time.Now()
@@ -3326,6 +3356,11 @@ func (i *Instance) detectCodexSessionAsync() {
 			return
 		}
 
+		if errors.Is(probeErr, errCodexLaunchPaneGone) {
+			// A later attempt could only guess on behalf of an ended launch.
+			sessionLog.Debug("codex_session_detection_stopped", slog.Int("attempt", attempt+1))
+			return
+		}
 		if probeErr != nil {
 			sessionLog.Debug("codex_session_probe_undetermined", slog.Int("attempt", attempt+1), slog.Any("error", probeErr))
 		} else {
