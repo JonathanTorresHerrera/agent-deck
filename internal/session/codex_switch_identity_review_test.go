@@ -78,7 +78,14 @@ func TestCodexAliasRetargetAfterReconcileKeepsExportSource(t *testing.T) {
 	require.NoError(t, err)
 	firstSum, secondSum := sha256.Sum256(firstBody), sha256.Sum256(secondBody)
 	require.NotEqual(t, firstSum, secondSum, "the other home holds different bytes under the same session ID")
-	defer retainCodexReviewFiles(t, first, second)()
+	// Codex appends to its rollout as it exits, after the switch staged a
+	// provisional copy. Only the post-stop export carries that flush.
+	flush := []byte(`{"type":"response_item","payload":{"type":"message","role":"assistant"}}` + "\n")
+	flushedBody := append(append([]byte(nil), firstBody...), flush...)
+	flushedSum := sha256.Sum256(flushedBody)
+	firstInfo, err := os.Stat(first)
+	require.NoError(t, err)
+	defer retainCodexReviewFiles(t, second)()
 	stubCodexPaneOpenPaths(t, []string{first}, nil)
 	stubCodexPaneProcessPIDs(t, []int{100}, nil)
 	priorRunning, priorStop := nativeSwitchRunning, nativeSwitchStop
@@ -88,6 +95,11 @@ func TestCodexAliasRetargetAfterReconcileKeepsExportSource(t *testing.T) {
 	nativeSwitchStop = func(*Instance) error {
 		stops++
 		require.Equal(t, id, f.inst.CodexSessionID, "reconciliation completed before the stop")
+		out, err := os.OpenFile(first, os.O_WRONLY|os.O_APPEND, 0)
+		require.NoError(t, err)
+		_, writeErr := out.Write(flush)
+		require.NoError(t, writeErr)
+		require.NoError(t, out.Close())
 		require.NoError(t, os.Remove(alias))
 		require.NoError(t, os.Symlink(otherHome, alias))
 		require.Equal(t, canonicalDir(otherHome), canonicalDir(alias))
@@ -101,8 +113,54 @@ func TestCodexAliasRetargetAfterReconcileKeepsExportSource(t *testing.T) {
 	result, err := executeNativeCodexSwitch(cfg, f.inst, preview, HarnessSwitchOptions{NoStart: true, Storage: storage}, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, stops)
-	require.Equal(t, hex.EncodeToString(firstSum[:]), result.SourceArtifactSHA256, "the final export must read the home reconciliation paired, not the retargeted alias")
+	require.Equal(t, hex.EncodeToString(flushedSum[:]), result.SourceArtifactSHA256, "the final export must read the flushed rollout in the home reconciliation paired, not the staged copy or the retargeted alias")
 	installed, err := os.ReadFile(result.DestinationPath)
 	require.NoError(t, err)
-	require.Equal(t, firstBody, installed)
+	require.Equal(t, flushedBody, installed)
+	// The switch copies its source and leaves it as Codex flushed it.
+	after, err := os.ReadFile(first)
+	require.NoError(t, err)
+	require.Equal(t, flushedBody, after)
+	afterInfo, err := os.Stat(first)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(firstInfo, afterInfo))
+}
+
+// Reconciliation compares the alias's physical home with the home it pinned,
+// then scans that home for rollouts. A retarget between the two must not let
+// the scan or the cached-ID lookup read another home: the adopted binding
+// would persist even though the switch then fails its source preflight.
+func TestCodexAliasRetargetDuringReconcileScansPinnedHome(t *testing.T) {
+	f := newSharedDaemonFixture(t)
+	old, foreign := uniqueSID(t), uniqueSID(t)
+	f.inst.CodexSessionID = old
+	f.rollout(t, old)
+	otherHome := t.TempDir()
+	switchRotationRollout(t, otherHome, foreign, f.inst.ProjectPath, time.Now().Add(-time.Minute))
+	alias := filepath.Join(t.TempDir(), "seat")
+	require.NoError(t, os.Symlink(f.home, alias))
+	f.inst.runtimeCodexHome = alias
+	stubCodexPaneOpenPaths(t, nil, nil)
+	stubCodexPaneProcessPIDs(t, nil, nil) // a verified cold pane
+	prior := codexSwitchUserRollouts
+	t.Cleanup(func() { codexSwitchUserRollouts = prior })
+	retargets := 0
+	codexSwitchUserRollouts = func(home, cwd string, since time.Time, owned map[string]bool) []codexRolloutCandidate {
+		retargets++
+		// After the pinned-home comparison, before the day-directory scan.
+		require.NoError(t, os.Remove(alias))
+		require.NoError(t, os.Symlink(otherHome, alias))
+		return prior(home, cwd, since, owned)
+	}
+	storage := newTestStorage(t)
+	require.NoError(t, storage.Save([]*Instance{f.inst}))
+
+	require.NoError(t, reconcileCodexSwitchBinding(f.inst, storage))
+
+	require.Equal(t, 1, retargets, "the scan ran after the comparison")
+	require.Equal(t, old, f.inst.CodexSessionID, "the other home's rollout was adopted through the retargeted alias")
+	rows, err := storage.Load()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, old, rows[0].CodexSessionID)
 }

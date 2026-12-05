@@ -14,6 +14,9 @@ import (
 // A confirmed conflict cannot be superseded by a later, narrower snapshot.
 var errCodexIdentityConflict = errors.New("Codex identity conflict")
 
+// codexSwitchUserRollouts lists the resolver's disk candidates. Test seam.
+var codexSwitchUserRollouts = codexUserRolloutsForCwd
+
 // resolveCurrentCodexIdentity never ranks unrelated conversations by mtime.
 // A live process-owned user thread wins; otherwise exactly one newer user
 // rollout in this launch's cwd/home requires a completed no-process probe or
@@ -47,8 +50,13 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 			return "", err
 		}
 	}
-	if requiredHome != "" && canonicalDir(home) != requiredHome {
-		return "", fmt.Errorf("%w: Codex runtime home changed during identity observation; refusing to pair thread and home", errCodexIdentityConflict)
+	if requiredHome != "" {
+		if canonicalDir(home) != requiredHome {
+			return "", fmt.Errorf("%w: Codex runtime home changed during identity observation; refusing to pair thread and home", errCodexIdentityConflict)
+		}
+		// Read the physical home just compared. A retargeted alias must not
+		// redirect the disk scan or the cached-ID lookup below.
+		home = requiredHome
 	}
 	cwd := canonicalDir(inst.EffectiveWorkingDir())
 	valid := func(path string) bool {
@@ -105,7 +113,7 @@ func resolveCurrentCodexIdentityInHome(inst *Instance, excluded map[string]bool,
 	// existing ID. It cannot adopt a conversation from an unscoped cwd scan.
 	var candidates []string
 	if !since.IsZero() {
-		for _, c := range codexUserRolloutsForCwd(home, cwd, since, excluded) {
+		for _, c := range codexSwitchUserRollouts(home, cwd, since, excluded) {
 			if c.id == inst.CodexSessionID || !valid(c.path) {
 				continue
 			}
