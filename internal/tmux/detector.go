@@ -109,7 +109,14 @@ func (d *PromptDetector) HasPrompt(content string) bool {
 // footer at the end of the pane: inline mode can leave old frames in view.
 // A bare '>' also appears in transcripts and onboarding menus.
 const (
-	antigravityComposerFrame = `(?m)^[ \t]*─{5,}[ \t]*\n[ \t]*>[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n[ \t]*─{5,}[ \t]*\n[^\n]*`
+	// Optional background-task drawer rendered between the composer's bottom
+	// rule and the footer when background tasks are attached:
+	//   ───
+	//     ● [22:01:04] <cmd>... running
+	//   ───
+	//   ? for shortcuts   auto · Gemini 4 Neon · high · 1 task(s) · /tasks
+	antigravityTaskDrawer    = `(?:(?:[ \t]*●[^\n]*\n(?:[ \t]+[^─ \t\n][^\n]*\n)*)+[ \t]*─{5,}[ \t]*\n)?`
+	antigravityComposerFrame = `(?m)^[ \t]*─{5,}[ \t]*\n[ \t]*>[^\n]*(?:\n[ \t]*(?:[^─ \t\n][^\n]*)?)*\n[ \t]*─{5,}[ \t]*\n` + antigravityTaskDrawer + `[^\n]*`
 	// Allow a toast or extra status rows, but not enough lines for a newer
 	// composer to have replaced the matched one.
 	antigravityFooterEnd   = `[^\n]*(?:\n[^\n]*){0,3}(?:\n[ \t]*)*\z`

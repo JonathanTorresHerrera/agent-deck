@@ -60,9 +60,10 @@ func claudeBackgroundShellsPending(content string) bool {
 // antigravityTaskCountRe matches the background-task counter Antigravity CLI
 // renders in its ready footer when one or more background tasks are still
 // running after the foreground turn finishes (e.g.
-// "? for shortcuts   auto · Gemini 4 Neon · high · 1 task · /tasks" or
-// "· 2 tasks · /tasks"). Requires N >= 1 so "· 0 tasks" never triggers it.
-var antigravityTaskCountRe = regexp.MustCompile(`(?i)·[ \t]*[1-9]\d*[ \t]+tasks?\b`)
+// "? for shortcuts   auto · Gemini 4 Neon · high · 1 task(s) · /tasks",
+// "· 3 task(s) · /tasks", or "· 1 task · /tasks" / "· 2 tasks · /tasks").
+// Requires N >= 1 so "· 0 task(s)" / "· 0 tasks" never triggers it.
+var antigravityTaskCountRe = regexp.MustCompile(`(?i)·[ \t]*[1-9]\d*[ \t]+(?:task\(s\)|tasks?\b)`)
 
 // antigravityBackgroundWorkPending reports whether an Antigravity pane sitting
 // at its ready composer still has running background tasks indicated in the
