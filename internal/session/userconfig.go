@@ -4441,6 +4441,28 @@ func IsCodexCompatible(toolName string) bool {
 	return false
 }
 
+// IsAntigravityCompatible reports whether sends must wait for the Antigravity
+// composer rather than accepting any waiting state (which includes menus), and
+// whether a custom tool inherits Antigravity hook-status and background-work
+// handling (#3233, #3416).
+func IsAntigravityCompatible(toolName string) bool {
+	return antigravityCompatible(toolName, GetToolDef)
+}
+
+// antigravityCompatible is IsAntigravityCompatible with the custom-tool lookup
+// passed in.
+func antigravityCompatible(toolName string, toolDef func(string) *ToolDef) bool {
+	if strings.EqualFold(strings.TrimSpace(toolName), "antigravity") {
+		return true
+	}
+	if def := toolDef(toolName); def != nil {
+		return strings.EqualFold(strings.TrimSpace(def.CompatibleWith), "antigravity") ||
+			isCommand(def.Command, "agy") ||
+			isCommand(def.Command, "antigravity")
+	}
+	return false
+}
+
 // isShellBinary returns true if cmd is a known interactive shell process name.
 // Used to distinguish "shell at a prompt" from "shell running a foreground command"
 // (e.g. "node" from "yarn dev", "java" from "mvn spring-boot:run").

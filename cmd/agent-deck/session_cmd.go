@@ -3502,8 +3502,9 @@ func handleSessionSend(profile string, args []string) {
 	}
 	if !*noWait && !busyAcceptsInput {
 		if err := send.WaitForAgentReady(sendPane, inst.Tool, *timeout, send.PromptGates{
-			ClaudeComposer: session.IsClaudeCompatible(inst.Tool),
-			CodexPrompt:    session.IsCodexCompatible(inst.Tool),
+			ClaudeComposer:      session.IsClaudeCompatible(inst.Tool),
+			CodexPrompt:         session.IsCodexCompatible(inst.Tool),
+			AntigravityComposer: session.IsAntigravityCompatible(inst.Tool),
 		}); err != nil {
 			if acceptanceGuard != nil {
 				acceptanceGuard.Release()

@@ -193,8 +193,9 @@ func awaitContextVerifySendable(sess contextLiveSession, tool string, readyWait 
 	claudeLike := session.IsClaudeCompatible(tool)
 
 	if err := send.WaitForAgentReady(sess, tool, readyWait, send.PromptGates{
-		ClaudeComposer: claudeLike,
-		CodexPrompt:    session.IsCodexCompatible(tool),
+		ClaudeComposer:      claudeLike,
+		CodexPrompt:         session.IsCodexCompatible(tool),
+		AntigravityComposer: session.IsAntigravityCompatible(tool),
 	}); err != nil {
 		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
 			return "", err

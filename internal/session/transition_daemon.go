@@ -1363,8 +1363,12 @@ func terminalHookTransitionCandidate(tool string, hs *HookStatus) (hookTransitio
 	}
 
 	event := strings.ToLower(strings.TrimSpace(hs.Event))
-	switch strings.ToLower(strings.TrimSpace(tool)) {
-	case "claude":
+	toolKey := strings.ToLower(strings.TrimSpace(tool))
+	if IsAntigravityCompatible(tool) {
+		toolKey = "antigravity"
+	}
+	switch toolKey {
+	case "claude", "antigravity":
 		// SessionStart is intentionally excluded (initial prompt isn't task completion).
 		if event == "stop" || event == "permissionrequest" || event == "notification" {
 			return hookTransitionCandidate{ToStatus: to, Timestamp: hs.UpdatedAt}, true

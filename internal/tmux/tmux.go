@@ -948,6 +948,8 @@ func detectToolFromCommand(command string) string {
 			return "claude"
 		case "gemini":
 			return "gemini"
+		case "agy", "antigravity":
+			return "antigravity"
 		case "opencode", "open-code":
 			return "opencode"
 		case "codex":
@@ -974,6 +976,9 @@ func detectToolFromCommand(command string) string {
 		case "omp", "oh-my-pi":
 			return "omp"
 		}
+		if strings.HasPrefix(base, "antigravity-") {
+			return "antigravity"
+		}
 		if isOMPCommand(fields) {
 			return "omp"
 		}
@@ -982,6 +987,8 @@ func detectToolFromCommand(command string) string {
 	switch {
 	case strings.Contains(cmdLower, "claude"):
 		return "claude"
+	case strings.Contains(cmdLower, "antigravity"):
+		return "antigravity"
 	case strings.Contains(cmdLower, "gemini"):
 		return "gemini"
 	case strings.Contains(cmdLower, "opencode") || strings.Contains(cmdLower, "open code") || strings.Contains(cmdLower, "open-code"):
@@ -1378,6 +1385,10 @@ type Session struct {
 	// claudeTrustGuard is set by SetClaudeTrustGuard. Atomic so that sending
 	// text never has to take mu.
 	claudeTrustGuard atomic.Bool
+
+	// antigravityCompatible is set by SetAntigravityCompatible so custom tools
+	// wrapping Antigravity inherit Antigravity background-work detection.
+	antigravityCompatible atomic.Bool
 
 	// LaunchInUserScope starts the tmux server through systemd-run --user --scope
 	// so the server is owned by the user's systemd manager instead of the current
@@ -5185,6 +5196,11 @@ func (s *Session) GetStatus() (string, error) {
 			statusLog.Debug("error_banner_recheck", slog.String("session", shortName))
 			return "error", nil
 		}
+		// Keep active if background work is still pending at the prompt
+		// (e.g. quiet background task with no new terminal output).
+		if captureErr == nil && s.markBackgroundWorkActiveLocked(content, currentTS, shortName) {
+			return "active", nil
+		}
 		if captureErr == nil && s.hasPromptIndicator(content) {
 			// Not busy, but prompt visible. Transition to waiting/idle.
 			if !s.stateTracker.acknowledged {
@@ -5527,13 +5543,25 @@ func (s *Session) GetWaitingSince() time.Time {
 // hasBusyIndicator checks if the terminal shows explicit busy indicators.
 // Now uses spinner movement detection for all paths (experiment).
 func (s *Session) hasBusyIndicator(content string) bool {
-	// An open menu at the tail of a Claude frame outranks any busy cue
-	// (including the spinner grace period): the turn is blocked on a choice.
-	if s.claudeMenuOutranksBusy(content) {
+	// An open menu at the tail of a Claude or Antigravity frame outranks any
+	// busy cue (including "esc to cancel" footers and the spinner grace
+	// period): the turn is blocked on a person's choice.
+	if s.claudeMenuOutranksBusy(content) || s.antigravityMenuOutranksBusy(content) {
 		return false
 	}
 	// Always use spinner movement detection regardless of resolvedPatterns
 	return s.hasBusyIndicatorResolved(content)
+}
+
+// antigravityMenuOutranksBusy reports whether an Antigravity pane ends in an
+// open interactive approval menu (e.g. "Run this command?" with "↑/↓ Navigate")
+// whose footer also renders "esc to cancel". Blocking on a person outranks the
+// busy footer and any frozen spinner still visible above the menu.
+func (s *Session) antigravityMenuOutranksBusy(content string) bool {
+	if !s.isAntigravityTool() {
+		return false
+	}
+	return antigravityOpenApprovalMenu(content)
 }
 
 // isClaudeTool reports whether this session is running Claude Code, used to gate
@@ -5543,21 +5571,53 @@ func (s *Session) isClaudeTool() bool {
 	return strings.EqualFold(inferToolFromSessionFields(s.detectedTool, s.customToolName, s.Command), "claude")
 }
 
+// SetAntigravityCompatible marks this session as Antigravity-compatible so
+// custom wrapper tools inherit Antigravity background-work detection.
+func (s *Session) SetAntigravityCompatible(on bool) {
+	s.antigravityCompatible.Store(on)
+}
+
+// isAntigravityTool reports whether this session is running Antigravity CLI
+// (or a custom tool configured as Antigravity-compatible). Reads cached tool
+// fields without locking; GetStatus callers already hold s.mu.
+func (s *Session) isAntigravityTool() bool {
+	if s.antigravityCompatible.Load() {
+		return true
+	}
+	return strings.EqualFold(inferToolFromSessionFields(s.detectedTool, s.customToolName, s.Command), "antigravity")
+}
+
+// backgroundWorkPendingInContent evaluates tool-specific background-work cues
+// against already-captured pane content. Must be called with s.mu held.
+func (s *Session) backgroundWorkPendingInContent(content string) bool {
+	stripped := StripANSI(content)
+	if s.isClaudeTool() {
+		return claudeBackgroundWorkPending(stripped)
+	}
+	if s.isAntigravityTool() {
+		return antigravityBackgroundWorkPending(stripped)
+	}
+	return false
+}
+
 // bgWorkCacheTTL bounds how often BackgroundWorkPending captures the pane while a
 // session sits at the prompt. CapturePane has its own 500ms cache; this adds a
 // coarser ceiling so the per-tick hook-fast-path probe stays cheap at scale.
 const bgWorkCacheTTL = 3 * time.Second
 
-// BackgroundWorkPending reports whether a Claude session at the prompt still has
-// background work in flight (run_in_background shells or a background agent the
-// turn is awaiting). It captures the pane itself — for the UpdateStatus hook fast
-// path, which short-circuits before GetStatus and so has no captured content —
-// and caches the result briefly (bgWorkCacheTTL). Returns false for non-Claude
-// sessions. Safe to call WITHOUT holding s.mu (acquires it internally; releases
-// it for the slow capture).
+// BackgroundWorkPending reports whether a Claude or Antigravity session at the
+// prompt still has background work in flight (a background agent Claude is
+// awaiting, or running background tasks shown in Antigravity's footer). It
+// captures the pane itself — for the UpdateStatus hook fast path, which
+// short-circuits before GetStatus and so has no captured content — and caches
+// the result briefly (bgWorkCacheTTL). Returns false for other tools. Safe to
+// call WITHOUT holding s.mu (acquires it internally; releases it for the slow
+// capture).
 func (s *Session) BackgroundWorkPending() bool {
 	s.mu.Lock()
-	if !s.isClaudeTool() {
+	isClaude := s.isClaudeTool()
+	isAntigravity := !isClaude && s.isAntigravityTool()
+	if !isClaude && !isAntigravity {
 		s.mu.Unlock()
 		return false
 	}
@@ -5579,7 +5639,13 @@ func (s *Session) BackgroundWorkPending() bool {
 		s.mu.Unlock()
 		return pending
 	}
-	pending := claudeBackgroundWorkPending(trimClaudeTrailingRoster(StripANSI(rawContent)))
+	stripped := StripANSI(rawContent)
+	var pending bool
+	if isClaude {
+		pending = claudeBackgroundWorkPending(trimClaudeTrailingRoster(stripped))
+	} else {
+		pending = antigravityBackgroundWorkPending(stripped)
+	}
 
 	s.mu.Lock()
 	s.bgWorkPending = pending
@@ -5590,18 +5656,18 @@ func (s *Session) BackgroundWorkPending() bool {
 	// the TUI row glyph and transition events read, never learns about
 	// background-work, or keeps it after the shells finish. Same call
 	// GetSubstate makes, under the same lock.
-	s.classifyFrameLocked(s.prepareFrame(StripANSI(rawContent)))
+	s.classifyFrameLocked(s.prepareFrame(stripped))
 	s.mu.Unlock()
 	return pending
 }
 
 // markBackgroundWorkActiveLocked applies the "keep green while background work is
-// in flight" state update when a Claude session is at the prompt but still has
-// run_in_background shells / an awaited background agent. Returns true when it
-// fired (caller should return "active"). Accepts raw or stripped content
-// (StripANSI is idempotent). Must be called with s.mu held.
+// in flight" state update when a Claude or Antigravity session is at the prompt
+// but still has awaited background work. Returns true when it fired (caller
+// should return "active"). Accepts raw or stripped content (StripANSI is
+// idempotent). Must be called with s.mu held.
 func (s *Session) markBackgroundWorkActiveLocked(content string, currentTS int64, shortName string) bool {
-	if !s.isClaudeTool() || !claudeBackgroundWorkPending(StripANSI(content)) {
+	if !s.backgroundWorkPendingInContent(content) {
 		return false
 	}
 	s.stateTracker.lastChangeTime = time.Now()

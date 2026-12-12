@@ -11,15 +11,16 @@ import (
 
 func TestShouldDebounceTmuxFlipForTool(t *testing.T) {
 	tests := map[string]bool{
-		"":         true,
-		"claude":   true,
-		"codex":    true,
-		"gemini":   true,
-		"hermes":   true,
-		"cursor":   true,
-		"pi":       false,
-		"shell":    false,
-		"opencode": false,
+		"":            true,
+		"claude":      true,
+		"codex":       true,
+		"gemini":      true,
+		"antigravity": true,
+		"hermes":      true,
+		"cursor":      true,
+		"pi":          false,
+		"shell":       false,
+		"opencode":    false,
 	}
 	for tool, want := range tests {
 		if got := shouldDebounceTmuxFlipForTool(tool); got != want {
