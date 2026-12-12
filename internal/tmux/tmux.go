@@ -5543,13 +5543,25 @@ func (s *Session) GetWaitingSince() time.Time {
 // hasBusyIndicator checks if the terminal shows explicit busy indicators.
 // Now uses spinner movement detection for all paths (experiment).
 func (s *Session) hasBusyIndicator(content string) bool {
-	// An open menu at the tail of a Claude frame outranks any busy cue
-	// (including the spinner grace period): the turn is blocked on a choice.
-	if s.claudeMenuOutranksBusy(content) {
+	// An open menu at the tail of a Claude or Antigravity frame outranks any
+	// busy cue (including "esc to cancel" footers and the spinner grace
+	// period): the turn is blocked on a person's choice.
+	if s.claudeMenuOutranksBusy(content) || s.antigravityMenuOutranksBusy(content) {
 		return false
 	}
 	// Always use spinner movement detection regardless of resolvedPatterns
 	return s.hasBusyIndicatorResolved(content)
+}
+
+// antigravityMenuOutranksBusy reports whether an Antigravity pane ends in an
+// open interactive approval menu (e.g. "Run this command?" with "↑/↓ Navigate")
+// whose footer also renders "esc to cancel". Blocking on a person outranks the
+// busy footer and any frozen spinner still visible above the menu.
+func (s *Session) antigravityMenuOutranksBusy(content string) bool {
+	if !s.isAntigravityTool() {
+		return false
+	}
+	return antigravityOpenApprovalMenu(content)
 }
 
 // isClaudeTool reports whether this session is running Claude Code, used to gate

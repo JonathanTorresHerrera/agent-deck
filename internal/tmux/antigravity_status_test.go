@@ -93,6 +93,24 @@ func TestAntigravityPaneStatus(t *testing.T) {
 			waiting: false,
 		},
 		{
+			name:    "command approval menu outranks esc to cancel footer (live capture)",
+			pane:    "Run this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with '...'\n  3. Yes, and always allow for commands that start with '...' (Persist to settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel        auto · Gemini 4 Neon · high\n",
+			busy:    false,
+			waiting: true,
+		},
+		{
+			name:    "command approval menu outranks frozen spinner and esc to cancel footer",
+			pane:    "⢿  1/5 steps · Running command... 4s\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with '...'\n  3. Yes, and always allow for commands that start with '...' (Persist to settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel        auto · Gemini 4 Neon · high\n",
+			busy:    false,
+			waiting: true,
+		},
+		{
+			name:    "prior approval menu in scrollback does not mask live busy composer",
+			pane:    "Run this command?\n> 1. Yes, run command\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n" + frame + "esc to cancel        auto · Gemini 4 Neon · high\n",
+			busy:    true,
+			waiting: false,
+		},
+		{
 			name:    "prose mentioning spinner glyphs mid-line is not busy",
 			pane:    "Spinner frames are ⣾⣽⣻⢿⡿⣟⣯⣷ in Antigravity.\n" + frame + "? for shortcuts    auto · Gemini 4 Neon · high\n",
 			busy:    false,
@@ -147,6 +165,9 @@ func TestAntigravityReadyRejectsMenuUnderStaleComposer(t *testing.T) {
 		{"login menu below a stale composer", frame + "Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project\n", false},
 		{"appearance menu below a stale composer", frame + "Select a color scheme\n> Dark\n  Light\n", false},
 		{"rendering menu below a stale composer", frame + "Select a rendering mode\n> Default\n  Alternate\n", false},
+		{"command approval menu below a stale composer", frame + "Run this command?\n> 1. Yes, run command\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel        auto · Gemini 4 Neon · high\n", false},
+		{"command approval menu alone is not composer-ready", "Run this command?\n> 1. Yes, run command\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel        auto · Gemini 4 Neon · high\n", false},
+		{"prior approval menu above live ready composer stays ready", "Run this command?\n> 1. Yes, run command\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n" + frame, true},
 		{"login menu alone is not composer-ready", "Select login method:\n> 1. Google OAuth\n  2. Use a Google Cloud project\n", false},
 		{"trust menu alone is not composer-ready", "Trust this folder?\nDo you trust the contents of this project?\n> Yes\n  No\n", false},
 		{"toast below the footer stays ready", frame + "Toast: settings saved\n", true},
@@ -257,6 +278,40 @@ func TestAntigravityBackgroundWorkPending(t *testing.T) {
 				t.Errorf("markBackgroundWorkActiveLocked(compatible) = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAntigravityCommandApprovalMenuOutranksStopgapBusyPattern(t *testing.T) {
+	pane := strings.Join([]string{
+		"Run this command?",
+		"> 1. Yes, run command",
+		"  2. Yes, and always allow in this conversation for commands that start with '...'",
+		"  3. Yes, and always allow for commands that start with '...' (Persist to settings.json)",
+		"  4. No, cancel",
+		"",
+		"  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+		"esc to cancel        auto · Gemini 4 Neon · high",
+	}, "\n") + "\n"
+
+	// Even when a custom config override sets a broad esc-to-cancel busy pattern,
+	// an open Antigravity approval menu must outrank it.
+	raw := MergeRawPatterns(DefaultRawPatterns("antigravity"), &RawPatterns{
+		BusyPatterns: []string{`re:(?m)^\s*esc to cancel\b`},
+	}, nil)
+	resolved, err := CompilePatterns(raw)
+	if err != nil {
+		t.Fatalf("CompilePatterns: %v", err)
+	}
+
+	s := NewSession("antigravity-approval-stopgap", t.TempDir())
+	s.Command = "agy"
+	s.SetPatterns(resolved)
+
+	if s.hasBusyIndicator(pane) {
+		t.Fatal("hasBusyIndicator() = true for open command-approval menu, want false")
+	}
+	if !s.hasPromptIndicator(pane) {
+		t.Fatal("hasPromptIndicator() = false for open command-approval menu, want true")
 	}
 }
 

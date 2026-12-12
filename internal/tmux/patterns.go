@@ -60,6 +60,10 @@ func DefaultRawPatterns(toolName string) *RawPatterns {
 			BusyPatterns: []string{"re:" + antigravityBusyFooter},
 			PromptPatterns: []string{
 				"re:" + antigravityReadyFooter,
+				// Command-approval / interactive numbered choice menus show
+				// "esc to cancel" in the footer while waiting on a person.
+				"re:" + antigravityNavigateMenu,
+				"re:" + antigravityRunCommandMenu,
 				// The session is waiting for a person, not ready for a
 				// message. HasPrompt deliberately recognizes only the composer.
 				`re:(?m)^[ \t]*Select login method:[ \t]*\n[ \t>]*1\. Google OAuth\b`,

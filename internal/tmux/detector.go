@@ -115,14 +115,37 @@ const (
 	antigravityFooterEnd   = `[^\n]*(?:\n[^\n]*){0,3}(?:\n[ \t]*)*\z`
 	antigravityReadyFooter = antigravityComposerFrame + `\? for shortcuts\b` + antigravityFooterEnd
 	antigravityBusyFooter  = antigravityComposerFrame + `(?i:\besc to (?:cancel|interrupt)\b)` + antigravityFooterEnd
+	// antigravityNavigateMenu matches Antigravity's interactive numbered choice
+	// menu (such as "Run this command?") when its "↑/↓ Navigate" hint row sits
+	// directly above the bottom footer (which also shows "esc to cancel").
+	// Tail-anchored so quoted menu text in transcript history cannot match.
+	antigravityNavigateMenu = `(?m)^[ \t>]*1\.[^\n]*\n(?:[^\n]*\n){0,10}[ \t]*↑/↓[ \t]+Navigate\b` + antigravityFooterEnd
+	// antigravityRunCommandMenu matches the "Run this command?" approval prompt
+	// even if the terminal omits the "↑/↓ Navigate" hint row, while forbidding
+	// a subsequent horizontal composer rule ("─") so a newer composer below a
+	// transcript quote cannot match.
+	antigravityRunCommandMenu = `(?m)^[ \t]*Run this command\?[ \t]*\n(?:[^─\n]*\n){0,4}[ \t>]*1\.[^\n]*(?:\n[ \t]*(?:[^─\n][^\n]*)?){0,6}(?:\n[ \t]*)*\z`
 )
 
 var (
-	antigravityPrompt = regexp.MustCompile(antigravityReadyFooter)
-	antigravityBusy   = regexp.MustCompile(antigravityBusyFooter)
-	// antigravityMenuRow matches a sign-in, workspace-trust or first-run row.
-	antigravityMenuRow = regexp.MustCompile(`(?i)(?:Trust this folder\?|Do you trust the contents of this project\?|Select login method:|\d+\. Google OAuth\b|(?:Choose|Select) (?:your |a )?(?:colou?r scheme|rendering mode)|Rendering mode\b)`)
+	antigravityPrompt         = regexp.MustCompile(antigravityReadyFooter)
+	antigravityBusy           = regexp.MustCompile(antigravityBusyFooter)
+	antigravityNavigateMenuRe = regexp.MustCompile(antigravityNavigateMenu)
+	antigravityRunCommandRe   = regexp.MustCompile(antigravityRunCommandMenu)
+	// antigravityMenuRow matches a sign-in, workspace-trust, first-run or
+	// command-approval row.
+	antigravityMenuRow = regexp.MustCompile(`(?i)(?:Trust this folder\?|Do you trust the contents of this project\?|Select login method:|\d+\. Google OAuth\b|(?:Choose|Select) (?:your |a )?(?:colou?r scheme|rendering mode)|Rendering mode\b|Run this command\?|↑/↓[ \t]+Navigate\b)`)
 )
+
+// antigravityOpenApprovalMenu reports whether content ends in an open
+// Antigravity interactive approval menu (e.g. "Run this command?" with numbered
+// choices and "↑/↓ Navigate" above an "esc to cancel" footer). Such a menu is
+// waiting on a person and must outrank busy signals (the "esc to cancel" footer
+// and any frozen spinner above the menu).
+func antigravityOpenApprovalMenu(content string) bool {
+	content = StripANSI(content)
+	return antigravityNavigateMenuRe.MatchString(content) || antigravityRunCommandRe.MatchString(content)
+}
 
 // antigravityMenuAfterFooter rejects a matched ready footer when a menu row
 // follows it. Inline redraw can leave an old composer and its footer visible
