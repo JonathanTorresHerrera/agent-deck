@@ -27,6 +27,12 @@ func TestAntigravityPaneStatus(t *testing.T) {
 			waiting: false,
 		},
 		{
+			name:    "busy via esc to cancel footer with open task drawer (live shape)",
+			pane:    frame + "  ● [22:09:17] git commit -m fix... running\n────────────────\nesc to cancel        auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n",
+			busy:    true,
+			waiting: false,
+		},
+		{
 			name:    "busy via esc to cancel footer without spinner",
 			pane:    frame + "esc to cancel    auto · Gemini 4 Neon · high",
 			busy:    true,
@@ -191,6 +197,29 @@ func TestAntigravityBackgroundWorkPending(t *testing.T) {
 		pane string
 		want bool
 	}{
+		{
+			name: "live task drawer between composer and footer with 1 task(s)",
+			pane: frame +
+				"  ● [22:01:04] gh pr checks 15256 --watch --interval 30 running\n" +
+				"────────────────\n" +
+				"? for shortcuts                 auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n",
+			want: true,
+		},
+		{
+			name: "live multi-task drawer between composer and footer with 3 task(s)",
+			pane: frame +
+				"  ● [21:10:19] npm run dev... running\n" +
+				"  ● [20:58:20] python3 worker.py... running\n" +
+				"  ● [20:55:22] exec python3 bridge.py running\n" +
+				"────────────────\n" +
+				"? for shortcuts                 auto · Gemini 4 Neon · high · 3 task(s) · /tasks\n",
+			want: true,
+		},
+		{
+			name: "zero task(s) with literal parens does not count as busy",
+			pane: frame + "? for shortcuts                 auto · Gemini 4 Neon · high · 0 task(s) · /tasks\n",
+			want: false,
+		},
 		{
 			name: "singular 1 task with running task line above bar",
 			pane: "● [20:57:10] go test ./internal/tmux... running\n" +
