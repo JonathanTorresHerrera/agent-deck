@@ -57,6 +57,33 @@ func claudeBackgroundShellsPending(content string) bool {
 	return paneTailMatches(content, claudeBackgroundShellRe)
 }
 
+// antigravityTaskCountRe matches the background-task counter Antigravity CLI
+// renders in its ready footer when one or more background tasks are still
+// running after the foreground turn finishes (e.g.
+// "? for shortcuts   auto · Gemini 4 Neon · high · 1 task · /tasks" or
+// "· 2 tasks · /tasks"). Requires N >= 1 so "· 0 tasks" never triggers it.
+var antigravityTaskCountRe = regexp.MustCompile(`(?i)·[ \t]*[1-9]\d*[ \t]+tasks?\b`)
+
+// antigravityBackgroundWorkPending reports whether an Antigravity pane sitting
+// at its ready composer still has running background tasks indicated in the
+// live bottom status bar ("· N task(s)", N >= 1). Anchoring through the live
+// ready footer ensures mid-transcript prose or a stale footer above a newer
+// idle composer or menu cannot false-positive.
+func antigravityBackgroundWorkPending(content string) bool {
+	if content == "" {
+		return false
+	}
+	content = StripANSI(content)
+	if !antigravityPrompt.MatchString(content) || antigravityMenuAfterFooter(content) {
+		return false
+	}
+	idx := strings.LastIndex(content, "? for shortcuts")
+	if idx < 0 {
+		return false
+	}
+	return antigravityTaskCountRe.MatchString(content[idx:])
+}
+
 // paneTailMatches reports whether re matches within the last
 // backgroundWorkScanLines lines of content.
 func paneTailMatches(content string, re *regexp.Regexp) bool {

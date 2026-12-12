@@ -4889,8 +4889,10 @@ func (i *Instance) loadCustomPatternsFromConfig() {
 	}
 	// Loading an instance, starting it and recreating its tmux session all come
 	// through here, and an in-place respawn keeps its tmux session. So this is
-	// where that session learns whether its tool can show Claude's trust prompt.
+	// where that session learns whether its tool can show Claude's trust prompt
+	// or Antigravity's background-task footer.
 	i.tmuxSession.SetClaudeTrustGuard(IsClaudeCompatible(i.Tool))
+	i.tmuxSession.SetAntigravityCompatible(IsAntigravityCompatible(i.Tool))
 
 	// Merge built-in defaults with any user config overrides/extras
 	raw := MergeToolPatterns(i.Tool)
@@ -5424,6 +5426,8 @@ func (i *Instance) startSpawnLocked(before uint64) error {
 		// no positional is a usage error dsh rejects before anything could be
 		// delivered (PR #1942 review, P1b/P1c).
 		command = validatedDeepSeekCommand
+	case IsAntigravityCompatible(i.Tool):
+		command = i.buildAntigravityCommand(i.Command)
 	default:
 		// Check if this is a custom tool with session resume config
 		if toolDef := GetToolDef(i.Tool); toolDef != nil {
@@ -5868,6 +5872,8 @@ func (i *Instance) startWithMessageSpawnLocked(message string, before uint64, ch
 			break
 		}
 		command, promptEmbeddedInCommand = i.buildDeepSeekCommandWithPrompt(i.Command, message)
+	case IsAntigravityCompatible(i.Tool):
+		command = i.buildAntigravityCommand(i.Command)
 	default:
 		// Check if this is a custom tool with session resume config
 		if toolDef := GetToolDef(i.Tool); toolDef != nil {
@@ -6322,7 +6328,7 @@ func (i *Instance) LiveStatusPrior() (status Status, flipPending bool, sampled b
 // pi has hooks (#2222) but is excluded here on purpose, like shell and "".
 // The call site in updateStatus explains why.
 func shouldDebounceTmuxFlipForTool(tool string) bool {
-	return tool == "" || IsClaudeCompatible(tool) || IsCodexCompatible(tool) ||
+	return tool == "" || IsClaudeCompatible(tool) || IsCodexCompatible(tool) || IsAntigravityCompatible(tool) ||
 		tool == "gemini" || tool == "hermes" || tool == "cursor"
 }
 
@@ -6845,7 +6851,7 @@ func (i *Instance) updateStatus(pass *StatusUpdatePass, syncMetadata bool) error
 				// like the GetStatus call below, then re-check for a concurrent
 				// Kill().
 				bgWorkPending := false
-				if i.tmuxSession != nil && IsClaudeCompatible(i.Tool) {
+				if i.tmuxSession != nil && (IsClaudeCompatible(i.Tool) || IsAntigravityCompatible(i.Tool)) {
 					i.mu.Unlock()
 					bgWorkPending = i.tmuxSession.BackgroundWorkPending()
 					i.mu.Lock()
@@ -10939,6 +10945,8 @@ func (i *Instance) restartSpawnLocked(env map[string]string, before uint64) erro
 			command = i.buildCrushCommand(i.Command)
 		case i.Tool == "cursor":
 			command = i.buildCursorCommand(i.Command, true)
+		case IsAntigravityCompatible(i.Tool):
+			command = i.buildAntigravityCommand(i.Command)
 		default:
 			// Check if this is a custom tool with session resume config
 			if toolDef := GetToolDef(i.Tool); toolDef != nil {

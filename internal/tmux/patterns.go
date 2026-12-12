@@ -55,6 +55,22 @@ func DefaultRawPatterns(toolName string) *RawPatterns {
 			BusyPatterns:   []string{"esc to cancel"},
 			PromptPatterns: []string{"gemini>", "Type your message"},
 		}
+	case "antigravity":
+		return &RawPatterns{
+			BusyPatterns: []string{"re:" + antigravityBusyFooter},
+			PromptPatterns: []string{
+				"re:" + antigravityReadyFooter,
+				// The session is waiting for a person, not ready for a
+				// message. HasPrompt deliberately recognizes only the composer.
+				`re:(?m)^[ \t]*Select login method:[ \t]*\n[ \t>]*1\. Google OAuth\b`,
+				`re:(?m)^[ \t]*(?:Trust this folder\?|Do you trust the contents of this project\?)[ \t]*$`,
+				`re:(?im)^[ \t]*(?:(?:choose|select) (?:your |a )?(?:colou?r scheme|rendering mode)|rendering mode)[:?]?[ \t]*$`,
+			},
+			// Antigravity CLI uses an 8-dot braille spinner (e.g.
+			// "⢿  1/5 steps · Running command... 4s") that is distinct from
+			// Claude's 10-frame 6-dot braille set.
+			SpinnerChars: []string{"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"},
+		}
 	case "opencode":
 		return &RawPatterns{
 			BusyPatterns: []string{
@@ -524,6 +540,7 @@ func defaultWhimsicalWords() []string {
 func SpinnerRuneSet() []rune {
 	return []rune{
 		'⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏',
+		'⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷', // Antigravity 8-dot braille spinner
 		'·', '✳', '✽', '✶', '✻', '✢', // all spinner-like chars for normalization
 	}
 }

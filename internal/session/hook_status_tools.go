@@ -14,8 +14,11 @@ import "strings"
 // nowhere else.
 var hookStatusToolNames = map[string]bool{
 	"gemini": true,
-	"hermes": true,
-	"cursor": true,
+	// Antigravity CLI (agy) writes lifecycle hook events through
+	// `agent-deck hook-handler` (#3416).
+	"antigravity": true,
+	"hermes":      true,
+	"cursor":      true,
 	// pi (pi-coding-agent) emits through the agent-deck extension that
 	// `agent-deck pi-hooks install` writes into pi's extensions dir (#2222).
 	"pi": true,
@@ -27,7 +30,7 @@ var hookStatusToolNames = map[string]bool{
 // a FRESH hook sample over pane-regex content detection; when the sample is
 // missing or stale, control falls through to content detection as before.
 func HookStatusTool(tool string) bool {
-	if IsClaudeCompatible(tool) || IsCodexCompatible(tool) {
+	if IsClaudeCompatible(tool) || IsCodexCompatible(tool) || IsAntigravityCompatible(tool) {
 		return true
 	}
 	return hookStatusToolNames[strings.ToLower(strings.TrimSpace(tool))]
