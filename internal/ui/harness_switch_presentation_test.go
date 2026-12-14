@@ -8,7 +8,19 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	tea "github.com/charmbracelet/bubbletea"
 )
+
+func switchPresentationFor(t *testing.T, h *Home, instanceID string) *session.HarnessSwitchProgress {
+	t.Helper()
+	for _, p := range h.switchProgressOps {
+		if p.InstanceID == instanceID {
+			return p
+		}
+	}
+	t.Fatalf("no switch indicator for %s", instanceID)
+	return nil
+}
 
 func TestSwitchTUIPresentationStatus(t *testing.T) {
 	tests := []struct {
@@ -65,11 +77,11 @@ func TestAccountSwitchPendingDoesNotAttachCrossHarnessTarget(t *testing.T) {
 	if _, stillResuming := h.resumingSessions[source.ID]; stillResuming {
 		t.Fatal("pending completion did not clear the source spinner")
 	}
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch pending" {
-		t.Fatalf("pending result notice = visible:%t title:%q, want Account switch pending", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() {
+		t.Fatal("pending switch stole focus")
 	}
-	if !strings.Contains(h.confirmDialog.noticeBody, "status=pending") {
-		t.Fatalf("pending result body = %q, want explicit status", h.confirmDialog.noticeBody)
+	if p := switchPresentationFor(t, h, source.ID); p.Status != "pending" || !strings.Contains(p.Reason, "status=pending") {
+		t.Fatalf("pending indicator = %#v", p)
 	}
 }
 
@@ -122,11 +134,11 @@ func TestNativeAccountSwitchPendingUsesPendingNotice(t *testing.T) {
 		summary: "status=pending; readiness=pending; native target start requested",
 	})
 
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch pending" {
-		t.Fatalf("native pending notice = visible:%t title:%q, want Account switch pending", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() {
+		t.Fatal("native pending switch stole focus")
 	}
-	if strings.Contains(h.confirmDialog.noticeTitle, "switched") || !strings.Contains(h.confirmDialog.noticeBody, "readiness=pending") {
-		t.Fatalf("native pending presentation = %q / %q", h.confirmDialog.noticeTitle, h.confirmDialog.noticeBody)
+	if p := switchPresentationFor(t, h, source.ID); p.Status != "pending" || !strings.Contains(p.Reason, "readiness=pending") {
+		t.Fatalf("native pending indicator = %#v", p)
 	}
 }
 
@@ -154,8 +166,8 @@ func TestAccountSwitchErrorWithVerifiedTargetDoesNotAttach(t *testing.T) {
 	if h.getInstanceByID(target.ID) != nil {
 		t.Fatal("verified target with an error and pending=false was attached")
 	}
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch failed" {
-		t.Fatalf("error result notice = visible:%t title:%q, want Account switch failed", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, source.ID).Status != "failed" {
+		t.Fatal("error result must show a non-blocking failure indicator")
 	}
 }
 
@@ -282,8 +294,8 @@ func TestAccountSwitchFailureUsesFailureNotice(t *testing.T) {
 		sourceClaudeID: source.ClaudeSessionID, sourceCodexID: source.CodexSessionID, sourceCWD: source.EffectiveWorkingDir(),
 		targetHarness: "codex", account: "work", err: errors.New("injected switch failure"),
 	})
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch failed" {
-		t.Fatalf("failure result notice = visible:%t title:%q, want Account switch failed", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, source.ID).Status != "failed" {
+		t.Fatal("failure result must show a non-blocking failure indicator")
 	}
 }
 
@@ -314,15 +326,15 @@ func TestNativeSwitchFailureShownWhenItsReceiptCannotBeUpdated(t *testing.T) {
 		sourceClaudeID: source.ClaudeSessionID, sourceCodexID: source.CodexSessionID, sourceCWD: source.EffectiveWorkingDir(),
 		targetHarness: "claude", account: "work", nativeProgress: running, err: errors.New("injected restart failure"),
 	})
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch failed" {
-		t.Fatalf("notice = visible:%t title:%q, want Account switch failed", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() {
+		t.Fatal("failure indicator stole focus")
 	}
-	if !strings.Contains(h.confirmDialog.noticeBody, "injected restart failure") {
-		t.Fatalf("notice body = %q, want the switch's error", h.confirmDialog.noticeBody)
+	if p := switchPresentationFor(t, h, source.ID); p.Status != "failed" || !strings.Contains(p.Reason, "injected restart failure") {
+		t.Fatalf("failure indicator = %#v", p)
 	}
 	h.presentHarnessSwitchProgress(running)
-	if h.confirmDialog.noticeTitle != "Account switch failed" {
-		t.Fatalf("after a poll the notice title = %q, want the failure kept", h.confirmDialog.noticeTitle)
+	if p := switchPresentationFor(t, h, source.ID); p.Status != "failed" {
+		t.Fatalf("after a poll the failure was replaced: %#v", p)
 	}
 }
 
@@ -350,8 +362,16 @@ func TestAccountSwitchDivergentDestinationOffersArchiveAction(t *testing.T) {
 		err:                  fmt.Errorf("%w; preserving both files and refusing overwrite: /path/to.jsonl", session.ErrSwitchDestinationDivergent),
 	})
 
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, source.ID).Status != "failed" {
+		t.Fatal("divergent destination should first show a non-blocking failure")
+	}
+	h.openSwitchDetails()
+	if !strings.Contains(h.confirmDialog.noticeBody, "press r") {
+		t.Fatal("details did not offer archive retry")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	if !h.confirmDialog.IsVisible() || h.confirmDialog.GetConfirmType() != ConfirmArchiveDestinationSwitch {
-		t.Fatalf("divergent destination refusal did not offer the archive action: visible=%t type=%v", h.confirmDialog.IsVisible(), h.confirmDialog.GetConfirmType())
+		t.Fatalf("requested archive action did not open: visible=%t type=%v", h.confirmDialog.IsVisible(), h.confirmDialog.GetConfirmType())
 	}
 	if h.confirmDialog.TargetHarness() != "claude" || h.confirmDialog.TargetAccount() != "seminno" {
 		t.Fatalf("archive action lost the retry target: harness=%q account=%q", h.confirmDialog.TargetHarness(), h.confirmDialog.TargetAccount())
@@ -369,12 +389,13 @@ func TestAccountSwitchDivergentDestinationOffersArchiveAction(t *testing.T) {
 
 func TestSwitchProgressSurvivesRestartAndPresentsTerminalReceipt(t *testing.T) {
 	h := NewHome()
+	h.width = 120
 	p := &session.HarnessSwitchProgress{InstanceID: "fixture", OperationID: "operation-123", Title: "Aida fixture", TargetAccount: "codex-4", FinalAccount: "codex-4", Status: "running", Sequence: 1,
 		Steps:   []session.HarnessSwitchStep{{ID: "stopping", Name: "Stopping (graceful exit)", Status: "running"}},
 		LogPath: "/logs/harness-switch.jsonl", JournalPath: "/runtime/switch.json", ProgressPath: "/runtime/progress.json", LatestLogEntry: `{"operation_id":"operation-123","seq":1}`}
 	h.presentHarnessSwitchProgress(p)
-	if !h.confirmDialog.IsVisible() || !strings.Contains(h.confirmDialog.noticeBody, "Stopping (graceful exit)") {
-		t.Fatal("running switch is invisible")
+	if h.confirmDialog.IsVisible() || !strings.Contains(h.renderSwitchStrip(), "Stopping (graceful exit)") {
+		t.Fatal("running switch is invisible or stole focus")
 	}
 	// The status receipt is independent of the instance/pane and survives its
 	// replacement by a storage watcher during a restart.
@@ -382,14 +403,15 @@ func TestSwitchProgressSurvivesRestartAndPresentsTerminalReceipt(t *testing.T) {
 	p.Status = "success"
 	p.Sequence++
 	h.presentHarnessSwitchProgress(p)
-	if !strings.Contains(h.confirmDialog.noticeBody, "Switched Aida fixture to codex-4") {
-		t.Fatalf("success missing named account: %s", h.confirmDialog.noticeBody)
+	if !strings.Contains(h.renderSwitchStrip(), "codex-4") || switchPresentationFor(t, h, "fixture").Status != "success" {
+		t.Fatal("success missing named account")
 	}
 	p.Status = "failed"
 	p.FailedStep = "verifying"
 	p.Reason = "Hooks need review"
 	p.Sequence++
 	h.presentHarnessSwitchProgress(p)
+	h.openSwitchDetails()
 	for _, want := range []string{"operation-123", "Hooks need review", "/logs/harness-switch.jsonl", `"seq":1`} {
 		if !strings.Contains(h.confirmDialog.noticeBody, want) {
 			t.Fatalf("missing copyable diagnostic %q", want)

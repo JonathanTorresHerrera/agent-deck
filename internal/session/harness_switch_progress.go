@@ -74,10 +74,7 @@ func HarnessSwitchProgressFor(result *HarnessSwitchResult, err error) *HarnessSw
 }
 
 func ReadHarnessSwitchProgress(id string) (*HarnessSwitchProgress, error) {
-	if !validSwitchIdentity(id) {
-		return nil, fmt.Errorf("invalid switch instance ID")
-	}
-	path, err := runtimeDataPath(filepath.Join("harness-switch-progress", switchOperationID(id)+".json"))
+	path, err := HarnessSwitchProgressPath(id)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +87,15 @@ func ReadHarnessSwitchProgress(id string) (*HarnessSwitchProgress, error) {
 		return nil, err
 	}
 	return &p, nil
+}
+
+// HarnessSwitchProgressPath lets the TUI stat a receipt before decoding it.
+// A switch writes this small file only when its step changes.
+func HarnessSwitchProgressPath(id string) (string, error) {
+	if !validSwitchIdentity(id) {
+		return "", fmt.Errorf("invalid switch instance ID")
+	}
+	return runtimeDataPath(filepath.Join("harness-switch-progress", switchOperationID(id)+".json"))
 }
 
 // ExecuteHarnessSwitch holds the source lock through progress, lifecycle and

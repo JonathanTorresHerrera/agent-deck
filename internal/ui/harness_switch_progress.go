@@ -1,74 +1,294 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/clipboard"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
+const switchSuccessVisibility = 5 * time.Second
+
+type switchProgressFileStamp struct {
+	modified time.Time
+	size     int64
+}
+
+type switchRecoveryRequest struct {
+	sessionID string
+	harness   string
+	account   string
+	reason    string
+}
+
+// Receipts update operation state without opening or focusing a dialog.
 func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
-	if p == nil {
+	if p == nil || p.OperationID == "" {
+		return
+	}
+	if h.switchAcknowledged[p.OperationID] && p.Status == "failed" {
+		return
+	}
+	if h.switchFailureShown[p.InstanceID] == p.OperationID && p.Status != "failed" {
 		return
 	}
 	if h.switchProgressSeen == nil {
 		h.switchProgressSeen = make(map[string]string)
 	}
-	if op, ok := h.switchFailureShown[p.InstanceID]; ok && op == p.OperationID && p.Status != "failed" {
-		return
-	}
 	key := fmt.Sprintf("%s:%d:%s", p.OperationID, p.Sequence, p.UpdatedAt.Format(time.RFC3339Nano))
-	if h.switchProgressSeen[p.InstanceID] == key && p.Status != "running" {
+	if h.switchProgressSeen[p.InstanceID] == key {
 		return
 	}
-	// Preserve unrelated confirmation decisions. Switch notices can be refreshed
-	// while the instance and its pane are replaced by a registry watcher.
-	if h.confirmDialog.IsVisible() && h.confirmDialog.GetConfirmType() != ConfirmNotice {
-		return
-	}
-	title := "Account switch in progress"
-	switch p.Status {
-	case "success":
-		title = "Account switch verified"
-	case "failed":
-		title = "Account switch failed"
-	case "pending":
-		title = "Account switch pending verification"
-	}
-	h.confirmDialog.ShowSwitchNotice(title, p.Text())
 	h.switchProgressSeen[p.InstanceID] = key
+	if h.switchProgressOps == nil {
+		h.switchProgressOps = make(map[string]*session.HarnessSwitchProgress)
+	}
+	copy := *p
+	copy.Steps = append([]session.HarnessSwitchStep(nil), p.Steps...)
+	copy.Warnings = append([]string(nil), p.Warnings...)
+	h.switchProgressOps[p.OperationID] = &copy
+	if h.switchDetailsOpen && h.confirmDialog.IsVisible() && h.confirmDialog.noticeTitle == "Account switch details" {
+		h.confirmDialog.noticeBody = h.switchDetailsText()
+	}
 }
 
-// switchProgressIsCurrent reports whether a switch receipt changed while this
-// TUI was running. Receipts outlive their switches and are never cleared, and
-// the receipts already shown are remembered only in memory, so a receipt last
-// written before this process started belongs to a switch that already ended
-// (or was cut off with the process that ran it). Announcing it on focus after
-// a restart read as a new switch starting, failing or still running.
+// Historical receipts must not reappear when a new TUI selects their row.
 func (h *Home) switchProgressIsCurrent(p *session.HarnessSwitchProgress) bool {
 	return h.switchProgressSince.IsZero() || !p.UpdatedAt.Before(h.switchProgressSince)
 }
 
 func (h *Home) pollHarnessSwitchProgress() {
-	// Follow operations launched in this TUI even when selection moves away.
-	// resumingSessions also holds plain restarts, whose old receipts are
-	// skipped so they neither show nor hide a current one.
+	ids := make(map[string]struct{}, len(h.resumingSessions)+len(h.switchProgressOps)+1)
 	for id := range h.resumingSessions {
+		ids[id] = struct{}{}
+	}
+	for _, p := range h.switchProgressOps {
+		if p.Status == "running" || p.Status == "pending" {
+			ids[p.InstanceID] = struct{}{}
+		}
+	}
+	// A selected receipt discovers external MCP/CLI switches. The 2s home
+	// tick stats one file per candidate and decodes only changed files.
+	if inst := h.getSelectedSession(); inst != nil {
+		ids[inst.ID] = struct{}{}
+	}
+	for id := range ids {
+		path, err := session.HarnessSwitchProgressPath(id)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		stamp := switchProgressFileStamp{info.ModTime(), info.Size()}
+		if h.switchProgressFiles == nil {
+			h.switchProgressFiles = make(map[string]switchProgressFileStamp)
+		}
+		if h.switchProgressFiles[id] == stamp {
+			continue
+		}
+		h.switchProgressFiles[id] = stamp
 		if p, err := session.ReadHarnessSwitchProgress(id); err == nil && h.switchProgressIsCurrent(p) {
 			h.presentHarnessSwitchProgress(p)
-			return
 		}
 	}
-	// MCP switches share the same durable receipt. Polling the selected row
-	// makes their progress and final diagnostics visible without a TUI restart.
-	if inst := h.getSelectedSession(); inst != nil {
-		if p, err := session.ReadHarnessSwitchProgress(inst.ID); err == nil && h.switchProgressIsCurrent(p) {
-			h.presentHarnessSwitchProgress(p)
+	h.expireSwitchSuccesses(time.Now())
+}
+
+func (h *Home) expireSwitchSuccesses(now time.Time) {
+	for id, p := range h.switchProgressOps {
+		if p.Status == "success" && !now.Before(p.UpdatedAt.Add(switchSuccessVisibility)) {
+			delete(h.switchProgressOps, id)
 		}
 	}
+}
+
+func (h *Home) visibleSwitches() []*session.HarnessSwitchProgress {
+	ops := make([]*session.HarnessSwitchProgress, 0, len(h.switchProgressOps))
+	for _, p := range h.switchProgressOps {
+		ops = append(ops, p)
+	}
+	sort.Slice(ops, func(i, j int) bool {
+		if ops[i].UpdatedAt.Equal(ops[j].UpdatedAt) {
+			return ops[i].OperationID < ops[j].OperationID
+		}
+		return ops[i].UpdatedAt.Before(ops[j].UpdatedAt)
+	})
+	return ops
+}
+
+func switchStepLabel(p *session.HarnessSwitchProgress) string {
+	for _, step := range p.Steps {
+		if step.Status == "running" || step.Status == "failed" {
+			return switchStripText(step.Name)
+		}
+	}
+	switch p.Status {
+	case "success":
+		return "Verified"
+	case "failed":
+		return "Failed"
+	case "pending":
+		return "Pending verification"
+	default:
+		return "Starting"
+	}
+}
+
+func switchStripText(value string) string {
+	return strings.Join(strings.Fields(tmux.StripANSI(value)), " ")
+}
+
+func switchStepDots(p *session.HarnessSwitchProgress) string {
+	var b strings.Builder
+	for _, step := range p.Steps {
+		color := ColorComment
+		switch step.Status {
+		case "completed":
+			color = ColorGreen
+		case "running":
+			color = ColorYellow
+		case "failed":
+			color = ColorRed
+		}
+		b.WriteString(lipgloss.NewStyle().Foreground(color).Render("●"))
+	}
+	return b.String()
+}
+
+// The one-row strip is placed below the header and budgeted from content.
+func (h *Home) renderSwitchStrip() string {
+	ops := h.visibleSwitches()
+	if len(ops) == 0 {
+		return ""
+	}
+	var message string
+	if len(ops) == 1 {
+		p := ops[0]
+		mark, color := "◐", ColorYellow
+		switch p.Status {
+		case "success":
+			mark, color = "✓", ColorGreen
+		case "failed":
+			mark, color = "✕", ColorRed
+		}
+		message = lipgloss.NewStyle().Foreground(color).Render(mark) + " " + switchStripText(p.Title) + " → " + switchStripText(p.TargetAccount) + "  " + switchStepDots(p) + "  " + switchStepLabel(p)
+	} else {
+		failed, active := 0, 0
+		for _, p := range ops {
+			if p.Status == "failed" {
+				failed++
+			} else if p.Status == "running" || p.Status == "pending" {
+				active++
+			}
+		}
+		color := ColorYellow
+		if failed > 0 {
+			color = ColorRed
+		}
+		message = lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("Account switches: %d active · %d failed · %d total", active, failed, len(ops)))
+	}
+	message += lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
+	return lipgloss.NewStyle().Background(ColorSurface).Width(h.width).Render(" " + cellTruncate(message, h.width-2, "…"))
+}
+
+func (h *Home) switchStripHeight() int {
+	if len(h.switchProgressOps) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func (h *Home) switchDetailsText() string {
+	parts := make([]string, 0, len(h.switchProgressOps))
+	for _, p := range h.visibleSwitches() {
+		part := p.Text()
+		if _, ok := h.switchRecovery[p.OperationID]; ok && len(h.switchRecovery) == 1 {
+			part += "\nRecovery: archive the destination copy and retry (press r)"
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "\n\n────────\n\n")
+}
+
+func (h *Home) openSwitchDetails() {
+	if len(h.switchProgressOps) == 0 {
+		return
+	}
+	h.switchDetailsOpen = true
+	h.confirmDialog.ShowSwitchNotice("Account switch details", h.switchDetailsText())
+}
+
+func (h *Home) closeSwitchDetails() {
+	if !h.switchDetailsOpen {
+		return
+	}
+	h.switchDetailsOpen = false
+	for id, p := range h.switchProgressOps {
+		if p.Status == "failed" {
+			if h.switchAcknowledged == nil {
+				h.switchAcknowledged = make(map[string]bool)
+			}
+			h.switchAcknowledged[p.OperationID] = true
+			delete(h.switchRecovery, p.OperationID)
+			delete(h.switchProgressOps, id)
+		}
+	}
+}
+
+func (h *Home) openSwitchRecovery() tea.Cmd {
+	if len(h.switchRecovery) != 1 {
+		return nil
+	}
+	for _, request := range h.switchRecovery {
+		inst := h.getInstanceByID(request.sessionID)
+		if inst == nil {
+			h.confirmDialog.noticeBody += "\nThe source session is no longer available; review it before retrying."
+			return nil
+		}
+		h.switchDetailsOpen = false
+		h.confirmDialog.ShowArchiveDestinationSwitch(inst, request.harness, request.account, request.reason)
+	}
+	return nil
+}
+
+func switchSummaryOperationID(msg accountSwitchedMsg) string {
+	if msg.operationID != "" {
+		return msg.operationID
+	}
+	return fmt.Sprintf("tui-%s-%d", msg.sessionID, msg.generation)
+}
+
+// Some switches fail before a durable progress receipt exists; cross-harness
+// switches also return a summary rather than the native step receipt. Keep
+// those outcomes in the same unobtrusive strip and on-demand details view.
+func (h *Home) presentAccountSwitchSummary(msg accountSwitchedMsg) {
+	status := "success"
+	if msg.pending {
+		status = "pending"
+	}
+	if msg.err != nil && (!msg.pending || msg.nativeResult != nil || errors.Is(msg.err, session.ErrCrossHarnessRecoveryRequired)) {
+		status = "failed"
+	}
+	op := switchSummaryOperationID(msg)
+	reason := msg.summary
+	if msg.err != nil && status == "failed" {
+		reason = accountSwitchFailureBody(msg.err, msg.summary, msg.committed)
+	}
+	h.presentHarnessSwitchProgress(&session.HarnessSwitchProgress{
+		InstanceID: msg.sessionID, OperationID: op, Title: msg.sourceTitle,
+		TargetAccount: msg.account, FinalAccount: msg.account, Status: status,
+		Reason: reason, Warnings: msg.warnings, UpdatedAt: time.Now(),
+	})
 }
 
 func (h *Home) copySwitchNotice() tea.Cmd {

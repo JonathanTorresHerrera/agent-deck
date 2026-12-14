@@ -251,14 +251,19 @@ type Home struct {
 	profile string // The profile this Home is displaying
 
 	// Data (protected by instancesMu for background worker access)
-	instances          []*session.Instance
-	instanceByID       map[string]*session.Instance // O(1) instance lookup by ID
-	instancesMu        sync.RWMutex                 // Protects instances slice for thread-safe background access
-	switchProgressSeen map[string]string
+	instances           []*session.Instance
+	instanceByID        map[string]*session.Instance // O(1) instance lookup by ID
+	instancesMu         sync.RWMutex                 // Protects instances slice for thread-safe background access
+	switchProgressSeen  map[string]string
+	switchProgressOps   map[string]*session.HarnessSwitchProgress
+	switchAcknowledged  map[string]bool
+	switchProgressFiles map[string]switchProgressFileStamp
+	switchDetailsOpen   bool
+	switchRecovery      map[string]switchRecoveryRequest
 	// switchFailureShown maps a session to the switch operation whose failure
 	// this TUI reported from the switch's own error, because its receipt
 	// could not be updated in time. That receipt still shows an earlier step,
-	// which must not replace the failure notice.
+	// which must not replace the failure indicator.
 	switchFailureShown map[string]string
 	switchGenerations  map[string]uint64 // owns async harness-switch completions per instance
 	storage            *session.Storage
@@ -1548,6 +1553,7 @@ func (h *Home) getLayoutMode() string {
 func (h *Home) contentChromeTop() int {
 	top := 1 // header line
 	top++    // filter bar (always shown, matches View())
+	top += h.switchStripHeight()
 	if h.shouldRenderUpdateBanner() {
 		top++
 	}
@@ -1584,7 +1590,7 @@ func (h *Home) stackedPreviewTopY() int {
 	if h.debugMode {
 		debugBarHeight = 1
 	}
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
+	contentHeight := h.height - 1 - h.switchStripHeight() - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
 	listHeight := h.stackedListHeight(contentHeight)
 	// content top + full list block (title + body) + the 1-row separator.
 	return h.contentChromeTop() + listHeight + 1
@@ -2107,6 +2113,10 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 		instances:                 []*session.Instance{},
 		instanceByID:              make(map[string]*session.Instance),
 		switchGenerations:         make(map[string]uint64),
+		switchProgressOps:         make(map[string]*session.HarnessSwitchProgress),
+		switchAcknowledged:        make(map[string]bool),
+		switchProgressFiles:       make(map[string]switchProgressFileStamp),
+		switchRecovery:            make(map[string]switchRecoveryRequest),
 		groupTree:                 session.NewGroupTree([]*session.Instance{}),
 		flatItems:                 []session.Item{},
 		previewCache:              make(map[string]string),
@@ -3860,7 +3870,7 @@ func (h *Home) sidebarLineBudget() (lineBudget int, sidebarWidth int) {
 
 	// contentHeight = total height for main content area
 	// MUST match View(): subtract debugBarHeight when the debug footer is rendered.
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
+	contentHeight := h.height - 1 - h.switchStripHeight() - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
 
 	// CRITICAL: Calculate panelContentHeight based on current layout mode
 	// This MUST match the calculations in renderStackedLayout/renderDualColumnLayout/renderSingleColumnLayout
@@ -4137,7 +4147,7 @@ func (h *Home) getVisibleHeight() int {
 		debugBarHeight = 1
 	}
 
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
+	contentHeight := h.height - 1 - h.switchStripHeight() - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
 
 	var panelContentHeight int
 	layoutMode := h.getLayoutMode()
@@ -8591,13 +8601,25 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if err != nil {
 					// The receipt still shows an earlier step, and polls would
 					// keep showing it as in progress: report the failure from
-					// the switch's own error instead.
+					// the switch's own error in the strip instead.
 					uiLog.Warn("account_switch_failure_unrecorded", slog.String("session_id", msg.sessionID), slog.String("detail", err.Error()))
 					if h.switchFailureShown == nil {
 						h.switchFailureShown = make(map[string]string)
 					}
 					h.switchFailureShown[msg.nativeProgress.InstanceID] = msg.nativeProgress.OperationID
-					h.confirmDialog.ShowNotice("Account switch failed", accountSwitchFailureBody(msg.err, msg.summary, msg.committed))
+					failed := *msg.nativeProgress
+					failed.Status = "failed"
+					failed.Steps = append([]session.HarnessSwitchStep(nil), msg.nativeProgress.Steps...)
+					for i := range failed.Steps {
+						if failed.Steps[i].Status == "running" {
+							failed.Steps[i].Status = "failed"
+							failed.FailedStep = failed.Steps[i].ID
+						}
+					}
+					failed.Reason = accountSwitchFailureBody(msg.err, msg.summary, msg.committed)
+					failed.Sequence++
+					failed.UpdatedAt = time.Now()
+					h.presentHarnessSwitchProgress(&failed)
 					return h, nil
 				}
 				msg.nativeProgress = p
@@ -8610,51 +8632,19 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Journal persistence after a commit is a failed, recovery-required
 		// operation, like the CLI. Ordinary readiness-pending results retain their
-		// pending notice even though the backend uses ErrCrossHarnessPending to
+		// pending indicator even though the backend uses ErrCrossHarnessPending to
 		// make callers inspect the result.
 		if msg.destinationDivergent && current != nil {
-			// A refused-but-recoverable stale/divergent destination is never a
-			// dead end: offer the explicit archive-and-retry action instead of an
-			// acknowledge-only notice with no way forward.
-			h.confirmDialog.ShowArchiveDestinationSwitch(current, msg.targetHarness, msg.account, msg.err.Error())
+			// Keep the recovery action available in on-demand details. A
+			// progress update must never replace the dashboard with a modal.
+			op := switchSummaryOperationID(msg)
+			h.switchRecovery[op] = switchRecoveryRequest{sessionID: current.ID, harness: msg.targetHarness, account: msg.account, reason: msg.err.Error()}
+			msg.operationID = op
+			h.presentAccountSwitchSummary(msg)
 			return h, nil
 		}
-		if msg.err != nil && (!msg.pending || errors.Is(msg.err, session.ErrCrossHarnessRecoveryRequired)) {
-			// A refused switch explains why in a paragraph the footer banner
-			// would clip, and the session may be left stopped — show it in the
-			// modal instead, where it cannot be missed. Preserve any committed
-			// metadata rather than hiding a recovery-required partial operation.
-			h.confirmDialog.ShowNotice("Account switch failed", accountSwitchFailureBody(msg.err, msg.summary, msg.committed))
-			return h, nil
-		}
-		if msg.pending {
-			h.confirmDialog.ShowNotice("Account switch pending", msg.summary)
-			return h, nil
-		}
-		if msg.err != nil {
-			h.confirmDialog.ShowNotice("Account switch failed", msg.err.Error())
-			return h, nil
-		}
-		if len(msg.warnings) > 0 {
-			// The CLI prints these on stderr; dropping them here would leave a
-			// failed folder-trust pre-seed to surface as a session that stalls
-			// on a trust prompt with no explanation.
-			h.confirmDialog.ShowNotice("Account switched with warnings",
-				fmt.Sprintf("Switched to %q — %s\n\n%s", msg.account, msg.summary, strings.Join(msg.warnings, "\n")))
-			return h, nil
-		}
-		if msg.target != nil && msg.targetReady {
-			h.confirmDialog.ShowNotice("Harness transfer verified",
-				fmt.Sprintf("New %s target %q is verified and ready. %s", msg.target.Tool, msg.target.Title, msg.summary))
-			return h, nil
-		}
-		if msg.nativeResult != nil && msg.nativeResult.DestinationReady {
-			h.confirmDialog.ShowNotice("Account switch verified", msg.summary)
-			return h, nil
-		}
-		if msg.nativeResult != nil {
-			h.confirmDialog.ShowNotice("Account switch pending verification",
-				fmt.Sprintf("Account changed to %q, but its restarted harness has not reported native readiness. %s", msg.account, msg.summary))
+		if msg.err != nil || msg.pending || len(msg.warnings) > 0 || msg.target != nil || msg.nativeResult != nil {
+			h.presentAccountSwitchSummary(msg)
 			return h, nil
 		}
 		// Legacy/synthetic completions without an execution receipt retain the
@@ -11861,6 +11851,10 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key {
+	case "alt+o":
+		h.openSwitchDetails()
+		return h, nil
+
 	case "q", "ctrl+c":
 		return h.tryQuit()
 
@@ -13634,12 +13628,20 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case ConfirmNotice:
+		if h.switchDetailsOpen && msg.String() == "r" {
+			return h, h.openSwitchRecovery()
+		}
 		if h.confirmDialog.noticeCopyable && (msg.String() == "c" || msg.String() == "ctrl+c") {
 			return h, h.copySwitchNotice()
 		}
 		// Acknowledge-only: any of the usual dismiss keys closes it.
 		switch msg.String() {
 		case "enter", "esc", "o", "O", "y", "Y", "n", "N", " ":
+			if h.switchDetailsOpen && h.confirmDialog.noticeTitle == "Account switch details" {
+				h.closeSwitchDetails()
+			} else {
+				h.switchDetailsOpen = false
+			}
 			h.confirmDialog.Hide()
 			return h, nil
 		}
@@ -17541,7 +17543,7 @@ func (h *Home) bulkRemoveErrored() tea.Cmd {
 // instance — the caller must persist session state exactly when it is true,
 // including the partial case where the switch succeeded but the restart did
 // not.
-// accountSwitchFailureBody is the body of the "Account switch failed" notice:
+// accountSwitchFailureBody is the full diagnostic text of a failed switch:
 // the error, the switch's summary, and whether it had committed.
 func accountSwitchFailureBody(err error, summary string, committed bool) string {
 	body := err.Error()
@@ -17569,6 +17571,7 @@ type accountSwitchedMsg struct {
 	sourceCWD      string
 	targetHarness  string
 	account        string
+	operationID    string
 	summary        string
 	committed      bool
 	pending        bool // durable target/account update without verified native readiness
@@ -17613,6 +17616,7 @@ func crossHarnessSwitchMessage(msg accountSwitchedMsg, preview *session.SwitchPr
 	if result == nil {
 		return msg
 	}
+	msg.operationID = result.OperationID
 	msg.target, msg.targetReady, msg.pending = result.Target, result.TargetReady, result.Pending
 	if result.Pending {
 		msg.warnings = append(msg.warnings, result.MissingContract)
@@ -19796,6 +19800,11 @@ func (h *Home) renderFrame() string {
 	filterBarHeight := 1
 	b.WriteString(h.renderFilterBar())
 	b.WriteString("\n")
+	switchStripHeight := h.switchStripHeight()
+	if switchStripHeight > 0 {
+		b.WriteString(h.renderSwitchStrip())
+		b.WriteString("\n")
+	}
 
 	// ═══════════════════════════════════════════════════════════════════
 	// UPDATE BANNER (if update available)
@@ -19838,7 +19847,7 @@ func (h *Home) renderFrame() string {
 		debugBarHeight = 1
 	}
 	// Height breakdown: -1 header, -filterBarHeight filter, -updateBannerHeight banner, -maintenanceBannerHeight maintenance, -helpBarHeight help, -debugBarHeight debug
-	contentHeight := h.height - 1 - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
+	contentHeight := h.height - 1 - switchStripHeight - helpBarHeight - updateBannerHeight - maintenanceBannerHeight - filterBarHeight - debugBarHeight
 
 	var mainContent string
 	if h.embeddedMode && h.embeddedSidebarHidden {
@@ -19969,9 +19978,9 @@ func (h *Home) sessionSwitcherOverlayRegion() terminalCellRect {
 	if h.debugMode {
 		debugBarHeight = 1
 	}
-	contentHeight := h.height - 1 - helpBarHeight - filterBarHeight -
+	contentHeight := h.height - 1 - h.switchStripHeight() - helpBarHeight - filterBarHeight -
 		updateBannerHeight - maintenanceBannerHeight - debugBarHeight
-	contentY := 1 + filterBarHeight + updateBannerHeight + maintenanceBannerHeight
+	contentY := 1 + filterBarHeight + h.switchStripHeight() + updateBannerHeight + maintenanceBannerHeight
 
 	switch h.getLayoutMode() {
 	case LayoutModeDual:

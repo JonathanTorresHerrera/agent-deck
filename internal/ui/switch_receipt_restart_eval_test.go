@@ -10,10 +10,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// What the user sees after Ctrl+T: the restored session row and no switch box,
-// although that session's last switch left a failed receipt behind. A switch
-// started after the restart still draws its box.
-func TestEval_SwitchNoticeIsNotReplayedAfterRestart(t *testing.T) {
+// A historical receipt does not draw a strip after Ctrl+T. A new switch does.
+func TestEval_SwitchIndicatorIsNotReplayedAfterRestart(t *testing.T) {
 	isolateSwitchReceipts(t)
 	inst := newSwitchedSession("deck-a")
 	writeSwitchReceipt(t, inst, "before-restart", "failed")
@@ -34,7 +32,7 @@ func TestEval_SwitchNoticeIsNotReplayedAfterRestart(t *testing.T) {
 	writeSwitchReceipt(t, inst, "after-restart", "running")
 	h.pollHarnessSwitchProgress()
 	frame = ansi.Strip(h.View())
-	if !strings.Contains(frame, "Account switch in progress") {
-		t.Fatalf("a switch started after the restart draws no box.\nFrame:\n%s", frame)
+	if !strings.Contains(frame, "deck-a → claude-b") || h.confirmDialog.IsVisible() {
+		t.Fatalf("a new switch did not draw a non-blocking strip.\nFrame:\n%s", frame)
 	}
 }
