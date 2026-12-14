@@ -197,8 +197,10 @@ func (h *Home) renderSwitchStrip() string {
 		}
 		message = lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("Account switches: %d active · %d failed · %d total", active, failed, len(ops)))
 	}
-	message += lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
-	return lipgloss.NewStyle().Background(ColorSurface).Width(h.width).Render(" " + cellTruncate(message, h.width-2, "…"))
+	hint := lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
+	// Keep the action visible when the name or current step is long.
+	budget := h.width - 2 - cellWidth(hint)
+	return lipgloss.NewStyle().Background(ColorSurface).Width(h.width).Render(" " + cellTruncate(message, budget, "…") + hint)
 }
 
 func (h *Home) switchStripHeight() int {

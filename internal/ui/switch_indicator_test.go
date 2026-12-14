@@ -197,6 +197,17 @@ func TestSwitchIndicatorKeepsReceiptTextOnOneLine(t *testing.T) {
 	if strings.Contains(line, "\n") || !strings.Contains(line, "Demo session → target account") || !strings.Contains(line, "Preflight again") {
 		t.Fatalf("strip did not sanitize receipt text: %q", line)
 	}
+	h.width = 50
+	p.Status = "failed"
+	p.Steps[0].Status = "failed"
+	p.Sequence++
+	p.UpdatedAt = time.Now()
+	h.presentHarnessSwitchProgress(p)
+	line = ansi.Strip(h.renderSwitchStrip())
+	t.Logf("narrow failure: %s", line)
+	if !strings.Contains(line, "✕") || !strings.Contains(line, "Alt+O details") {
+		t.Fatalf("narrow failure lost its state or details hint: %q", line)
+	}
 }
 
 func BenchmarkSwitchProgressPollUnchanged(b *testing.B) {
