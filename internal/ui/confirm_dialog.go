@@ -9,6 +9,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // ConfirmType indicates what action is being confirmed
@@ -80,6 +81,8 @@ type ConfirmDialog struct {
 	noticeTitle    string
 	noticeBody     string
 	noticeCopyable bool
+	noticeScroll   int
+	noticeActions  bool
 
 	// focusedButton tracks which button has arrow-key focus.
 	// 0 = confirm (left), 1 = cancel (right).
@@ -456,6 +459,7 @@ func (c *ConfirmDialog) ShowNotice(title, body string) {
 func (c *ConfirmDialog) ShowSwitchNotice(title, body string) {
 	c.ShowNotice(title, body)
 	c.noticeCopyable = true
+	c.noticeScroll = 0
 }
 
 // ShowQuitWithPool shows confirmation for quitting with MCP pool running
@@ -551,6 +555,8 @@ func (c *ConfirmDialog) Hide() {
 	c.noticeTitle = ""
 	c.noticeBody = ""
 	c.noticeCopyable = false
+	c.noticeScroll = 0
+	c.noticeActions = false
 	c.hookEvents = nil
 }
 
@@ -621,6 +627,9 @@ func (c *ConfirmDialog) Update(msg tea.KeyMsg) (*ConfirmDialog, tea.Cmd) {
 func (c *ConfirmDialog) View() string {
 	if !c.visible {
 		return ""
+	}
+	if c.confirmType == ConfirmNotice && c.noticeCopyable {
+		return c.renderSwitchNotice()
 	}
 
 	// Build warning message and buttons based on action type
@@ -963,6 +972,93 @@ func (c *ConfirmDialog) View() string {
 	}
 
 	return dialogBox
+}
+
+// Switch receipts can be much longer than a terminal. Keep the actions in
+// view while only the wrapped receipt moves through a bounded viewport.
+func (c *ConfirmDialog) switchNoticeViewport() ([]string, int, int) {
+	width, height := c.width, c.height
+	if width <= 0 {
+		width = 100
+	}
+	if height <= 0 {
+		height = 30
+	}
+	bodyWidth := max(1, min(140, width-8))
+	lines := strings.Split(ansi.Wrap(c.noticeBody, bodyWidth, "/"), "\n")
+	return lines, max(1, min(len(lines), height-13)), bodyWidth
+}
+
+func (c *ConfirmDialog) ScrollSwitchNotice(key string) {
+	lines, rows, _ := c.switchNoticeViewport()
+	limit := max(0, len(lines)-rows)
+	switch key {
+	case "up", "k":
+		c.noticeScroll--
+	case "wheel-up":
+		c.noticeScroll -= 3
+	case "down", "j":
+		c.noticeScroll++
+	case "wheel-down":
+		c.noticeScroll += 3
+	case "pgup":
+		c.noticeScroll -= rows
+	case "pgdown":
+		c.noticeScroll += rows
+	case "home":
+		c.noticeScroll = 0
+	case "end":
+		c.noticeScroll = limit
+	}
+	c.noticeScroll = max(0, min(c.noticeScroll, limit))
+}
+
+func (c *ConfirmDialog) renderSwitchNotice() string {
+	lines, rows, bodyWidth := c.switchNoticeViewport()
+	limit := max(0, len(lines)-rows)
+	c.noticeScroll = max(0, min(c.noticeScroll, limit))
+	start, end := c.noticeScroll, c.noticeScroll+rows
+	position := fmt.Sprintf("Lines %d–%d of %d", start+1, end, len(lines))
+	if limit == 0 {
+		position = "All details shown"
+	}
+	hint := "↑/↓ scroll · PgUp/PgDn page · c copy · Esc close"
+	if c.noticeActions {
+		hint = "↑/↓ scroll · PgUp/PgDn page · Tab select · r retry · c copy · Esc close"
+	}
+	if bodyWidth < 55 {
+		hint = "↑/↓ scroll · c copy · Esc close"
+		if c.noticeActions {
+			hint = "↑/↓ · Tab choose · r retry · c copy · Esc"
+		}
+	}
+	if bodyWidth < 35 {
+		hint = "↑/↓ · c copy · Esc"
+	}
+	content := lipgloss.JoinVertical(lipgloss.Left,
+		lipgloss.NewStyle().Bold(true).Foreground(ColorYellow).Render(c.noticeTitle),
+		"",
+		lipgloss.NewStyle().Foreground(ColorYellow).Render(strings.Join(lines[start:end], "\n")),
+		"",
+		lipgloss.NewStyle().Foreground(ColorTextDim).Render(position),
+		"",
+		lipgloss.NewStyle().Foreground(ColorBg).Background(ColorAccent).Bold(true).Padding(0, 2).Render("▸ OK"),
+		lipgloss.NewStyle().Foreground(ColorTextDim).Render(hint),
+	)
+	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(ColorYellow).Padding(1, 2).Width(bodyWidth).Render(content)
+	if c.width <= 0 || c.height <= 0 {
+		return box
+	}
+	left := max(0, (c.width-lipgloss.Width(box))/2)
+	top := max(0, (c.height-lipgloss.Height(box))/2)
+	var b strings.Builder
+	b.WriteString(strings.Repeat("\n", top))
+	for _, line := range strings.Split(box, "\n") {
+		b.WriteString(strings.Repeat(" ", left))
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // nbsp is a non-breaking space. ansi.Wordwrap excludes U+00A0 from its

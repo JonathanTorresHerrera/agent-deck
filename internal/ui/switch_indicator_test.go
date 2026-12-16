@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/clipboard"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -102,7 +104,7 @@ func TestSwitchIndicatorFailureAcknowledgementAndConcurrency(t *testing.T) {
 	b.Steps[0].Status = "running"
 	h.presentHarnessSwitchProgress(a)
 	h.presentHarnessSwitchProgress(b)
-	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "2 active") {
+	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "2 running · 0 complete · 0 pending · 0 failed") || !strings.Contains(strip, "Second session → account-b") {
 		t.Fatalf("concurrent strip = %q", strip)
 	} else {
 		t.Logf("concurrent: %s", strip)
@@ -111,7 +113,7 @@ func TestSwitchIndicatorFailureAcknowledgementAndConcurrency(t *testing.T) {
 	a.Sequence++
 	a.UpdatedAt = time.Now()
 	h.presentHarnessSwitchProgress(a)
-	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "1 failed") {
+	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "1 running · 0 complete · 0 pending · 1 failed") {
 		t.Fatalf("failure strip = %q", strip)
 	} else {
 		t.Logf("failure: %s", strip)
@@ -229,6 +231,78 @@ func TestSwitchIndicatorAcknowledgesOnlyOneAttempt(t *testing.T) {
 	}
 }
 
+func TestSwitchIndicatorPendingReceiptsLeaveStripButRemainInDetails(t *testing.T) {
+	h := &Home{width: 160, confirmDialog: NewConfirmDialog()}
+	base := time.Now()
+	for i := 0; i < 12; i++ {
+		p := switchIndicatorFixture(fmt.Sprintf("session-%d", i), fmt.Sprintf("Session %d", i), "target")
+		p.Status, p.UpdatedAt = "pending", base
+		p.Steps[9].ID, p.Steps[9].Status = "verifying", "running"
+		h.presentHarnessSwitchProgress(p)
+	}
+	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "0 running · 0 complete · 12 pending · 0 failed") {
+		t.Fatalf("pending receipts were counted as active: %q", strip)
+	}
+	h.expireSwitchSuccesses(base.Add(switchPendingVisibility + time.Millisecond))
+	if h.switchStripHeight() != 0 || h.renderSwitchStrip() != "" {
+		t.Fatal("old pending receipts kept the strip visible")
+	}
+	h.openSwitchDetails()
+	if !h.switchDetailsOpen || strings.Count(h.confirmDialog.noticeBody, "Verification has not been confirmed") != 0 || strings.Count(h.confirmDialog.noticeBody, "readiness was not confirmed") != 12 || strings.Contains(h.confirmDialog.noticeBody, "Verifying [running]") {
+		t.Fatal("hidden pending receipts were unavailable or still described as running")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
+	p := switchIndicatorFixture("session-0", "Session 0", "target")
+	p.UpdatedAt = base.Add(switchPendingVisibility + time.Second)
+	p.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(p)
+	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "Session 0") || !strings.Contains(strip, "Preflight") {
+		t.Fatalf("new progress remained hidden: %q", strip)
+	}
+}
+
+func TestSwitchIndicatorCountsCompletedSeparately(t *testing.T) {
+	h := &Home{width: 160, confirmDialog: NewConfirmDialog()}
+	running := switchIndicatorFixture("running", "Running", "target")
+	running.Steps[0].Status = "running"
+	complete := switchIndicatorFixture("complete", "Complete", "target")
+	complete.Status, complete.Steps[9].Status = "success", "completed"
+	h.presentHarnessSwitchProgress(running)
+	h.presentHarnessSwitchProgress(complete)
+	if strip := ansi.Strip(h.renderSwitchStrip()); !strings.Contains(strip, "1 running · 1 complete · 0 pending · 0 failed") {
+		t.Fatalf("completed switch count = %q", strip)
+	}
+}
+
+func TestSwitchDetailsUseTerminalWidthAndScroll(t *testing.T) {
+	c := NewConfirmDialog()
+	c.SetSize(160, 32)
+	fullText := "TOP MARKER\n" + strings.Repeat("long receipt entry with a path /fixture/runtime/switch/progress.json\n", 80) + "BOTTOM MARKER"
+	c.ShowSwitchNotice("Account switch details", fullText)
+	first := ansi.Strip(c.View())
+	if lipgloss.Width(first) > 160 || lipgloss.Height(first) > 33 || !strings.Contains(first, "TOP MARKER") || strings.Contains(first, "BOTTOM MARKER") {
+		t.Fatalf("details did not fit the terminal or clip the body: width=%d height=%d", lipgloss.Width(first), lipgloss.Height(first))
+	}
+	if width := lipgloss.Width(first); width < 130 {
+		t.Fatalf("details failed to use available width: %d", width)
+	}
+	h := &Home{confirmDialog: c, switchDetailsOpen: true}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEnd})
+	last := ansi.Strip(c.View())
+	if !strings.Contains(last, "BOTTOM MARKER") || !strings.Contains(last, "Lines ") || !strings.Contains(last, "c copy") || strings.Contains(last, "TOP MARKER") {
+		t.Fatal("scrolling did not reveal the end with actions visible")
+	}
+	c.ScrollSwitchNotice("home")
+	if !strings.Contains(ansi.Strip(c.View()), "TOP MARKER") || c.noticeBody != fullText {
+		t.Fatal("scrolling changed or lost the full receipt")
+	}
+	c.SetSize(80, 24)
+	if narrow := ansi.Strip(c.View()); lipgloss.Width(narrow) > 80 || lipgloss.Height(narrow) > 25 || !strings.Contains(narrow, "TOP MARKER") {
+		t.Fatalf("narrow details overflowed: width=%d height=%d", lipgloss.Width(narrow), lipgloss.Height(narrow))
+	}
+	t.Logf("wide details first page:\n%s", first)
+}
+
 func TestSwitchIndicatorLegacyAcknowledgementWaitsForNewRun(t *testing.T) {
 	h := &Home{width: 120, confirmDialog: NewConfirmDialog()}
 	p := switchIndicatorFixture("one", "First", "target")
@@ -268,7 +342,7 @@ func TestSwitchIndicatorSelectsConcurrentRecoveries(t *testing.T) {
 		h.switchRecovery[p.OperationID] = switchRecoveryRequest{sessionID: inst.ID, harness: "claude", account: "target", reason: "divergent destination"}
 	}
 	h.openSwitchDetails()
-	if got := strings.Count(h.confirmDialog.noticeBody, "Recovery:"); got != 2 {
+	if got := strings.Count(h.confirmDialog.noticeBody, "Action:"); got != 2 {
 		t.Fatalf("details show %d recovery actions, want 2", got)
 	}
 	firstChoice := h.selectedSwitchRecoveryID()
@@ -284,6 +358,47 @@ func TestSwitchIndicatorSelectsConcurrentRecoveries(t *testing.T) {
 	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if len(h.switchRecovery) != 2 || h.switchRecoveryConfirmID != "" {
 		t.Fatal("cancelling archive confirmation discarded a recovery request")
+	}
+}
+
+func TestSwitchIndicatorFailedSwitchOffersConfirmedRetry(t *testing.T) {
+	h := NewHome()
+	source := session.NewInstanceWithTool("Source", t.TempDir(), "claude")
+	source.Account = "old-account"
+	h.instanceByID[source.ID] = source
+	p := switchIndicatorFixture(source.ID, source.Title, "new-account")
+	p.Status, p.Steps[0].Status = "failed", "failed"
+	h.presentHarnessSwitchProgress(p)
+	h.openSwitchDetails()
+	if !strings.Contains(h.confirmDialog.noticeBody, "press r to retry this account switch") || !h.confirmDialog.noticeActions {
+		t.Fatal("failed switch did not explain its retry action")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if h.confirmDialog.GetConfirmType() != ConfirmSwitchAccount || h.confirmDialog.TargetAccount() != "new-account" || h.switchRecoveryConfirmID != p.OperationID {
+		t.Fatal("retry did not open confirmation for the failed target")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if h.switchRecoveryConfirmID != "" || h.switchProgressOps[p.OperationID] == nil {
+		t.Fatal("cancelling retry lost the failure or retained its confirmation")
+	}
+}
+
+func TestSwitchIndicatorDoesNotRetrySupersededFailure(t *testing.T) {
+	h := NewHome()
+	source := session.NewInstanceWithTool("Source", t.TempDir(), "claude")
+	source.Account = "old-account"
+	h.instanceByID[source.ID] = source
+	failed := switchIndicatorFixture(source.ID, source.Title, "new-account")
+	failed.Status, failed.Steps[0].Status = "failed", "failed"
+	h.presentHarnessSwitchProgress(failed)
+	newer := switchIndicatorFixture(source.ID, source.Title, "another-account")
+	newer.OperationID = "another-operation"
+	newer.UpdatedAt = failed.UpdatedAt.Add(time.Second)
+	newer.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(newer)
+	h.openSwitchDetails()
+	if strings.Contains(h.confirmDialog.noticeBody, "press r to retry") || h.confirmDialog.noticeActions || h.openSwitchRecovery() != nil || h.confirmDialog.GetConfirmType() != ConfirmNotice {
+		t.Fatal("superseded failure offered a retry while another switch was active")
 	}
 }
 

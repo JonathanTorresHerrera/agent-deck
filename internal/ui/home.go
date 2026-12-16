@@ -256,6 +256,7 @@ type Home struct {
 	instancesMu             sync.RWMutex                 // Protects instances slice for thread-safe background access
 	switchProgressSeen      map[string]string
 	switchProgressOps       map[string]*session.HarnessSwitchProgress
+	switchProgressHidden    map[string]bool
 	switchAcknowledged      map[string]time.Time
 	switchProgressFiles     map[string]switchProgressFileStamp
 	switchDetailsOpen       bool
@@ -7635,6 +7636,14 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.endDividerDrag()
 				h.syncPointerShape()
 			}
+			if h.switchDetailsOpen && h.confirmDialog.IsVisible() {
+				if msg.Button == tea.MouseButtonWheelUp {
+					h.confirmDialog.ScrollSwitchNotice("wheel-up")
+				} else {
+					h.confirmDialog.ScrollSwitchNotice("wheel-down")
+				}
+				return h, nil
+			}
 			if h.setupWizard.IsVisible() {
 				return h, nil
 			}
@@ -13633,6 +13642,13 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case ConfirmNotice:
+		if h.switchDetailsOpen {
+			switch msg.String() {
+			case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
+				h.confirmDialog.ScrollSwitchNotice(msg.String())
+				return h, nil
+			}
+		}
 		if h.switchDetailsOpen && msg.String() == "r" {
 			return h, h.openSwitchRecovery()
 		}
@@ -13707,7 +13723,7 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // still open underneath, with focus on the account row and nothing written.
 func (h *Home) dismissConfirmDialog() {
 	switchDeclined := h.confirmDialog.GetConfirmType() == ConfirmSwitchAccount
-	if h.confirmDialog.GetConfirmType() == ConfirmArchiveDestinationSwitch {
+	if h.confirmDialog.GetConfirmType() == ConfirmArchiveDestinationSwitch || h.confirmDialog.GetConfirmType() == ConfirmSwitchAccount {
 		h.switchRecoveryConfirmID = ""
 	}
 	h.confirmDialog.Hide()
@@ -13733,13 +13749,16 @@ func (h *Home) confirmAction() tea.Cmd {
 		unchanged := h.confirmDialog.CrossHarnessSourceMatches(inst)
 		h.instancesMu.RUnlock()
 		if !unchanged {
+			h.switchRecoveryConfirmID = ""
 			h.confirmDialog.ShowNotice("Account switch cancelled", "The source session changed while this confirmation was open. Review the current session and confirm a new switch.")
 			return nil
 		}
+		recoveryID := h.switchRecoveryConfirmID
+		h.switchRecoveryConfirmID = ""
 		h.confirmDialog.Hide()
 		h.editSessionDialog.Hide()
 		h.resumingSessions[sessionID] = time.Now()
-		return h.switchSessionHarness(sessionID, harness, account)
+		return h.switchSessionHarnessWithRecovery(sessionID, harness, account, false, recoveryID)
 	case ConfirmArchiveDestinationSwitch:
 		sessionID, harness, account := h.confirmDialog.GetTargetID(), h.confirmDialog.TargetHarness(), h.confirmDialog.TargetAccount()
 		h.instancesMu.RLock()

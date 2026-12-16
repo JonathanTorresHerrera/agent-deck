@@ -15,7 +15,10 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const switchSuccessVisibility = 5 * time.Second
+const (
+	switchSuccessVisibility = 5 * time.Second
+	switchPendingVisibility = 30 * time.Second
+)
 
 type switchProgressFileStamp struct {
 	modified time.Time
@@ -76,17 +79,20 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 	for id, old := range h.switchProgressOps {
 		if id != p.OperationID && old.InstanceID == p.InstanceID && (old.Status == "running" || old.Status == "pending") {
 			delete(h.switchProgressOps, id)
+			delete(h.switchProgressHidden, id)
 		}
 	}
 	copy := *p
 	copy.Steps = append([]session.HarnessSwitchStep(nil), p.Steps...)
 	copy.Warnings = append([]string(nil), p.Warnings...)
 	h.switchProgressOps[p.OperationID] = &copy
+	delete(h.switchProgressHidden, p.OperationID)
 	if h.switchStripHeight() != hadStrip {
 		h.syncViewport()
 	}
 	if h.switchDetailsOpen && h.confirmDialog.IsVisible() && h.confirmDialog.noticeTitle == "Account switch details" {
 		h.confirmDialog.noticeBody = h.switchDetailsText()
+		h.confirmDialog.noticeActions = len(h.switchRecoveryIDs()) > 0
 	}
 }
 
@@ -139,6 +145,12 @@ func (h *Home) expireSwitchSuccesses(now time.Time) {
 	for id, p := range h.switchProgressOps {
 		if p.Status == "success" && !now.Before(p.UpdatedAt.Add(switchSuccessVisibility)) {
 			delete(h.switchProgressOps, id)
+			delete(h.switchProgressHidden, id)
+		} else if p.Status == "pending" && !now.Before(p.UpdatedAt.Add(switchPendingVisibility)) {
+			if h.switchProgressHidden == nil {
+				h.switchProgressHidden = make(map[string]bool)
+			}
+			h.switchProgressHidden[id] = true
 		}
 	}
 	if h.switchStripHeight() != hadStrip {
@@ -161,6 +173,9 @@ func (h *Home) visibleSwitches() []*session.HarnessSwitchProgress {
 }
 
 func switchStepLabel(p *session.HarnessSwitchProgress) string {
+	if p.Status == "pending" {
+		return "Verification pending"
+	}
 	for _, step := range p.Steps {
 		if step.Status == "running" || step.Status == "failed" {
 			return switchStripText(step.Name)
@@ -201,7 +216,7 @@ func switchStepDots(p *session.HarnessSwitchProgress) string {
 
 // The one-row strip is placed below the header and budgeted from content.
 func (h *Home) renderSwitchStrip() string {
-	ops := h.visibleSwitches()
+	ops := h.stripSwitches()
 	if len(ops) == 0 {
 		return ""
 	}
@@ -217,19 +232,29 @@ func (h *Home) renderSwitchStrip() string {
 		}
 		message = lipgloss.NewStyle().Foreground(color).Render(mark) + " " + switchStripText(p.Title) + " → " + switchStripText(p.TargetAccount) + "  " + switchStepDots(p) + "  " + switchStepLabel(p)
 	} else {
-		failed, active := 0, 0
+		running, complete, pending, failed := 0, 0, 0, 0
+		var current *session.HarnessSwitchProgress
 		for _, p := range ops {
-			if p.Status == "failed" {
+			switch p.Status {
+			case "running":
+				running++
+				current = p
+			case "success":
+				complete++
+			case "pending":
+				pending++
+			case "failed":
 				failed++
-			} else if p.Status == "running" || p.Status == "pending" {
-				active++
 			}
 		}
 		color := ColorYellow
 		if failed > 0 {
 			color = ColorRed
 		}
-		message = lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("Account switches: %d active · %d failed · %d total", active, failed, len(ops)))
+		message = lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("Switches: %d running · %d complete · %d pending · %d failed", running, complete, pending, failed))
+		if current != nil {
+			message += "  ·  " + switchStripText(current.Title) + " → " + switchStripText(current.TargetAccount) + ": " + switchStepLabel(current)
+		}
 	}
 	hint := lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
 	// Keep the action visible when the name or current step is long.
@@ -238,10 +263,23 @@ func (h *Home) renderSwitchStrip() string {
 }
 
 func (h *Home) switchStripHeight() int {
-	if len(h.switchProgressOps) > 0 {
-		return 1
+	for id := range h.switchProgressOps {
+		if !h.switchProgressHidden[id] {
+			return 1
+		}
 	}
 	return 0
+}
+
+func (h *Home) stripSwitches() []*session.HarnessSwitchProgress {
+	ops := h.visibleSwitches()
+	visible := ops[:0]
+	for _, p := range ops {
+		if !h.switchProgressHidden[p.OperationID] {
+			visible = append(visible, p)
+		}
+	}
+	return visible
 }
 
 func (h *Home) switchDetailsText() string {
@@ -249,16 +287,36 @@ func (h *Home) switchDetailsText() string {
 	recoveries := h.switchRecoveryIDs()
 	selected := h.selectedSwitchRecoveryID()
 	for _, p := range h.visibleSwitches() {
-		part := p.Text()
-		if _, ok := h.switchRecovery[p.OperationID]; ok {
+		copy := *p
+		if copy.Status == "pending" {
+			copy.Steps = append([]session.HarnessSwitchStep(nil), p.Steps...)
+			for i := range copy.Steps {
+				if copy.Steps[i].ID == "verifying" && copy.Steps[i].Status == "running" {
+					copy.Steps[i].Status = "pending"
+				}
+			}
+		}
+		part := copy.Text()
+		if p.Status == "pending" {
+			part += "\nAction: the account change was committed, but readiness was not confirmed. Continue in the target session or inspect its state before another switch."
+		}
+		_, archive := h.switchRecovery[p.OperationID]
+		archive = archive && h.switchRetryAvailable(p)
+		if archive || h.canRetrySwitch(p) {
+			action := "retry this account switch"
+			if archive {
+				action = "archive the destination copy and retry"
+			}
 			switch {
 			case len(recoveries) == 1:
-				part += "\nRecovery: archive the destination copy and retry (press r)"
+				part += "\nAction: press r to " + action + " (confirmation required)"
 			case p.OperationID == selected:
-				part += "\nRecovery: selected; press r to archive and retry, Tab to select another"
+				part += "\nAction: selected; press r to " + action + ", Tab to select another"
 			default:
-				part += "\nRecovery: available; press Tab to select"
+				part += "\nAction: available; press Tab to select"
 			}
+		} else if p.Status == "failed" {
+			part += "\nAction: inspect this receipt and the current session before starting another switch from Edit Session."
 		}
 		parts = append(parts, part)
 	}
@@ -266,13 +324,38 @@ func (h *Home) switchDetailsText() string {
 }
 
 func (h *Home) switchRecoveryIDs() []string {
-	ids := make([]string, 0, len(h.switchRecovery))
+	ids := make([]string, 0, len(h.switchProgressOps))
 	for _, p := range h.visibleSwitches() {
-		if _, ok := h.switchRecovery[p.OperationID]; ok {
+		_, archive := h.switchRecovery[p.OperationID]
+		archive = archive && h.switchRetryAvailable(p)
+		if archive || h.canRetrySwitch(p) {
 			ids = append(ids, p.OperationID)
 		}
 	}
 	return ids
+}
+
+func (h *Home) canRetrySwitch(p *session.HarnessSwitchProgress) bool {
+	if !h.switchRetryAvailable(p) || p.TargetAccount == "" || len(p.Steps) == 0 {
+		return false
+	}
+	inst := h.getInstanceByID(p.InstanceID)
+	return inst != nil && inst.Account != p.TargetAccount
+}
+
+func (h *Home) switchRetryAvailable(p *session.HarnessSwitchProgress) bool {
+	if p.Status != "failed" {
+		return false
+	}
+	if _, switching := h.resumingSessions[p.InstanceID]; switching {
+		return false
+	}
+	for _, other := range h.switchProgressOps {
+		if other.InstanceID == p.InstanceID && other.OperationID != p.OperationID && other.UpdatedAt.After(p.UpdatedAt) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Home) selectedSwitchRecoveryID() string {
@@ -310,6 +393,7 @@ func (h *Home) openSwitchDetails() {
 	h.switchRecoverySelected = h.selectedSwitchRecoveryID()
 	h.switchDetailsOpen = true
 	h.confirmDialog.ShowSwitchNotice("Account switch details", h.switchDetailsText())
+	h.confirmDialog.noticeActions = len(h.switchRecoveryIDs()) > 0
 }
 
 func (h *Home) closeSwitchDetails() {
@@ -326,6 +410,7 @@ func (h *Home) closeSwitchDetails() {
 			h.switchAcknowledged[switchProgressAttemptKey(p)] = p.UpdatedAt
 			delete(h.switchRecovery, p.OperationID)
 			delete(h.switchProgressOps, id)
+			delete(h.switchProgressHidden, id)
 		}
 	}
 	h.switchRecoverySelected = ""
@@ -338,6 +423,17 @@ func (h *Home) openSwitchRecovery() tea.Cmd {
 	id := h.selectedSwitchRecoveryID()
 	request, ok := h.switchRecovery[id]
 	if !ok {
+		p := h.switchProgressOps[id]
+		if p == nil || !h.canRetrySwitch(p) {
+			return nil
+		}
+		inst := h.getInstanceByID(p.InstanceID)
+		h.switchDetailsOpen = false
+		h.switchRecoveryConfirmID = id
+		h.confirmDialog.ShowSwitchAccount(inst, inst.Tool, p.TargetAccount)
+		return nil
+	}
+	if p := h.switchProgressOps[id]; p == nil || !h.switchRetryAvailable(p) {
 		return nil
 	}
 	inst := h.getInstanceByID(request.sessionID)
@@ -357,6 +453,7 @@ func (h *Home) finishSwitchRecovery(id string) {
 	}
 	hadStrip := h.switchStripHeight()
 	delete(h.switchRecovery, id)
+	delete(h.switchProgressHidden, id)
 	if p := h.switchProgressOps[id]; p != nil && p.Status == "failed" {
 		delete(h.switchProgressOps, id)
 	}
