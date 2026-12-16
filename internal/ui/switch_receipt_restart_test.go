@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // A switch receipt (runtime/harness-switch-progress/) outlives its switch and
@@ -123,7 +124,7 @@ func TestSwitchReceiptFromBeforeRestartIsNotAnnouncedOnFocus(t *testing.T) {
 			// A running receipt used to reopen its box on every tick.
 			for tick := 1; tick <= 3; tick++ {
 				h.pollHarnessSwitchProgress()
-				if h.confirmDialog.IsVisible() {
+				if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 					t.Fatalf("tick %d after a restart: focusing the session announced %q for a %s switch that ended before the TUI started:\n%s",
 						tick, h.confirmDialog.noticeTitle, status, h.confirmDialog.noticeBody)
 				}
@@ -146,7 +147,7 @@ func TestSwitchReceiptFromBeforeRestartIsNotAnnouncedWhenTheSessionRestarts(t *t
 	h := newHomeFocusedOn(t, []*session.Instance{restarted, selected}, selected)
 	h.resumingSessions[restarted.ID] = time.Now()
 	h.pollHarnessSwitchProgress()
-	if h.confirmDialog.IsVisible() {
+	if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 		t.Fatalf("restarting a session after a deck restart announced %q for its earlier switch:\n%s",
 			h.confirmDialog.noticeTitle, h.confirmDialog.noticeBody)
 	}
@@ -166,9 +167,8 @@ func TestOldReceiptOfARestartingSessionDoesNotHideASwitchInProgress(t *testing.T
 	h.resumingSessions[restarted.ID] = time.Now()
 	writeSwitchReceipt(t, switching, "after-restart", "running")
 	h.pollHarnessSwitchProgress()
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch in progress" {
-		t.Fatalf("switch in progress on the selected session: visible=%t title=%q, want Account switch in progress",
-			h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, switching.ID).Status != "running" {
+		t.Fatal("switch in progress should be visible without a dialog")
 	}
 }
 
@@ -182,8 +182,8 @@ func TestFinishedSwitchIsNotAnnouncedAgainAfterARestart(t *testing.T) {
 		writeSwitchReceipt(t, inst, "switch-op", status)
 		h.pollHarnessSwitchProgress()
 	}
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch verified" {
-		t.Fatalf("precondition: the finished switch was not shown (visible=%t title=%q)", h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, inst.ID).Status != "success" {
+		t.Fatal("precondition: finished switch should be visible without a dialog")
 	}
 	receipt := readReceiptFile(t, inst)
 	waitPastReceipt(t, inst)
@@ -191,7 +191,7 @@ func TestFinishedSwitchIsNotAnnouncedAgainAfterARestart(t *testing.T) {
 	h = newHomeFocusedOn(t, []*session.Instance{inst}, inst)
 	for tick := 1; tick <= 3; tick++ {
 		h.pollHarnessSwitchProgress()
-		if h.confirmDialog.IsVisible() {
+		if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 			t.Fatalf("tick %d after Ctrl+T: the finished switch was announced again as %q", tick, h.confirmDialog.noticeTitle)
 		}
 	}
@@ -207,22 +207,29 @@ func TestSwitchAfterARestartIsStillAnnounced(t *testing.T) {
 	waitPastReceipt(t, inst)
 
 	h := newHomeFocusedOn(t, []*session.Instance{inst}, inst)
-	for _, step := range []struct{ status, title string }{
-		{"running", "Account switch in progress"},
-		{"pending", "Account switch pending verification"},
-		{"success", "Account switch verified"},
+	h.pollHarnessSwitchProgress()
+	if h.switchStripHeight() != 0 {
+		t.Fatal("historical failure appeared before the new switch")
+	}
+	for _, step := range []struct{ status string }{
+		{"running"},
+		{"pending"},
+		{"success"},
 	} {
 		writeSwitchReceipt(t, inst, "after-restart", step.status)
 		h.pollHarnessSwitchProgress()
-		if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != step.title {
-			t.Fatalf("%s step of a switch after the restart: visible=%t title=%q, want %q",
-				step.status, h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle, step.title)
+		if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, inst.ID).Status != step.status {
+			t.Fatalf("%s switch step was not shown in the indicator", step.status)
 		}
 	}
-	h.confirmDialog.Hide()
+	h.openSwitchDetails()
+	if !h.confirmDialog.IsVisible() {
+		t.Fatal("details did not open on request")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
 	h.pollHarnessSwitchProgress()
 	if h.confirmDialog.IsVisible() {
-		t.Fatalf("a finished switch reopened after it was closed: %q", h.confirmDialog.noticeTitle)
+		t.Fatal("a finished switch reopened after it was closed")
 	}
 }
 
@@ -236,9 +243,8 @@ func TestSwitchOfARestartingSessionIsAnnouncedWhileAnotherIsSelected(t *testing.
 	h.resumingSessions[switching.ID] = time.Now()
 	writeSwitchReceipt(t, switching, "tui-op", "running")
 	h.pollHarnessSwitchProgress()
-	if !h.confirmDialog.IsVisible() || h.confirmDialog.noticeTitle != "Account switch in progress" {
-		t.Fatalf("switch started from this TUI: visible=%t title=%q, want Account switch in progress",
-			h.confirmDialog.IsVisible(), h.confirmDialog.noticeTitle)
+	if h.confirmDialog.IsVisible() || switchPresentationFor(t, h, switching.ID).Status != "running" {
+		t.Fatal("switch started from this TUI should show a non-blocking indicator")
 	}
 }
 
