@@ -216,6 +216,9 @@ func switchStepDots(p *session.HarnessSwitchProgress) string {
 
 // The one-row strip is placed below the header and budgeted from content.
 func (h *Home) renderSwitchStrip() string {
+	if h.switchStripHeight() == 0 {
+		return ""
+	}
 	ops := h.stripSwitches()
 	if len(ops) == 0 {
 		return ""
@@ -263,10 +266,10 @@ func (h *Home) renderSwitchStrip() string {
 }
 
 func (h *Home) switchStripHeight() int {
-	for id := range h.switchProgressOps {
-		if !h.switchProgressHidden[id] {
-			return 1
-		}
+	// Hidden entries always belong to switchProgressOps. Keep this O(1):
+	// the dashboard can redraw frequently after every pending receipt hides.
+	if len(h.switchProgressOps) > len(h.switchProgressHidden) {
+		return 1
 	}
 	return 0
 }
