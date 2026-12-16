@@ -301,7 +301,7 @@ func (h *Home) switchDetailsText() string {
 		}
 		part := copy.Text()
 		if p.Status == "pending" {
-			part += "\nAction: the account change was committed, but readiness was not confirmed. Continue in the target session or inspect its state before another switch."
+			part += "\nAction: the operation returned, but target readiness was not confirmed. Inspect the target session before another switch."
 		}
 		_, archive := h.switchRecovery[p.OperationID]
 		archive = archive && h.switchRetryAvailable(p)
