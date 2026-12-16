@@ -296,8 +296,9 @@ func TestSwitchDetailsUseTerminalWidthAndScroll(t *testing.T) {
 	if !strings.Contains(ansi.Strip(c.View()), "TOP MARKER") || c.noticeBody != fullText {
 		t.Fatal("scrolling changed or lost the full receipt")
 	}
+	c.noticeBody = "TOP MARKER\n" + strings.Repeat(strings.Repeat("x", 72)+"\n", 30)
 	c.SetSize(80, 24)
-	if narrow := ansi.Strip(c.View()); lipgloss.Width(narrow) > 80 || lipgloss.Height(narrow) > 25 || !strings.Contains(narrow, "TOP MARKER") {
+	if narrow := ansi.Strip(c.View()); lipgloss.Width(narrow) > 80 || lipgloss.Height(narrow) > 24 || !strings.Contains(narrow, "TOP MARKER") {
 		t.Fatalf("narrow details overflowed: width=%d height=%d", lipgloss.Width(narrow), lipgloss.Height(narrow))
 	}
 	t.Logf("wide details first page:\n%s", first)
@@ -399,6 +400,35 @@ func TestSwitchIndicatorDoesNotRetrySupersededFailure(t *testing.T) {
 	h.openSwitchDetails()
 	if strings.Contains(h.confirmDialog.noticeBody, "press r to retry") || h.confirmDialog.noticeActions || h.openSwitchRecovery() != nil || h.confirmDialog.GetConfirmType() != ConfirmNotice {
 		t.Fatal("superseded failure offered a retry while another switch was active")
+	}
+	newer.Status = "success"
+	newer.Sequence++
+	h.presentHarnessSwitchProgress(newer)
+	h.expireSwitchSuccesses(newer.UpdatedAt.Add(switchSuccessVisibility))
+	if h.selectedSwitchRecoveryID() != "" {
+		t.Fatal("expired success revived stale retry")
+	}
+}
+
+func TestSwitchRetryToDefaultKeepsPolledFailure(t *testing.T) {
+	h := NewHome()
+	source := session.NewInstanceWithTool("Source", t.TempDir(), "claude")
+	source.Account = "named"
+	h.instanceByID[source.ID] = source
+	p := switchIndicatorFixture(source.ID, source.Title, "")
+	p.Status, p.AttemptID = "failed", "first"
+	h.presentHarnessSwitchProgress(p)
+	h.openSwitchDetails()
+	h.openSwitchRecovery()
+	if h.confirmDialog.GetConfirmType() != ConfirmSwitchAccount || h.confirmDialog.TargetAccount() != "" {
+		t.Fatal("missing default account retry")
+	}
+	p.AttemptID = "second"
+	h.presentHarnessSwitchProgress(p)
+	h.finishSwitchRecovery(p.OperationID, p)
+	h.presentHarnessSwitchProgress(p)
+	if got := h.switchProgressOps[p.OperationID]; got == nil || got.AttemptID != "second" {
+		t.Fatal("retry completion erased the new failure")
 	}
 }
 

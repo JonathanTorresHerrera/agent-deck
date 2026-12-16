@@ -20,6 +20,12 @@ const (
 	switchPendingVisibility = 30 * time.Second
 )
 
+// Keep the most recent operation per session even when its strip expires.
+type switchReceiptStamp struct {
+	operationID, key string
+	updated          time.Time
+}
+
 type switchProgressFileStamp struct {
 	modified time.Time
 	size     int64
@@ -65,13 +71,14 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 		}
 	}
 	if h.switchProgressSeen == nil {
-		h.switchProgressSeen = make(map[string]string)
+		h.switchProgressSeen = make(map[string]switchReceiptStamp)
 	}
 	key := fmt.Sprintf("%s:%s:%d:%s", p.OperationID, p.AttemptID, p.Sequence, p.UpdatedAt.Format(time.RFC3339Nano))
-	if h.switchProgressSeen[p.InstanceID] == key {
+	previous, seen := h.switchProgressSeen[p.InstanceID]
+	if seen && (previous.key == key || p.UpdatedAt.Before(previous.updated)) {
 		return
 	}
-	h.switchProgressSeen[p.InstanceID] = key
+	h.switchProgressSeen[p.InstanceID] = switchReceiptStamp{p.OperationID, key, p.UpdatedAt}
 	if h.switchProgressOps == nil {
 		h.switchProgressOps = make(map[string]*session.HarnessSwitchProgress)
 	}
@@ -233,7 +240,7 @@ func (h *Home) renderSwitchStrip() string {
 		case "failed":
 			mark, color = "✕", ColorRed
 		}
-		message = lipgloss.NewStyle().Foreground(color).Render(mark) + " " + switchStripText(p.Title) + " → " + switchStripText(p.TargetAccount) + "  " + switchStepDots(p) + "  " + switchStepLabel(p)
+		message = lipgloss.NewStyle().Foreground(color).Render(mark) + " " + switchStripText(p.Title) + " → " + switchStripText(displayConfirmAccount(p.TargetAccount)) + "  " + switchStepDots(p) + "  " + switchStepLabel(p)
 	} else {
 		running, complete, pending, failed := 0, 0, 0, 0
 		var current *session.HarnessSwitchProgress
@@ -256,7 +263,7 @@ func (h *Home) renderSwitchStrip() string {
 		}
 		message = lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("Switches: %d running · %d complete · %d pending · %d failed", running, complete, pending, failed))
 		if current != nil {
-			message += "  ·  " + switchStripText(current.Title) + " → " + switchStripText(current.TargetAccount) + ": " + switchStepLabel(current)
+			message += "  ·  " + switchStripText(current.Title) + " → " + switchStripText(displayConfirmAccount(current.TargetAccount)) + ": " + switchStepLabel(current)
 		}
 	}
 	hint := lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
@@ -339,7 +346,7 @@ func (h *Home) switchRecoveryIDs() []string {
 }
 
 func (h *Home) canRetrySwitch(p *session.HarnessSwitchProgress) bool {
-	if !h.switchRetryAvailable(p) || p.TargetAccount == "" || len(p.Steps) == 0 {
+	if !h.switchRetryAvailable(p) || len(p.Steps) == 0 {
 		return false
 	}
 	inst := h.getInstanceByID(p.InstanceID)
@@ -353,12 +360,7 @@ func (h *Home) switchRetryAvailable(p *session.HarnessSwitchProgress) bool {
 	if _, switching := h.resumingSessions[p.InstanceID]; switching {
 		return false
 	}
-	for _, other := range h.switchProgressOps {
-		if other.InstanceID == p.InstanceID && other.OperationID != p.OperationID && other.UpdatedAt.After(p.UpdatedAt) {
-			return false
-		}
-	}
-	return true
+	return h.switchProgressSeen[p.InstanceID].operationID == p.OperationID
 }
 
 func (h *Home) selectedSwitchRecoveryID() string {
@@ -450,14 +452,15 @@ func (h *Home) openSwitchRecovery() tea.Cmd {
 	return nil
 }
 
-func (h *Home) finishSwitchRecovery(id string) {
+func (h *Home) finishSwitchRecovery(id string, result *session.HarnessSwitchProgress) {
 	if id == "" {
 		return
 	}
 	hadStrip := h.switchStripHeight()
 	delete(h.switchRecovery, id)
-	delete(h.switchProgressHidden, id)
-	if p := h.switchProgressOps[id]; p != nil && p.Status == "failed" {
+	// A poll may already have installed the new attempt under this same ID.
+	if p := h.switchProgressOps[id]; p != nil && p.Status == "failed" && (result == nil || result.OperationID != id) {
+		delete(h.switchProgressHidden, id)
 		delete(h.switchProgressOps, id)
 	}
 	if h.switchRecoverySelected == id {

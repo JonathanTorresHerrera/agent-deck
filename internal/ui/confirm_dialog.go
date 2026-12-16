@@ -1045,7 +1045,7 @@ func (c *ConfirmDialog) renderSwitchNotice() string {
 		lipgloss.NewStyle().Foreground(ColorBg).Background(ColorAccent).Bold(true).Padding(0, 2).Render("▸ OK"),
 		lipgloss.NewStyle().Foreground(ColorTextDim).Render(hint),
 	)
-	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(ColorYellow).Padding(1, 2).Width(bodyWidth).Render(content)
+	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(ColorYellow).Padding(1, 2).Width(bodyWidth + 4).Render(content)
 	if c.width <= 0 || c.height <= 0 {
 		return box
 	}

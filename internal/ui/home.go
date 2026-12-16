@@ -254,7 +254,7 @@ type Home struct {
 	instances               []*session.Instance
 	instanceByID            map[string]*session.Instance // O(1) instance lookup by ID
 	instancesMu             sync.RWMutex                 // Protects instances slice for thread-safe background access
-	switchProgressSeen      map[string]string
+	switchProgressSeen      map[string]switchReceiptStamp
 	switchProgressOps       map[string]*session.HarnessSwitchProgress
 	switchProgressHidden    map[string]bool
 	switchAcknowledged      map[string]time.Time
@@ -8569,7 +8569,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			uiLog.Debug("stale_harness_switch_completion", slog.String("session_id", msg.sessionID), slog.Uint64("generation", msg.generation))
 			return h, nil
 		}
-		h.finishSwitchRecovery(msg.recoveryOperationID)
+		h.finishSwitchRecovery(msg.recoveryOperationID, msg.nativeProgress)
 		delete(h.resumingSessions, msg.sessionID)
 		// A distinct target is attachable only after an explicit positive native
 		// readiness result with no execution error. Pending is not a substitute
