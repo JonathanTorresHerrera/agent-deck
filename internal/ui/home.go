@@ -251,20 +251,22 @@ type Home struct {
 	profile string // The profile this Home is displaying
 
 	// Data (protected by instancesMu for background worker access)
-	instances           []*session.Instance
-	instanceByID        map[string]*session.Instance // O(1) instance lookup by ID
-	instancesMu         sync.RWMutex                 // Protects instances slice for thread-safe background access
-	switchProgressSeen  map[string]string
-	switchProgressOps   map[string]*session.HarnessSwitchProgress
-	switchAcknowledged  map[string]bool
-	switchProgressFiles map[string]switchProgressFileStamp
-	switchDetailsOpen   bool
-	switchRecovery      map[string]switchRecoveryRequest
+	instances               []*session.Instance
+	instanceByID            map[string]*session.Instance // O(1) instance lookup by ID
+	instancesMu             sync.RWMutex                 // Protects instances slice for thread-safe background access
+	switchProgressSeen      map[string]string
+	switchProgressOps       map[string]*session.HarnessSwitchProgress
+	switchAcknowledged      map[string]time.Time
+	switchProgressFiles     map[string]switchProgressFileStamp
+	switchDetailsOpen       bool
+	switchRecovery          map[string]switchRecoveryRequest
+	switchRecoverySelected  string
+	switchRecoveryConfirmID string
 	// switchFailureShown maps a session to the switch operation whose failure
 	// this TUI reported from the switch's own error, because its receipt
 	// could not be updated in time. That receipt still shows an earlier step,
 	// which must not replace the failure indicator.
-	switchFailureShown map[string]string
+	switchFailureShown map[string]switchFailurePresentation
 	switchGenerations  map[string]uint64 // owns async harness-switch completions per instance
 	storage            *session.Storage
 	groupTree          *session.GroupTree
@@ -2114,7 +2116,7 @@ func NewHomeWithProfileAndMode(profile string) *Home {
 		instanceByID:              make(map[string]*session.Instance),
 		switchGenerations:         make(map[string]uint64),
 		switchProgressOps:         make(map[string]*session.HarnessSwitchProgress),
-		switchAcknowledged:        make(map[string]bool),
+		switchAcknowledged:        make(map[string]time.Time),
 		switchProgressFiles:       make(map[string]switchProgressFileStamp),
 		switchRecovery:            make(map[string]switchRecoveryRequest),
 		groupTree:                 session.NewGroupTree([]*session.Instance{}),
@@ -8558,6 +8560,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			uiLog.Debug("stale_harness_switch_completion", slog.String("session_id", msg.sessionID), slog.Uint64("generation", msg.generation))
 			return h, nil
 		}
+		h.finishSwitchRecovery(msg.recoveryOperationID)
 		delete(h.resumingSessions, msg.sessionID)
 		// A distinct target is attachable only after an explicit positive native
 		// readiness result with no execution error. Pending is not a substitute
@@ -8603,10 +8606,6 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 					// keep showing it as in progress: report the failure from
 					// the switch's own error in the strip instead.
 					uiLog.Warn("account_switch_failure_unrecorded", slog.String("session_id", msg.sessionID), slog.String("detail", err.Error()))
-					if h.switchFailureShown == nil {
-						h.switchFailureShown = make(map[string]string)
-					}
-					h.switchFailureShown[msg.nativeProgress.InstanceID] = msg.nativeProgress.OperationID
 					failed := *msg.nativeProgress
 					failed.Status = "failed"
 					failed.Steps = append([]session.HarnessSwitchStep(nil), msg.nativeProgress.Steps...)
@@ -8619,6 +8618,10 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 					failed.Reason = accountSwitchFailureBody(msg.err, msg.summary, msg.committed)
 					failed.Sequence++
 					failed.UpdatedAt = time.Now()
+					if h.switchFailureShown == nil {
+						h.switchFailureShown = make(map[string]switchFailurePresentation)
+					}
+					h.switchFailureShown[failed.InstanceID] = switchFailurePresentation{operationID: failed.OperationID, shownAt: failed.UpdatedAt}
 					h.presentHarnessSwitchProgress(&failed)
 					return h, nil
 				}
@@ -8639,8 +8642,19 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// progress update must never replace the dashboard with a modal.
 			op := switchSummaryOperationID(msg)
 			h.switchRecovery[op] = switchRecoveryRequest{sessionID: current.ID, harness: msg.targetHarness, account: msg.account, reason: msg.err.Error()}
-			msg.operationID = op
-			h.presentAccountSwitchSummary(msg)
+			if msg.nativeProgress != nil {
+				failed := *msg.nativeProgress
+				if failed.Status != "failed" || failed.Reason == "" {
+					failed.Status = "failed"
+					failed.Reason = accountSwitchFailureBody(msg.err, msg.summary, msg.committed)
+					failed.Sequence++
+					failed.UpdatedAt = time.Now()
+				}
+				h.presentHarnessSwitchProgress(&failed)
+			} else {
+				msg.operationID = op
+				h.presentAccountSwitchSummary(msg)
+			}
 			return h, nil
 		}
 		if msg.err != nil || msg.pending || len(msg.warnings) > 0 || msg.target != nil || msg.nativeResult != nil {
@@ -11759,17 +11773,8 @@ func (h *Home) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 // getListContentStartY returns the Y coordinate where list items begin rendering
 func (h *Home) getListContentStartY() int {
-	// Header: 1 line, Filter bar: 1 line
-	startY := 2
-	if h.shouldRenderUpdateBanner() {
-		startY++ // Update banner
-	}
-	if h.maintenanceMsg != "" {
-		startY++ // Maintenance banner
-	}
 	// Panel title: 2 lines (title + underline)
-	startY += 2
-	return startY
+	return h.contentChromeTop() + 2
 }
 
 // mouseYToItemIndex maps a mouse Y coordinate to a flatItems index, or -1 if not on an item
@@ -13631,6 +13636,10 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if h.switchDetailsOpen && msg.String() == "r" {
 			return h, h.openSwitchRecovery()
 		}
+		if h.switchDetailsOpen && msg.String() == "tab" {
+			h.advanceSwitchRecovery()
+			return h, nil
+		}
 		if h.confirmDialog.noticeCopyable && (msg.String() == "c" || msg.String() == "ctrl+c") {
 			return h, h.copySwitchNotice()
 		}
@@ -13698,6 +13707,9 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // still open underneath, with focus on the account row and nothing written.
 func (h *Home) dismissConfirmDialog() {
 	switchDeclined := h.confirmDialog.GetConfirmType() == ConfirmSwitchAccount
+	if h.confirmDialog.GetConfirmType() == ConfirmArchiveDestinationSwitch {
+		h.switchRecoveryConfirmID = ""
+	}
 	h.confirmDialog.Hide()
 	if switchDeclined && h.editSessionDialog.IsVisible() {
 		h.editSessionDialog.FocusField(session.FieldAccount)
@@ -13735,12 +13747,15 @@ func (h *Home) confirmAction() tea.Cmd {
 		unchanged := h.confirmDialog.CrossHarnessSourceMatches(inst)
 		h.instancesMu.RUnlock()
 		if !unchanged {
+			h.switchRecoveryConfirmID = ""
 			h.confirmDialog.ShowNotice("Account switch cancelled", "The source session changed while this confirmation was open. Review the current session and confirm a new switch.")
 			return nil
 		}
+		recoveryID := h.switchRecoveryConfirmID
+		h.switchRecoveryConfirmID = ""
 		h.confirmDialog.Hide()
 		h.resumingSessions[sessionID] = time.Now()
-		return h.switchSessionHarnessWithOptions(sessionID, harness, account, true)
+		return h.switchSessionHarnessWithRecovery(sessionID, harness, account, true, recoveryID)
 	case ConfirmCrossHarnessTransfer:
 		sessionID, harness, account := h.confirmDialog.GetTargetID(), h.confirmDialog.TargetHarness(), h.confirmDialog.TargetAccount()
 		h.instancesMu.RLock()
@@ -17557,29 +17572,30 @@ func accountSwitchFailureBody(err error, summary string, committed bool) string 
 }
 
 type accountSwitchedMsg struct {
-	sessionID      string
-	generation     uint64
-	sourceTool     string
-	sourceAccount  string
-	sourceProject  string
-	sourceTitle    string
-	sourceGroup    string
-	sourceCommand  string
-	sourceStatus   session.Status
-	sourceClaudeID string
-	sourceCodexID  string
-	sourceCWD      string
-	targetHarness  string
-	account        string
-	operationID    string
-	summary        string
-	committed      bool
-	pending        bool // durable target/account update without verified native readiness
-	targetReady    bool // explicit positive target-native readiness evidence
-	warnings       []string
-	target         *session.Instance // distinct cross-harness target; source remains unchanged
-	nativeResult   *session.HarnessSwitchResult
-	nativeProgress *session.HarnessSwitchProgress
+	sessionID           string
+	generation          uint64
+	sourceTool          string
+	sourceAccount       string
+	sourceProject       string
+	sourceTitle         string
+	sourceGroup         string
+	sourceCommand       string
+	sourceStatus        session.Status
+	sourceClaudeID      string
+	sourceCodexID       string
+	sourceCWD           string
+	targetHarness       string
+	account             string
+	operationID         string
+	recoveryOperationID string
+	summary             string
+	committed           bool
+	pending             bool // durable target/account update without verified native readiness
+	targetReady         bool // explicit positive target-native readiness evidence
+	warnings            []string
+	target              *session.Instance // distinct cross-harness target; source remains unchanged
+	nativeResult        *session.HarnessSwitchResult
+	nativeProgress      *session.HarnessSwitchProgress
 	// destinationDivergent is set when err is (or wraps)
 	// session.ErrSwitchDestinationDivergent: the destination transcript is not
 	// provably stale, so the refusal is not a dead end — the user can retry
@@ -17764,6 +17780,10 @@ func (h *Home) switchSessionHarness(sessionID, harness, account string) tea.Cmd 
 // authorize archiving an already-refused destination transcript, used by the
 // "Archive destination copy and switch" retry action.
 func (h *Home) switchSessionHarnessWithOptions(sessionID, harness, account string, archiveDestination bool) tea.Cmd {
+	return h.switchSessionHarnessWithRecovery(sessionID, harness, account, archiveDestination, "")
+}
+
+func (h *Home) switchSessionHarnessWithRecovery(sessionID, harness, account string, archiveDestination bool, recoveryOperationID string) tea.Cmd {
 	// Capture immutable source identity and claim an operation generation before
 	// releasing the registry lock. A reload or newer operation may replace the
 	// pointer while the filesystem/lifecycle work is in flight.
@@ -17772,7 +17792,7 @@ func (h *Home) switchSessionHarnessWithOptions(sessionID, harness, account strin
 	if captured == nil {
 		h.instancesMu.Unlock()
 		return func() tea.Msg {
-			return accountSwitchedMsg{sessionID: sessionID, account: account, targetHarness: harness, err: session.RecordSwitchFailure(&session.Instance{ID: sessionID}, session.SwitchPreviewTarget{Harness: harness, Account: account}, "tui", "resolve_session", fmt.Errorf("session no longer exists"))}
+			return accountSwitchedMsg{sessionID: sessionID, account: account, targetHarness: harness, recoveryOperationID: recoveryOperationID, err: session.RecordSwitchFailure(&session.Instance{ID: sessionID}, session.SwitchPreviewTarget{Harness: harness, Account: account}, "tui", "resolve_session", fmt.Errorf("session no longer exists"))}
 		}
 	}
 	h.switchGenerations[sessionID]++
@@ -17791,11 +17811,11 @@ func (h *Home) switchSessionHarnessWithOptions(sessionID, harness, account strin
 		valid := inst != nil && modalIdentity.Matches(inst) && h.switchGenerations[sessionID] == generation
 		h.instancesMu.RUnlock()
 		if !valid {
-			return accountSwitchedMsg{sessionID: sessionID, generation: generation, sourceTool: sourceTool, sourceAccount: sourceAccount, sourceProject: sourceProject, sourceTitle: sourceTitle, sourceGroup: sourceGroup, sourceCommand: sourceCommand, sourceStatus: sourceStatus, sourceClaudeID: sourceClaudeID, sourceCodexID: sourceCodexID, sourceCWD: sourceCWD, targetHarness: harness, account: account, err: session.RecordSwitchFailure(captured, session.SwitchPreviewTarget{Harness: harness, Account: account}, "tui", "validate_source", fmt.Errorf("session changed while switch was pending"))}
+			return accountSwitchedMsg{sessionID: sessionID, generation: generation, sourceTool: sourceTool, sourceAccount: sourceAccount, sourceProject: sourceProject, sourceTitle: sourceTitle, sourceGroup: sourceGroup, sourceCommand: sourceCommand, sourceStatus: sourceStatus, sourceClaudeID: sourceClaudeID, sourceCodexID: sourceCodexID, sourceCWD: sourceCWD, targetHarness: harness, account: account, recoveryOperationID: recoveryOperationID, err: session.RecordSwitchFailure(captured, session.SwitchPreviewTarget{Harness: harness, Account: account}, "tui", "validate_source", fmt.Errorf("session changed while switch was pending"))}
 		}
 
 		cfg, cfgErr := session.LoadUserConfig()
-		baseMsg := accountSwitchedMsg{sessionID: sessionID, generation: generation, sourceTool: sourceTool, sourceAccount: sourceAccount, sourceProject: sourceProject, sourceTitle: sourceTitle, sourceGroup: sourceGroup, sourceCommand: sourceCommand, sourceStatus: sourceStatus, sourceClaudeID: sourceClaudeID, sourceCodexID: sourceCodexID, sourceCWD: sourceCWD, targetHarness: harness, account: account}
+		baseMsg := accountSwitchedMsg{sessionID: sessionID, generation: generation, sourceTool: sourceTool, sourceAccount: sourceAccount, sourceProject: sourceProject, sourceTitle: sourceTitle, sourceGroup: sourceGroup, sourceCommand: sourceCommand, sourceStatus: sourceStatus, sourceClaudeID: sourceClaudeID, sourceCodexID: sourceCodexID, sourceCWD: sourceCWD, targetHarness: harness, account: account, recoveryOperationID: recoveryOperationID}
 		if cfgErr != nil {
 			baseMsg.err = session.RecordSwitchFailure(inst, session.SwitchPreviewTarget{Harness: harness, Account: account}, "tui", "load_config", cfgErr)
 			return baseMsg

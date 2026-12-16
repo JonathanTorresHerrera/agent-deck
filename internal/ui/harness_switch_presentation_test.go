@@ -387,6 +387,34 @@ func TestAccountSwitchDivergentDestinationOffersArchiveAction(t *testing.T) {
 	}
 }
 
+func TestAccountSwitchDivergentDestinationKeepsNativeReceipt(t *testing.T) {
+	h := NewHome()
+	source := session.NewInstanceWithTool("source", t.TempDir(), "claude")
+	source.Account = "personal"
+	h.instanceByID[source.ID] = source
+	h.switchGenerations[source.ID] = 1
+	native := switchIndicatorFixture(source.ID, source.Title, "work")
+	native.OperationID = "native-operation"
+	native.AttemptID = "native-attempt"
+	native.Status, native.Steps[0].Status = "failed", "failed"
+	native.Reason = "destination divergent"
+	h.Update(accountSwitchedMsg{
+		sessionID: source.ID, generation: 1,
+		sourceTool: source.Tool, sourceAccount: source.Account, sourceProject: source.ProjectPath,
+		sourceTitle: source.Title, sourceGroup: source.GroupPath, sourceCommand: source.Command,
+		sourceClaudeID: source.ClaudeSessionID, sourceCodexID: source.CodexSessionID, sourceCWD: source.EffectiveWorkingDir(),
+		targetHarness: "claude", account: "work", nativeProgress: native,
+		destinationDivergent: true, err: session.ErrSwitchDestinationDivergent,
+	})
+	shown := switchPresentationFor(t, h, source.ID)
+	if shown.OperationID != native.OperationID || len(shown.Steps) != len(native.Steps) || shown.ProgressPath != native.ProgressPath {
+		t.Fatalf("native divergent receipt was replaced by a synthetic summary: %#v", shown)
+	}
+	if _, ok := h.switchRecovery[native.OperationID]; !ok || len(h.switchProgressOps) != 1 {
+		t.Fatal("native divergent failure lost recovery or created duplicate indicators")
+	}
+}
+
 func TestSwitchProgressSurvivesRestartAndPresentsTerminalReceipt(t *testing.T) {
 	h := NewHome()
 	h.width = 120

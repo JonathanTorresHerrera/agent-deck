@@ -124,7 +124,7 @@ func TestSwitchReceiptFromBeforeRestartIsNotAnnouncedOnFocus(t *testing.T) {
 			// A running receipt used to reopen its box on every tick.
 			for tick := 1; tick <= 3; tick++ {
 				h.pollHarnessSwitchProgress()
-				if h.confirmDialog.IsVisible() {
+				if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 					t.Fatalf("tick %d after a restart: focusing the session announced %q for a %s switch that ended before the TUI started:\n%s",
 						tick, h.confirmDialog.noticeTitle, status, h.confirmDialog.noticeBody)
 				}
@@ -147,7 +147,7 @@ func TestSwitchReceiptFromBeforeRestartIsNotAnnouncedWhenTheSessionRestarts(t *t
 	h := newHomeFocusedOn(t, []*session.Instance{restarted, selected}, selected)
 	h.resumingSessions[restarted.ID] = time.Now()
 	h.pollHarnessSwitchProgress()
-	if h.confirmDialog.IsVisible() {
+	if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 		t.Fatalf("restarting a session after a deck restart announced %q for its earlier switch:\n%s",
 			h.confirmDialog.noticeTitle, h.confirmDialog.noticeBody)
 	}
@@ -191,7 +191,7 @@ func TestFinishedSwitchIsNotAnnouncedAgainAfterARestart(t *testing.T) {
 	h = newHomeFocusedOn(t, []*session.Instance{inst}, inst)
 	for tick := 1; tick <= 3; tick++ {
 		h.pollHarnessSwitchProgress()
-		if h.confirmDialog.IsVisible() {
+		if h.confirmDialog.IsVisible() || h.switchStripHeight() != 0 {
 			t.Fatalf("tick %d after Ctrl+T: the finished switch was announced again as %q", tick, h.confirmDialog.noticeTitle)
 		}
 	}
@@ -207,6 +207,10 @@ func TestSwitchAfterARestartIsStillAnnounced(t *testing.T) {
 	waitPastReceipt(t, inst)
 
 	h := newHomeFocusedOn(t, []*session.Instance{inst}, inst)
+	h.pollHarnessSwitchProgress()
+	if h.switchStripHeight() != 0 {
+		t.Fatal("historical failure appeared before the new switch")
+	}
 	for _, step := range []struct{ status string }{
 		{"running"},
 		{"pending"},

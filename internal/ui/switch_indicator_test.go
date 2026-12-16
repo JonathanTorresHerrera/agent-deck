@@ -153,8 +153,20 @@ func TestSwitchIndicatorTerminalCapture(t *testing.T) {
 	if !strings.Contains(lines[2], "Demo session → target-account") {
 		t.Fatalf("strip is not below filters: %q", lines[2])
 	}
-	if got := h.mouseYToItemIndex(h.getListContentStartY()); got != 0 {
-		t.Fatalf("first list row maps to item %d, want 0", got)
+	sessionRow := -1
+	for y, line := range lines {
+		if strings.Contains(line, "Demo session @claude-b") {
+			sessionRow = y
+			break
+		}
+	}
+	if sessionRow < 0 {
+		t.Fatal("rendered session row was not found")
+	}
+	h.cursor, h.lastClickIndex = 0, -1
+	h.handleMouse(tea.MouseMsg{X: 5, Y: sessionRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if selected := h.getSelectedSession(); selected == nil || selected.ID != inst.ID {
+		t.Fatalf("click on rendered row %d selected %#v", sessionRow, selected)
 	}
 	h.openSwitchDetails()
 	t.Logf("AFTER requested details:\n%s", ansi.Strip(h.View()))
@@ -162,6 +174,156 @@ func TestSwitchIndicatorTerminalCapture(t *testing.T) {
 	t.Logf("AFTER details closed:\n%s", strings.Join(strings.Split(ansi.Strip(h.View()), "\n")[:4], "\n"))
 	if h.confirmDialog.IsVisible() {
 		t.Fatal("details did not close")
+	}
+}
+
+func TestSwitchIndicatorSupersededOperation(t *testing.T) {
+	h := &Home{width: 120, confirmDialog: NewConfirmDialog()}
+	first := switchIndicatorFixture("one", "First", "target")
+	first.Steps[0].Status = "running"
+	other := switchIndicatorFixture("two", "Other", "target")
+	other.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(first)
+	h.presentHarnessSwitchProgress(other)
+	next := switchIndicatorFixture("one", "First", "new-target")
+	next.OperationID = "op-one-next"
+	next.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(next)
+	if h.switchProgressOps[first.OperationID] != nil || h.switchProgressOps[next.OperationID] == nil || h.switchProgressOps[other.OperationID] == nil {
+		t.Fatalf("superseded operation was not reconciled: %#v", h.switchProgressOps)
+	}
+	other.Status = "failed"
+	other.Steps[0].Status = "failed"
+	other.Sequence++
+	other.UpdatedAt = time.Now()
+	h.presentHarnessSwitchProgress(other)
+	later := switchIndicatorFixture("two", "Other", "another-target")
+	later.OperationID = "op-two-next"
+	later.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(later)
+	if h.switchProgressOps[other.OperationID] == nil || h.switchProgressOps[later.OperationID] == nil {
+		t.Fatal("new operation erased an unacknowledged failure")
+	}
+}
+
+func TestSwitchIndicatorAcknowledgesOnlyOneAttempt(t *testing.T) {
+	h := &Home{width: 120, confirmDialog: NewConfirmDialog()}
+	p := switchIndicatorFixture("one", "First", "target")
+	p.Status, p.AttemptID, p.Steps[0].Status = "failed", "attempt-one", "failed"
+	h.presentHarnessSwitchProgress(p)
+	h.openSwitchDetails()
+	h.closeSwitchDetails()
+	h.confirmDialog.Hide()
+	p.Sequence++
+	p.UpdatedAt = time.Now()
+	h.presentHarnessSwitchProgress(p)
+	if h.switchProgressOps[p.OperationID] != nil {
+		t.Fatal("acknowledged attempt reappeared")
+	}
+	p.AttemptID = "attempt-two"
+	p.Sequence++
+	p.UpdatedAt = time.Now()
+	h.presentHarnessSwitchProgress(p)
+	if h.switchProgressOps[p.OperationID] == nil {
+		t.Fatal("a new failed attempt with the same operation ID was hidden")
+	}
+}
+
+func TestSwitchIndicatorLegacyAcknowledgementWaitsForNewRun(t *testing.T) {
+	h := &Home{width: 120, confirmDialog: NewConfirmDialog()}
+	p := switchIndicatorFixture("one", "First", "target")
+	p.Status, p.Steps[0].Status = "failed", "failed"
+	h.presentHarnessSwitchProgress(p)
+	h.openSwitchDetails()
+	h.closeSwitchDetails()
+	h.confirmDialog.Hide()
+	acknowledgedAt := p.UpdatedAt
+	p.Sequence++
+	p.UpdatedAt = acknowledgedAt.Add(time.Second)
+	h.presentHarnessSwitchProgress(p)
+	if h.switchProgressOps[p.OperationID] != nil {
+		t.Fatal("acknowledged legacy failure reappeared after a receipt update")
+	}
+	p.Status, p.Steps[0].Status = "running", "running"
+	p.Sequence++
+	h.presentHarnessSwitchProgress(p)
+	p.Status, p.Steps[0].Status = "failed", "failed"
+	p.Sequence++
+	h.presentHarnessSwitchProgress(p)
+	if h.switchProgressOps[p.OperationID] == nil {
+		t.Fatal("failure from a new legacy run was hidden")
+	}
+}
+
+func TestSwitchIndicatorSelectsConcurrentRecoveries(t *testing.T) {
+	h := NewHome()
+	h.width = 120
+	first := session.NewInstanceWithTool("First", t.TempDir(), "claude")
+	second := session.NewInstanceWithTool("Second", t.TempDir(), "claude")
+	h.instanceByID[first.ID], h.instanceByID[second.ID] = first, second
+	for _, inst := range []*session.Instance{first, second} {
+		p := switchIndicatorFixture(inst.ID, inst.Title, "target")
+		p.Status, p.Steps[0].Status = "failed", "failed"
+		h.presentHarnessSwitchProgress(p)
+		h.switchRecovery[p.OperationID] = switchRecoveryRequest{sessionID: inst.ID, harness: "claude", account: "target", reason: "divergent destination"}
+	}
+	h.openSwitchDetails()
+	if got := strings.Count(h.confirmDialog.noticeBody, "Recovery:"); got != 2 {
+		t.Fatalf("details show %d recovery actions, want 2", got)
+	}
+	firstChoice := h.selectedSwitchRecoveryID()
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyTab})
+	secondChoice := h.selectedSwitchRecoveryID()
+	if secondChoice == firstChoice {
+		t.Fatal("Tab did not select the other recovery")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if h.confirmDialog.GetConfirmType() != ConfirmArchiveDestinationSwitch || h.confirmDialog.GetTargetID() != h.switchRecovery[secondChoice].sessionID {
+		t.Fatal("archive confirmation did not target the selected failed operation")
+	}
+	h.handleConfirmDialogKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if len(h.switchRecovery) != 2 || h.switchRecoveryConfirmID != "" {
+		t.Fatal("cancelling archive confirmation discarded a recovery request")
+	}
+}
+
+func TestSwitchIndicatorRetryCompletionRetiresRecovery(t *testing.T) {
+	h := NewHome()
+	source := session.NewInstanceWithTool("Source", t.TempDir(), "claude")
+	h.instanceByID[source.ID] = source
+	h.switchGenerations[source.ID] = 1
+	p := switchIndicatorFixture(source.ID, source.Title, "target")
+	p.Status, p.Steps[0].Status = "failed", "failed"
+	h.presentHarnessSwitchProgress(p)
+	h.switchRecovery[p.OperationID] = switchRecoveryRequest{sessionID: source.ID, harness: "claude", account: "target", reason: "divergent destination"}
+	h.Update(accountSwitchedMsg{
+		sessionID: source.ID, generation: 1,
+		sourceTool: source.Tool, sourceAccount: source.Account, sourceProject: source.ProjectPath,
+		sourceTitle: source.Title, sourceGroup: source.GroupPath, sourceCommand: source.Command,
+		sourceClaudeID: source.ClaudeSessionID, sourceCodexID: source.CodexSessionID, sourceCWD: source.EffectiveWorkingDir(),
+		targetHarness: "claude", account: "target", recoveryOperationID: p.OperationID,
+		pending: true, summary: "verification pending",
+	})
+	if _, ok := h.switchRecovery[p.OperationID]; ok || h.switchProgressOps[p.OperationID] != nil {
+		t.Fatal("settled retry retained the old recovery request or failure")
+	}
+}
+
+func TestSwitchIndicatorKeepsSelectedRowVisibleWhenStripAppears(t *testing.T) {
+	isolateSwitchReceipts(t)
+	sessions := make([]*session.Instance, 20)
+	for i := range sessions {
+		sessions[i] = newSwitchedSession("Session " + string(rune('A'+i)))
+	}
+	h := newHomeFocusedOn(t, sessions, sessions[len(sessions)-1])
+	h.height = 12
+	h.syncViewport()
+	before := h.viewOffset
+	p := switchIndicatorFixture(sessions[len(sessions)-1].ID, "Last session", "target")
+	p.Steps[0].Status = "running"
+	h.presentHarnessSwitchProgress(p)
+	if h.viewOffset <= before {
+		t.Fatalf("strip reduced the list height without moving the viewport: before=%d after=%d", before, h.viewOffset)
 	}
 }
 

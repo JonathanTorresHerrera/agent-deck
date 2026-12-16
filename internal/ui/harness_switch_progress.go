@@ -29,21 +29,42 @@ type switchRecoveryRequest struct {
 	reason    string
 }
 
+type switchFailurePresentation struct {
+	operationID string
+	shownAt     time.Time
+}
+
+func switchProgressAttemptKey(p *session.HarnessSwitchProgress) string {
+	if p.AttemptID != "" {
+		return p.OperationID + ":" + p.AttemptID
+	}
+	return p.OperationID + ":legacy"
+}
+
 // Receipts update operation state without opening or focusing a dialog.
 func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 	if p == nil || p.OperationID == "" {
 		return
 	}
-	if h.switchAcknowledged[p.OperationID] && p.Status == "failed" {
+	attemptKey := switchProgressAttemptKey(p)
+	if acknowledgedAt, ok := h.switchAcknowledged[attemptKey]; ok && p.AttemptID == "" && p.Status == "running" && p.UpdatedAt.After(acknowledgedAt) {
+		delete(h.switchAcknowledged, attemptKey)
+	}
+	if _, acknowledged := h.switchAcknowledged[attemptKey]; acknowledged && p.Status == "failed" {
 		return
 	}
-	if h.switchFailureShown[p.InstanceID] == p.OperationID && p.Status != "failed" {
-		return
+	if shown, ok := h.switchFailureShown[p.InstanceID]; ok {
+		if shown.operationID == p.OperationID && p.Status != "failed" && !p.UpdatedAt.After(shown.shownAt) {
+			return
+		}
+		if p.OperationID != shown.operationID || p.UpdatedAt.After(shown.shownAt) {
+			delete(h.switchFailureShown, p.InstanceID)
+		}
 	}
 	if h.switchProgressSeen == nil {
 		h.switchProgressSeen = make(map[string]string)
 	}
-	key := fmt.Sprintf("%s:%d:%s", p.OperationID, p.Sequence, p.UpdatedAt.Format(time.RFC3339Nano))
+	key := fmt.Sprintf("%s:%s:%d:%s", p.OperationID, p.AttemptID, p.Sequence, p.UpdatedAt.Format(time.RFC3339Nano))
 	if h.switchProgressSeen[p.InstanceID] == key {
 		return
 	}
@@ -51,10 +72,19 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 	if h.switchProgressOps == nil {
 		h.switchProgressOps = make(map[string]*session.HarnessSwitchProgress)
 	}
+	hadStrip := h.switchStripHeight()
+	for id, old := range h.switchProgressOps {
+		if id != p.OperationID && old.InstanceID == p.InstanceID && (old.Status == "running" || old.Status == "pending") {
+			delete(h.switchProgressOps, id)
+		}
+	}
 	copy := *p
 	copy.Steps = append([]session.HarnessSwitchStep(nil), p.Steps...)
 	copy.Warnings = append([]string(nil), p.Warnings...)
 	h.switchProgressOps[p.OperationID] = &copy
+	if h.switchStripHeight() != hadStrip {
+		h.syncViewport()
+	}
 	if h.switchDetailsOpen && h.confirmDialog.IsVisible() && h.confirmDialog.noticeTitle == "Account switch details" {
 		h.confirmDialog.noticeBody = h.switchDetailsText()
 	}
@@ -105,10 +135,14 @@ func (h *Home) pollHarnessSwitchProgress() {
 }
 
 func (h *Home) expireSwitchSuccesses(now time.Time) {
+	hadStrip := h.switchStripHeight()
 	for id, p := range h.switchProgressOps {
 		if p.Status == "success" && !now.Before(p.UpdatedAt.Add(switchSuccessVisibility)) {
 			delete(h.switchProgressOps, id)
 		}
+	}
+	if h.switchStripHeight() != hadStrip {
+		h.syncViewport()
 	}
 }
 
@@ -212,20 +246,68 @@ func (h *Home) switchStripHeight() int {
 
 func (h *Home) switchDetailsText() string {
 	parts := make([]string, 0, len(h.switchProgressOps))
+	recoveries := h.switchRecoveryIDs()
+	selected := h.selectedSwitchRecoveryID()
 	for _, p := range h.visibleSwitches() {
 		part := p.Text()
-		if _, ok := h.switchRecovery[p.OperationID]; ok && len(h.switchRecovery) == 1 {
-			part += "\nRecovery: archive the destination copy and retry (press r)"
+		if _, ok := h.switchRecovery[p.OperationID]; ok {
+			switch {
+			case len(recoveries) == 1:
+				part += "\nRecovery: archive the destination copy and retry (press r)"
+			case p.OperationID == selected:
+				part += "\nRecovery: selected; press r to archive and retry, Tab to select another"
+			default:
+				part += "\nRecovery: available; press Tab to select"
+			}
 		}
 		parts = append(parts, part)
 	}
 	return strings.Join(parts, "\n\n────────\n\n")
 }
 
+func (h *Home) switchRecoveryIDs() []string {
+	ids := make([]string, 0, len(h.switchRecovery))
+	for _, p := range h.visibleSwitches() {
+		if _, ok := h.switchRecovery[p.OperationID]; ok {
+			ids = append(ids, p.OperationID)
+		}
+	}
+	return ids
+}
+
+func (h *Home) selectedSwitchRecoveryID() string {
+	ids := h.switchRecoveryIDs()
+	for _, id := range ids {
+		if id == h.switchRecoverySelected {
+			return id
+		}
+	}
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
+}
+
+func (h *Home) advanceSwitchRecovery() {
+	ids := h.switchRecoveryIDs()
+	if len(ids) < 2 {
+		return
+	}
+	selected := h.selectedSwitchRecoveryID()
+	for i, id := range ids {
+		if id == selected {
+			h.switchRecoverySelected = ids[(i+1)%len(ids)]
+			h.confirmDialog.noticeBody = h.switchDetailsText()
+			return
+		}
+	}
+}
+
 func (h *Home) openSwitchDetails() {
 	if len(h.switchProgressOps) == 0 {
 		return
 	}
+	h.switchRecoverySelected = h.selectedSwitchRecoveryID()
 	h.switchDetailsOpen = true
 	h.confirmDialog.ShowSwitchNotice("Account switch details", h.switchDetailsText())
 }
@@ -234,38 +316,64 @@ func (h *Home) closeSwitchDetails() {
 	if !h.switchDetailsOpen {
 		return
 	}
+	hadStrip := h.switchStripHeight()
 	h.switchDetailsOpen = false
 	for id, p := range h.switchProgressOps {
 		if p.Status == "failed" {
 			if h.switchAcknowledged == nil {
-				h.switchAcknowledged = make(map[string]bool)
+				h.switchAcknowledged = make(map[string]time.Time)
 			}
-			h.switchAcknowledged[p.OperationID] = true
+			h.switchAcknowledged[switchProgressAttemptKey(p)] = p.UpdatedAt
 			delete(h.switchRecovery, p.OperationID)
 			delete(h.switchProgressOps, id)
 		}
 	}
+	h.switchRecoverySelected = ""
+	if h.switchStripHeight() != hadStrip {
+		h.syncViewport()
+	}
 }
 
 func (h *Home) openSwitchRecovery() tea.Cmd {
-	if len(h.switchRecovery) != 1 {
+	id := h.selectedSwitchRecoveryID()
+	request, ok := h.switchRecovery[id]
+	if !ok {
 		return nil
 	}
-	for _, request := range h.switchRecovery {
-		inst := h.getInstanceByID(request.sessionID)
-		if inst == nil {
-			h.confirmDialog.noticeBody += "\nThe source session is no longer available; review it before retrying."
-			return nil
-		}
-		h.switchDetailsOpen = false
-		h.confirmDialog.ShowArchiveDestinationSwitch(inst, request.harness, request.account, request.reason)
+	inst := h.getInstanceByID(request.sessionID)
+	if inst == nil {
+		h.confirmDialog.noticeBody += "\nThe source session is no longer available; review it before retrying."
+		return nil
 	}
+	h.switchDetailsOpen = false
+	h.switchRecoveryConfirmID = id
+	h.confirmDialog.ShowArchiveDestinationSwitch(inst, request.harness, request.account, request.reason)
 	return nil
+}
+
+func (h *Home) finishSwitchRecovery(id string) {
+	if id == "" {
+		return
+	}
+	hadStrip := h.switchStripHeight()
+	delete(h.switchRecovery, id)
+	if p := h.switchProgressOps[id]; p != nil && p.Status == "failed" {
+		delete(h.switchProgressOps, id)
+	}
+	if h.switchRecoverySelected == id {
+		h.switchRecoverySelected = ""
+	}
+	if h.switchStripHeight() != hadStrip {
+		h.syncViewport()
+	}
 }
 
 func switchSummaryOperationID(msg accountSwitchedMsg) string {
 	if msg.operationID != "" {
 		return msg.operationID
+	}
+	if msg.nativeProgress != nil && msg.nativeProgress.OperationID != "" {
+		return msg.nativeProgress.OperationID
 	}
 	return fmt.Sprintf("tui-%s-%d", msg.sessionID, msg.generation)
 }

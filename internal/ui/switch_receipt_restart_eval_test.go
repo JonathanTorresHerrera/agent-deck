@@ -25,7 +25,7 @@ func TestEval_SwitchIndicatorIsNotReplayedAfterRestart(t *testing.T) {
 	if !strings.Contains(frame, "deck-a") {
 		t.Fatalf("frame does not show the restored session row.\nFrame:\n%s", frame)
 	}
-	if strings.Contains(frame, "Account switch") {
+	if h.switchStripHeight() != 0 || strings.Contains(frame, "Alt+O details") {
 		t.Fatalf("after a restart the frame announces a switch that ended before it.\nFrame:\n%s", frame)
 	}
 
