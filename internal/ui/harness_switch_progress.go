@@ -87,16 +87,57 @@ func (h *Home) presentHarnessSwitchProgress(p *session.HarnessSwitchProgress) {
 		if id != p.OperationID && old.InstanceID == p.InstanceID && (old.Status == "running" || old.Status == "pending") {
 			delete(h.switchProgressOps, id)
 			delete(h.switchProgressHidden, id)
+			delete(h.switchOwnership, id)
 		}
 	}
 	copy := *p
 	copy.Steps = append([]session.HarnessSwitchStep(nil), p.Steps...)
 	copy.Warnings = append([]string(nil), p.Warnings...)
+	delete(h.switchOwnership, p.OperationID)
 	h.switchProgressOps[p.OperationID] = &copy
 	delete(h.switchProgressHidden, p.OperationID)
 	if h.switchStripHeight() != hadStrip {
 		h.syncViewport()
 	}
+	h.refreshSwitchDetails()
+}
+
+// Use existing previews only. A menu is evidence of a user decision, never
+// evidence that a migration failed or that the target is ready.
+func (h *Home) observeSwitchPreview(id, content string) {
+	receipt, ok := h.switchProgressSeen[id]
+	if !ok {
+		return
+	}
+	p := h.switchProgressOps[receipt.operationID]
+	if p == nil || p.InstanceID != id || (p.Status != "pending" && p.Status != "failed") {
+		return
+	}
+	inst := h.getInstanceByID(id)
+	if inst == nil || inst.Tool != "claude" {
+		return
+	}
+	open := session.ClaudeOwnershipDialog(content)
+	if h.switchOwnership[p.OperationID] == open {
+		return
+	}
+	before := h.switchStripHeight()
+	if open {
+		if h.switchOwnership == nil {
+			h.switchOwnership = make(map[string]bool)
+		}
+		h.switchOwnership[p.OperationID] = true
+		delete(h.switchProgressHidden, p.OperationID)
+	} else {
+		delete(h.switchOwnership, p.OperationID)
+	}
+	if before != h.switchStripHeight() {
+		h.syncViewport()
+	}
+	h.refreshSwitchDetails()
+}
+
+func (h *Home) refreshSwitchDetails() {
 	if h.switchDetailsOpen && h.confirmDialog.IsVisible() && h.confirmDialog.noticeTitle == "Account switch details" {
 		h.confirmDialog.noticeBody = h.switchDetailsText()
 		h.confirmDialog.noticeActions = len(h.switchRecoveryIDs()) > 0
@@ -153,7 +194,8 @@ func (h *Home) expireSwitchSuccesses(now time.Time) {
 		if p.Status == "success" && !now.Before(p.UpdatedAt.Add(switchSuccessVisibility)) {
 			delete(h.switchProgressOps, id)
 			delete(h.switchProgressHidden, id)
-		} else if p.Status == "pending" && !now.Before(p.UpdatedAt.Add(switchPendingVisibility)) {
+			delete(h.switchOwnership, id)
+		} else if p.Status == "pending" && !h.switchOwnership[id] && !now.Before(p.UpdatedAt.Add(switchPendingVisibility)) {
 			if h.switchProgressHidden == nil {
 				h.switchProgressHidden = make(map[string]bool)
 			}
@@ -266,6 +308,12 @@ func (h *Home) renderSwitchStrip() string {
 			message += "  ·  " + switchStripText(current.Title) + " → " + switchStripText(displayConfirmAccount(current.TargetAccount)) + ": " + switchStepLabel(current)
 		}
 	}
+	for _, p := range ops {
+		if h.switchOwnership[p.OperationID] {
+			message = "Claude needs account choice · " + switchStripText(p.Title) + " · " + message
+			break
+		}
+	}
 	hint := lipgloss.NewStyle().Foreground(ColorComment).Render("  Alt+O details")
 	// Keep the action visible when the name or current step is long.
 	budget := h.width - 2 - cellWidth(hint)
@@ -307,6 +355,10 @@ func (h *Home) switchDetailsText() string {
 			}
 		}
 		part := copy.Text()
+		if h.switchOwnership[p.OperationID] {
+			parts = append(parts, "Claude needs an account choice. Open this session and check Logged in as. Choose Copy to … and continue only if you intend to copy this conversation to that account. Otherwise use Change login or exit. Do not retry while the menu is open.\n"+part)
+			continue
+		}
 		if p.Status == "pending" {
 			part += "\nAction: the operation returned, but target readiness was not confirmed. Inspect the target session before another switch."
 		}
@@ -354,7 +406,7 @@ func (h *Home) canRetrySwitch(p *session.HarnessSwitchProgress) bool {
 }
 
 func (h *Home) switchRetryAvailable(p *session.HarnessSwitchProgress) bool {
-	if p.Status != "failed" {
+	if p.Status != "failed" || h.switchOwnership[p.OperationID] {
 		return false
 	}
 	if _, switching := h.resumingSessions[p.InstanceID]; switching {
@@ -408,6 +460,12 @@ func (h *Home) closeSwitchDetails() {
 	hadStrip := h.switchStripHeight()
 	h.switchDetailsOpen = false
 	for id, p := range h.switchProgressOps {
+		if p.Status == "pending" && h.switchOwnership[id] {
+			if h.switchProgressHidden == nil {
+				h.switchProgressHidden = make(map[string]bool)
+			}
+			h.switchProgressHidden[id] = true
+		}
 		if p.Status == "failed" {
 			if h.switchAcknowledged == nil {
 				h.switchAcknowledged = make(map[string]time.Time)
@@ -416,6 +474,7 @@ func (h *Home) closeSwitchDetails() {
 			delete(h.switchRecovery, p.OperationID)
 			delete(h.switchProgressOps, id)
 			delete(h.switchProgressHidden, id)
+			delete(h.switchOwnership, id)
 		}
 	}
 	h.switchRecoverySelected = ""
@@ -461,6 +520,7 @@ func (h *Home) finishSwitchRecovery(id string, result *session.HarnessSwitchProg
 	// A poll may already have installed the new attempt under this same ID.
 	if p := h.switchProgressOps[id]; p != nil && p.Status == "failed" && (result == nil || result.OperationID != id) {
 		delete(h.switchProgressHidden, id)
+		delete(h.switchOwnership, id)
 		delete(h.switchProgressOps, id)
 	}
 	if h.switchRecoverySelected == id {

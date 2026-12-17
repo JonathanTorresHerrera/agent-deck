@@ -533,3 +533,41 @@ func BenchmarkSwitchProgressPollUnchanged(b *testing.B) {
 		h.pollHarnessSwitchProgress()
 	}
 }
+
+func TestSwitchIndicatorClaudeOwnership(t *testing.T) {
+	const frame = "This session belongs to another account\nStarted as   another account\nLogged in as   owner@example.invalid\n> Exit Claude Code\n  Change login\n  Copy to owner@example.invalid and continue\nEnter to confirm · Esc to exit"
+	h := &Home{width: 160, confirmDialog: NewConfirmDialog(), instanceByID: map[string]*session.Instance{"sid": {Tool: "claude", Account: "old"}}}
+	p := switchIndicatorFixture("sid", "Task", "target")
+	p.Status = "pending"
+	h.presentHarnessSwitchProgress(p)
+	h.expireSwitchSuccesses(p.UpdatedAt.Add(time.Minute))
+	h.observeSwitchPreview("other", frame)
+	if h.switchStripHeight() != 0 {
+		t.Fatal("unrelated preview revived receipt")
+	}
+	h.observeSwitchPreview("sid", frame)
+	if h.switchDetailsOpen || !strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
+		t.Fatal("expected non-modal guidance")
+	}
+	h.openSwitchDetails()
+	if !strings.Contains(h.confirmDialog.noticeBody, "Change login") || strings.Contains(h.confirmDialog.noticeBody, "owner@example.invalid") {
+		t.Fatal("expected guidance without identity")
+	}
+	h.closeSwitchDetails()
+	h.confirmDialog.Hide()
+	h.observeSwitchPreview("sid", frame)
+	if h.switchStripHeight() != 0 {
+		t.Fatal("dismissal did not stick")
+	}
+	p.Status = "failed"
+	p.Sequence++
+	h.presentHarnessSwitchProgress(p)
+	h.observeSwitchPreview("sid", frame)
+	if h.canRetrySwitch(p) {
+		t.Fatal("offered retry during ownership decision")
+	}
+	h.observeSwitchPreview("sid", "normal prompt")
+	if !h.canRetrySwitch(p) || strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
+		t.Fatal("menu observation survived new preview")
+	}
+}

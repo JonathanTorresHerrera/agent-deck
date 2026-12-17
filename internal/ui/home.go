@@ -257,6 +257,7 @@ type Home struct {
 	switchProgressSeen      map[string]switchReceiptStamp
 	switchProgressOps       map[string]*session.HarnessSwitchProgress
 	switchProgressHidden    map[string]bool
+	switchOwnership         map[string]bool // operation ID -> Claude is awaiting an account choice
 	switchAcknowledged      map[string]time.Time
 	switchProgressFiles     map[string]switchProgressFileStamp
 	switchDetailsOpen       bool
@@ -9726,6 +9727,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.previewCache[msg.previewKey] = expandTabs(msg.content)
 		}
 		h.previewCacheMu.Unlock()
+		if msg.err == nil && len(h.switchProgressOps) > 0 {
+			h.observeSwitchPreview(msg.previewKey, msg.content)
+		}
 		return h, nil
 
 	case processAccountFetchedMsg:
