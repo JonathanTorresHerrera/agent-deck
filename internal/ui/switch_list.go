@@ -18,7 +18,7 @@ func (h *Home) switchListRows() int {
 	if !h.switchListExpanded {
 		return 0
 	}
-	return min(len(h.switchProgressOps), 6, max(0, h.height/4))
+	return min(len(h.switchProgressOps), min(6, max(0, h.height/4)))
 }
 
 func (h *Home) toggleSwitchList() {
