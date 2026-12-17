@@ -535,7 +535,7 @@ func BenchmarkSwitchProgressPollUnchanged(b *testing.B) {
 }
 
 func TestSwitchIndicatorClaudeOwnership(t *testing.T) {
-	const frame = "This session belongs to another account\nStarted as   another account\nLogged in as   owner@example.invalid\n> Exit Claude Code\n  Change login\n  Copy to owner@example.invalid and continue\nEnter to confirm · Esc to exit"
+	const frame = "This session belongs to another account\nStarted as   another account\nLogged in as   example-user\n> Exit Claude Code\n  Change login\n  Copy to example-user and continue\nEnter to confirm · Esc to exit"
 	h := &Home{width: 160, confirmDialog: NewConfirmDialog(), instanceByID: map[string]*session.Instance{"sid": {Tool: "claude", Account: "old"}}}
 	p := switchIndicatorFixture("sid", "Task", "target")
 	p.Status = "pending"
@@ -550,7 +550,7 @@ func TestSwitchIndicatorClaudeOwnership(t *testing.T) {
 		t.Fatal("expected non-modal guidance")
 	}
 	h.openSwitchDetails()
-	if !strings.Contains(h.confirmDialog.noticeBody, "Change login") || strings.Contains(h.confirmDialog.noticeBody, "owner@example.invalid") {
+	if !strings.Contains(h.confirmDialog.noticeBody, "Change login") || strings.Contains(h.confirmDialog.noticeBody, "example-user") {
 		t.Fatal("expected guidance without identity")
 	}
 	h.closeSwitchDetails()
@@ -569,5 +569,70 @@ func TestSwitchIndicatorClaudeOwnership(t *testing.T) {
 	h.observeSwitchPreview("sid", "normal prompt")
 	if !h.canRetrySwitch(p) || strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
 		t.Fatal("menu observation survived new preview")
+	}
+}
+
+func TestSwitchListClickSelectsRenderedSession(t *testing.T) {
+	isolateSwitchReceipts(t)
+	a, b, c := newSwitchedSession("Running task"), newSwitchedSession("Failed task"), newSwitchedSession("Review task")
+	h := newHomeFocusedOn(t, []*session.Instance{a, b, c}, a)
+	for i, inst := range []*session.Instance{a, b, c} {
+		p := switchIndicatorFixture(inst.ID, inst.Title, "destination")
+		p.Status = []string{"running", "failed", "pending"}[i]
+		if i == 0 {
+			p.Steps[0].Status = "running"
+		}
+		if i == 1 {
+			p.FailedStep = "installing"
+		}
+		h.presentHarnessSwitchProgress(p)
+		if i == 2 {
+			h.switchOwnership = map[string]bool{p.OperationID: true}
+		}
+	}
+	click := func(y int) {
+		h.handleMouse(tea.MouseMsg{X: 4, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	}
+	click(switchStripY)
+	lines := strings.Split(ansi.Strip(h.renderSwitchStrip()), "\n")
+	if len(lines) != 4 || h.switchStripHeight() != 4 {
+		t.Fatalf("bad list geometry: %q", lines)
+	}
+	for i, words := range [][]string{{"Action required", c.Title}, {"Failed", b.Title, "installing"}, {"In progress", a.Title, "Preflight"}} {
+		for _, word := range words {
+			if !strings.Contains(lines[i+1], word) {
+				t.Fatalf("missing %q in %q", word, lines[i+1])
+			}
+		}
+	}
+	if h.getSelectedSession() != a || h.switchDetailsOpen {
+		t.Fatal("opening list took focus")
+	}
+	click(switchStripY + 2)
+	if h.getSelectedSession() != b || h.switchListExpanded || h.switchDetailsOpen {
+		t.Fatal("click did not select failed session")
+	}
+}
+
+func TestSwitchListScrollAndResize(t *testing.T) {
+	h := &Home{width: 80, height: 16, confirmDialog: NewConfirmDialog()}
+	for i := 0; i < 12; i++ {
+		h.presentHarnessSwitchProgress(switchIndicatorFixture(fmt.Sprint(i), "Long task name", "destination"))
+	}
+	h.toggleSwitchList()
+	for i := 0; i < 20; i++ {
+		h.scrollSwitchList(tea.MouseMsg{Y: 3, Button: tea.MouseButtonWheelDown})
+	}
+	for _, height := range []int{16, 32, 12} {
+		h.height = height
+		lines := strings.Split(h.renderSwitchStrip(), "\n")
+		if len(lines) != h.switchStripHeight() || len(lines) > height/4+1 {
+			t.Fatalf("list overflow at %d: %q", height, lines)
+		}
+		for _, line := range lines {
+			if cellWidth(line) > h.width {
+				t.Fatalf("wide list row %q", line)
+			}
+		}
 	}
 }

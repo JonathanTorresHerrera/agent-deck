@@ -256,6 +256,9 @@ type Home struct {
 	instancesMu             sync.RWMutex                 // Protects instances slice for thread-safe background access
 	switchProgressSeen      map[string]switchReceiptStamp
 	switchProgressOps       map[string]*session.HarnessSwitchProgress
+	switchListExpanded      bool
+	switchListOffset        int
+	switchListHits          []string
 	switchProgressHidden    map[string]bool
 	switchOwnership         map[string]bool // operation ID -> Claude is awaiting an account choice
 	switchAcknowledged      map[string]time.Time
@@ -7637,6 +7640,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.endDividerDrag()
 				h.syncPointerShape()
 			}
+			if h.switchListExpanded && !h.hasModalVisible() && h.scrollSwitchList(msg) {
+				return h, nil
+			}
 			if h.switchDetailsOpen && h.confirmDialog.IsVisible() {
 				if msg.Button == tea.MouseButtonWheelUp {
 					h.confirmDialog.ScrollSwitchNotice("wheel-up")
@@ -11657,6 +11663,9 @@ func (h *Home) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return h, nil
 	}
 
+	if !h.draggingDivider && msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && msg.Y >= switchStripY && msg.Y < switchStripY+h.switchStripHeight() {
+		return h, h.clickSwitchList(msg.Y)
+	}
 	// Divider resize drag takes precedence over list selection (the separator
 	// columns sit at x >= sessionsPaneWidth, where list clicks are ignored).
 	consumed := h.handleDividerDrag(msg)
@@ -11869,6 +11878,9 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key {
+	case "alt+l":
+		h.toggleSwitchList()
+		return h, nil
 	case "alt+o":
 		h.openSwitchDetails()
 		return h, nil
@@ -18360,9 +18372,10 @@ func (h *Home) attachSession(inst *session.Instance) tea.Cmd {
 	h.isAttaching.Store(true) // Prevent View() output only during actual attach transition
 	res := &attachResult{}
 	return execHoldingInput(attachCmd{
-		session: tmuxSess,
-		opts:    h.attachOptions(tmuxSess),
-		result:  res,
+		beforeAttach: h.prepareSwitchChoice(inst, tmuxSess),
+		session:      tmuxSess,
+		opts:         h.attachOptions(tmuxSess),
+		result:       res,
 		// #1753: clear the flag inside Run(), i.e. BEFORE Bubble Tea restores the
 		// terminal and resumes the loop. The ExecCallback below runs on its own
 		// goroutine, so clearing it only there raced the first View() after resume:
@@ -18512,9 +18525,10 @@ type attachResult struct {
 
 // attachCmd implements tea.ExecCommand for custom PTY attach
 type attachCmd struct {
-	session *tmux.Session
-	opts    tmux.AttachOptions
-	result  *attachResult
+	beforeAttach func()
+	session      *tmux.Session
+	opts         tmux.AttachOptions
+	result       *attachResult
 	// onExit runs as Run returns, i.e. while Bubble Tea's event loop is still
 	// parked inside Program.exec and before it restores the terminal. It exists so
 	// the attach flag can be cleared without racing the first repaint (#1753); see
@@ -18530,6 +18544,9 @@ func (a attachCmd) Run() error {
 	}
 
 	ctx := context.Background()
+	if a.beforeAttach != nil {
+		a.beforeAttach()
+	}
 	intent, err := a.session.AttachWithOptions(ctx, a.opts)
 	if a.result != nil {
 		a.result.intent = intent
