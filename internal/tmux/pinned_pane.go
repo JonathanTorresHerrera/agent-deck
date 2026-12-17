@@ -205,3 +205,13 @@ func (p *PinnedPane) GetStatus() (string, error) {
 	}
 	return p.judge.judgeFrame(content), nil
 }
+
+// MoveOwnershipDown can only navigate the verified Claude pane, never a
+// session name whose selected window could have changed since capture.
+func (p *PinnedPane) MoveOwnershipDown() error {
+	if p.judge == nil || !strings.HasPrefix(p.target, "%") {
+		return ErrAgentPaneUnconfirmed
+	}
+	p.invalidateCache()
+	return runSendKeysBounded(p.tmuxCmd("send-keys", "-t", p.target, "Down"))
+}

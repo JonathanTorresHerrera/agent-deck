@@ -229,6 +229,9 @@ func waitSwitchIdle(pane switchExitPane, tool string, lookOnly bool) (exitDialog
 		if captureErr != nil {
 			return false, switchStopFailure(fmt.Errorf("cannot read switch source composer: %w", captureErr), false, false)
 		}
+		if tool == "claude" && ClaudeOwnershipDialog(raw) {
+			return false, switchStopFailure(errors.New("Claude account choice required (dialog_open): open the session and check the signed-in account before switching again"), false, false)
+		}
 		ready, reason := switchComposerReady(raw, tool)
 		if ready {
 			return false, nil
