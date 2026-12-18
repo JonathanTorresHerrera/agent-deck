@@ -9813,6 +9813,8 @@ func (i *Instance) getTerminalLastResponse() (*ResponseOutput, error) {
 	switch {
 	case i.Tool == "gemini":
 		return parseGeminiOutput(content)
+	case IsClaudeCompatible(i.Tool):
+		return parseClaudeTerminalResponse(content, i.Tool)
 	case IsCodexCompatible(i.Tool):
 		return parseCodexOutput(content)
 	default:
