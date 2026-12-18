@@ -83,6 +83,8 @@ type ConfirmDialog struct {
 	noticeCopyable bool
 	noticeScroll   int
 	noticeActions  bool
+	noticeReport   bool
+	switchReport   *switchReport
 
 	// focusedButton tracks which button has arrow-key focus.
 	// 0 = confirm (left), 1 = cancel (right).
@@ -445,6 +447,8 @@ func (c *ConfirmDialog) TargetAccount() string { return c.targetAccount }
 func (c *ConfirmDialog) ShowNotice(title, body string) {
 	c.visible = true
 	c.confirmType = ConfirmNotice
+	c.switchReport = nil
+	c.noticeReport = false
 	c.noticeTitle = title
 	c.noticeBody = body
 	c.noticeCopyable = false
@@ -557,6 +561,8 @@ func (c *ConfirmDialog) Hide() {
 	c.noticeCopyable = false
 	c.noticeScroll = 0
 	c.noticeActions = false
+	c.switchReport = nil
+	c.noticeReport = false
 	c.hookEvents = nil
 }
 
@@ -1035,6 +1041,26 @@ func (c *ConfirmDialog) renderSwitchNotice() string {
 	if bodyWidth < 35 {
 		hint = "↑/↓ · c copy · Esc"
 	}
+	button := "▸ OK"
+	if c.noticeReport {
+		hint = "↑/↓ scroll · a report to Aida · c copy · Esc close"
+		if c.noticeActions {
+			hint = "↑/↓ · Tab select · r retry · a report to Aida · c copy · Esc"
+		}
+		if bodyWidth < 55 {
+			hint = "a report · c copy · Esc"
+			if c.noticeActions {
+				hint = "Tab · r retry · a report · Esc"
+			}
+		}
+	}
+	if c.switchReport != nil {
+		button = "▸ Send to Aida"
+		hint = "Enter send · Tab next failure · Esc back"
+		if bodyWidth < 40 {
+			hint = "Enter send · Tab · Esc"
+		}
+	}
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		lipgloss.NewStyle().Bold(true).Foreground(ColorYellow).Render(c.noticeTitle),
 		"",
@@ -1042,7 +1068,7 @@ func (c *ConfirmDialog) renderSwitchNotice() string {
 		"",
 		lipgloss.NewStyle().Foreground(ColorTextDim).Render(position),
 		"",
-		lipgloss.NewStyle().Foreground(ColorBg).Background(ColorAccent).Bold(true).Padding(0, 2).Render("▸ OK"),
+		lipgloss.NewStyle().Foreground(ColorBg).Background(ColorAccent).Bold(true).Padding(0, 2).Render(button),
 		lipgloss.NewStyle().Foreground(ColorTextDim).Render(hint),
 	)
 	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(ColorYellow).Padding(1, 2).Width(bodyWidth + 4).Render(content)
