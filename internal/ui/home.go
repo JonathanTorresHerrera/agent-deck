@@ -13665,6 +13665,13 @@ func (h *Home) handleConfirmDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return h, nil
 			}
 		}
+		if h.switchDetailsOpen && h.confirmDialog.switchReport != nil {
+			return h, h.switchReportKey(msg.String())
+		}
+		if h.switchDetailsOpen && h.confirmDialog.noticeReport && msg.String() == "a" {
+			h.previewSwitchReport()
+			return h, nil
+		}
 		if h.switchDetailsOpen && msg.String() == "r" {
 			return h, h.openSwitchRecovery()
 		}

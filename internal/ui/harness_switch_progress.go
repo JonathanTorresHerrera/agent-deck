@@ -144,6 +144,7 @@ func (h *Home) refreshSwitchDetails() {
 	if h.switchDetailsOpen && h.confirmDialog.IsVisible() && h.confirmDialog.noticeTitle == "Account switch details" {
 		h.confirmDialog.noticeBody = h.switchDetailsText()
 		h.confirmDialog.noticeActions = len(h.switchRecoveryIDs()) > 0
+		h.confirmDialog.noticeReport = len(h.switchReports()) > 0
 	}
 }
 
@@ -482,6 +483,7 @@ func (h *Home) openSwitchDetails() {
 	h.switchDetailsOpen = true
 	h.confirmDialog.ShowSwitchNotice("Account switch details", h.switchDetailsText())
 	h.confirmDialog.noticeActions = len(h.switchRecoveryIDs()) > 0
+	h.confirmDialog.noticeReport = len(h.switchReports()) > 0
 }
 
 func (h *Home) closeSwitchDetails() {
