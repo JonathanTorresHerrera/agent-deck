@@ -12,10 +12,13 @@ func TestClaudeTerminalResponseExcludesTaskFooter(t *testing.T) {
 			t.Fatalf("%q: %+v, %v", prompt, got, err)
 		}
 	}
-	for _, body := range []string{"⏺ Older\n❯ New question", "⏺ Read(file)", "⏺ Read(file)\n  ⎿ result", "❯ Question\n  ⏺ pasted", "unmarked", "⏺ Older\n" + border + "\n❯ draft"} {
+	for _, body := range []string{"⏺ Older\n❯ New question", "⏺ Web Search(query)", "⏺ service - tool (MCP)(query)", "⏺ Read(file)", "⏺ Read(file)\n  ⎿ result", "❯ Question\n  ⏺ pasted", "unmarked", "⏺ Older\n" + border + "\n❯ draft"} {
 		if got, err := parseClaudeTerminalResponse(body+"\n"+border+"\n❯"+footer, "claude"); err == nil || got != nil {
 			t.Errorf("unexpected recovery for %q: %+v", body, got)
 		}
+	}
+	if got, err := parseClaudeTerminalResponse("⏺ Older\n"+border+"\nAllow this action?\n1. Yes"+footer, "claude"); err == nil || got != nil {
+		t.Errorf("returned menu: %+v", got)
 	}
 	if got, err := parseClaudeTerminalResponse("⏺ Older\n"+border+"\n❯ draft"+footer, "claude"); err == nil || got != nil {
 		t.Errorf("returned draft: %+v", got)

@@ -10,7 +10,7 @@ import (
 )
 
 // Tool calls share the assistant bullet, even before any result is drawn.
-var claudeTerminalToolCall = regexp.MustCompile(`^⏺ [[:alnum:]_.:-]+\(`)
+var claudeTerminalToolCall = regexp.MustCompile(`^⏺ (?:[[:alnum:]_.:-]+|Web Search|.+ \(MCP\))\(`)
 
 // parseClaudeTerminalResponse is only used after transcript lookup fails.
 // In a framed Claude composer everything below the input is status chrome.
@@ -22,9 +22,8 @@ func parseClaudeTerminalResponse(content, tool string) (*ResponseOutput, error) 
 		return parseGenericOutput(content, tool)
 	}
 	prompt := strings.TrimSpace(lines[top+1])
-	if !strings.HasPrefix(prompt, "❯") && !strings.HasPrefix(prompt, ">") {
-		return parseGenericOutput(content, tool)
-	}
+	// A permission menu or other replacement input inside the frame is
+	// not an assistant response. Never fall through to the task footer.
 	missing := fmt.Errorf("no marked Claude response above composer")
 	if prompt != "❯" && prompt != ">" {
 		return nil, missing
