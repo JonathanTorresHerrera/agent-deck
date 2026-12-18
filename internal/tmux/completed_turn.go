@@ -85,9 +85,9 @@ func forEachCurrentTurnLine(content string, n int, fn func(line string) bool) bo
 // ("it said Worked for 2s") cannot match.
 var claudeCompletedTurnRe = regexp.MustCompile(`^[✳✽✶✻✢]\s*\S+ for (\d+[hms](?:\s\d+[hms])*)\b`)
 
-// isClaudeCompletedTurnLine reports whether the (trimmed, ANSI-stripped) line
+// IsClaudeCompletedTurnLine reports whether the (trimmed, ANSI-stripped) line
 // is a non-zero-duration turn summary.
-func isClaudeCompletedTurnLine(line string) bool {
+func IsClaudeCompletedTurnLine(line string) bool {
 	m := claudeCompletedTurnRe.FindStringSubmatch(line)
 	if m == nil {
 		return false
@@ -99,7 +99,7 @@ func isClaudeCompletedTurnLine(line string) bool {
 // turn summary line.
 func hasClaudeCompletedTurn(content string) bool {
 	for _, line := range lastNLines(content, 15) {
-		if isClaudeCompletedTurnLine(strings.TrimSpace(StripANSI(line))) {
+		if IsClaudeCompletedTurnLine(strings.TrimSpace(StripANSI(line))) {
 			return true
 		}
 	}
