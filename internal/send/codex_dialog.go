@@ -63,6 +63,16 @@ var codexMenuFooters = []string{
 // submit" is the last hint that fits on its row. Codex then leaves out the "|".
 var codexSubmitHintRE = regexp.MustCompile(`enter to submit \S+(?: / \S+)? (?:to cancel|to decline|change field)`)
 
+// codexKeyHintRE matches the last row of a Codex screen that takes the keys
+// itself: the hooks screen, where "t" trusts a hook, a list where Enter picks
+// the highlighted entry, a settings popup. The input box has other hints there.
+var codexKeyHintRE = regexp.MustCompile(`^\s*(?:t trust(?: all)? ·|space(?:/\S+)? toggle ·|managed \(always on\) ·|enter details ·|enter submit\s|\? help ·)|(?:^\s*|· )esc (?:back|close|cancel|clear)(?:\s|$)`)
+
+// codexComposerHints are last rows that name such a key too, while the input box
+// still holds the text: the file list under an "@", and a message that Codex
+// submits itself once it has started.
+var codexComposerHints = []string{" insert ·", "waiting for startup"}
+
 func codexTailLines(content string, n int) []string {
 	lines := strings.Split(content, "\n")
 	var tail []string
@@ -119,6 +129,16 @@ func DetectCodexDialog(content string) (CodexDialog, bool) {
 	}
 	if hint := codexSubmitHintRE.FindString(joined); hint != "" {
 		return CodexDialog{Kind: CodexDialogMenu, Line: hint}, true
+	}
+	if len(tail) > 0 {
+		last := strings.ToLower(tail[len(tail)-1])
+		ownKeys := codexKeyHintRE.MatchString(last)
+		for _, hint := range codexComposerHints {
+			ownKeys = ownKeys && !strings.Contains(last, hint)
+		}
+		if ownKeys {
+			return CodexDialog{Kind: CodexDialogMenu, Line: strings.TrimSpace(last)}, true
+		}
 	}
 	return CodexDialog{}, false
 }
