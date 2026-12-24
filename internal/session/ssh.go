@@ -184,6 +184,10 @@ type SSHRunner struct {
 	// runFn lets tests stub out command execution. nil = real SSH.
 	runFn func(ctx context.Context, args ...string) ([]byte, error)
 
+	// runStdinFn lets tests stub runWithStdin and see the stdin it sends.
+	// nil = runFn when that is set (argv-only stubs), else real SSH.
+	runStdinFn func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
+
 	// fetchSessionsFn lets tests stub FetchSessions's stdout+stderr directly
 	// (needed because ListStats travels on stderr, which runFn does not
 	// carry). nil = real SSH via run(), reading lastStderr.
@@ -1713,6 +1717,34 @@ func (r *SSHRunner) remoteExec(ctx context.Context, remoteCmd string, stdin []by
 		return nil, fmt.Errorf("remote command failed: %w: %s", err, stderr.String())
 	}
 	return stdout.Bytes(), nil
+}
+
+// runWithStdin runs one remote agent-deck command with stdin attached, under
+// the same command timeout as Run. The persistent channel carries argv only,
+// so it takes a plain exec over the shared ControlMaster (remoteExec).
+//
+// Fork port: upstream (#2477) threads stdin through runExec so a read-only
+// verb refused by a saturated ControlMaster is retried; its only caller here
+// (session image-upload) is not read-only and would not be retried anyway.
+func (r *SSHRunner) runWithStdin(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	return r.runWithStdinFor(ctx, r.commandTimeout, stdin, args...)
+}
+
+// runWithStdinFor is runWithStdin under its own deadline (an image upload
+// gets longer than the command timeout); 0 means the 30 s default.
+func (r *SSHRunner) runWithStdinFor(ctx context.Context, timeout time.Duration, stdin []byte, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if r.runStdinFn != nil {
+		return r.runStdinFn(timeoutCtx, stdin, args...)
+	}
+	if r.runFn != nil {
+		return r.runFn(timeoutCtx, args...)
+	}
+	return r.remoteExec(timeoutCtx, r.buildRemoteCommand(args...), stdin)
 }
 
 // remoteVersionRe matches the first semver-looking token (with optional
