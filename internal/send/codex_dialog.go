@@ -111,6 +111,28 @@ func DetectCodexDialog(content string) (CodexDialog, bool) {
 	return CodexDialog{}, false
 }
 
+// CodexDialogOverMessage reports a Codex modal on a pane that message was just
+// typed into, before Enter. content has its ANSI stripped.
+//
+// DetectCodexDialog can't be asked directly there. The input box now holds the
+// message, and a numbered list ("› 1. fix it", "  2. test it") or a quoted
+// trust question reads as a modal, which would leave a good message unsent. So
+// the rows that are part of the message are masked first. They are compared
+// without whitespace, because the input box wraps and indents them. A masked
+// row still counts as a row, so the detector looks no further up the screen
+// than it did before the text was typed.
+func CodexDialogOverMessage(content, message string) (CodexDialog, bool) {
+	typed := strings.Join(strings.Fields(message), "")
+	rows := strings.Split(content, "\n")
+	for i, row := range rows {
+		own := strings.Join(strings.Fields(strings.TrimPrefix(row, codexPromptGlyph)), "")
+		if own != "" && strings.Contains(typed, own) {
+			rows[i] = "(message)"
+		}
+	}
+	return DetectCodexDialog(strings.Join(rows, "\n"))
+}
+
 // IsCodexUpdatePrompt reports the startup update prompt only when every part
 // of it is on screen: the "Update available · A → B" header, an option list
 // that offers a skip, and Codex's own "esc skip" hint. Only then is Escape a

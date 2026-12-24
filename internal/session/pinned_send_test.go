@@ -421,3 +421,47 @@ func TestPinForSend_LeavesOtherToolsAlone(t *testing.T) {
 		t.Errorf("asked tmux for the pane %d times, want none:\n%s", got, calls())
 	}
 }
+
+// A Codex send reads and types in the pane that was active when it began, even
+// if a person opens another window before it is done.
+func TestPinActivePane_KeepsTheWholeSendOnOnePane(t *testing.T) {
+	inst, keys := startKeyLogPane(t, "codex", "codex pane")
+	pane, err := inst.tmuxSession.PinActivePane()
+	if err != nil {
+		t.Fatalf("PinActivePane: %v", err)
+	}
+	other := openKeyLogWindow(t, inst.tmuxSession.Name, "other pane")
+
+	var checked string
+	err = pane.SendKeysAndEnterChecked("text", pane.CapturePaneFresh, func(screen string, captureErr error) (bool, error) {
+		checked = screen
+		return true, captureErr
+	})
+	if err != nil {
+		t.Fatalf("SendKeysAndEnterChecked: %v", err)
+	}
+	if !strings.Contains(checked, "codex pane") || strings.Contains(checked, "other pane") {
+		t.Errorf("the check before Enter read another pane:\n%s", checked)
+	}
+	if _, err := pane.GetStatus(); err != nil {
+		t.Errorf("GetStatus: %v", err)
+	}
+	if again, err := pane.PinActivePane(); err != nil || again != pane {
+		t.Errorf("a pinned send was pinned again (err %v)", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := other(); got != "" {
+		t.Errorf("the other window was sent %q", got)
+	}
+	if got := keys(); got != "text\r" {
+		t.Errorf("its own pane was sent %q, want %q", got, "text\r")
+	}
+}
+
+func TestPinActivePane_RefusesWhenTmuxNamesNoPane(t *testing.T) {
+	inst, _ := startKeyLogPane(t, "codex", "codex pane")
+	tmuxPrintsNothingFor(t, "#{pane_id}")
+	if pane, err := inst.tmuxSession.PinActivePane(); err == nil {
+		t.Fatalf("pinned to %+v with no pane named", pane)
+	}
+}
