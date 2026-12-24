@@ -97,6 +97,20 @@ type RemoteAttach struct {
 	// MoshServer is the remote's mosh_server command; empty uses mosh's
 	// default.
 	MoshServer string
+
+	// LocalCLI is this machine's agent-deck binary. With RemoteName set, the
+	// window runs `<LocalCLI> [-p LocalProfile] remote attach <RemoteName>
+	// <session>` instead of a raw ssh line, so the attach is the same as
+	// Enter in the TUI: Ctrl+V carries a clipboard image across (ASK-201),
+	// Ctrl+Q detaches, mosh falls back to ssh. Empty keeps the ssh line.
+	LocalCLI string
+
+	// LocalProfile is the profile the TUI runs under; empty or "default"
+	// adds no -p.
+	LocalProfile string
+
+	// RemoteName is the remote's name in this machine's config.
+	RemoteName string
 }
 
 // UsesMosh reports whether the attach runs over mosh rather than ssh.
@@ -194,6 +208,14 @@ func buildRemoteAttachCommand(remoteName string, r *RemoteAttach) string {
 	host := strings.TrimSpace(r.Host)
 	if host == "" {
 		return ""
+	}
+	if cli, remote := strings.TrimSpace(r.LocalCLI), strings.TrimSpace(r.RemoteName); cli != "" && remote != "" {
+		parts := []string{shellQuote(cli)}
+		if p := strings.TrimSpace(r.LocalProfile); p != "" && p != "default" {
+			parts = append(parts, "-p", shellQuote(p))
+		}
+		parts = append(parts, "remote", "attach", shellQuote(remote), shellQuote(remoteName))
+		return strings.Join(parts, " ")
 	}
 	agentDeckPath := strings.TrimSpace(r.AgentDeckPath)
 	if agentDeckPath == "" {

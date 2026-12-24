@@ -184,6 +184,10 @@ type SSHRunner struct {
 	// runFn lets tests stub out command execution. nil = real SSH.
 	runFn func(ctx context.Context, args ...string) ([]byte, error)
 
+	// runStdinFn lets tests stub runWithStdin and see the stdin it sends.
+	// nil = runFn when that is set (argv-only stubs), else real SSH.
+	runStdinFn func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
+
 	// fetchSessionsFn lets tests stub FetchSessions's stdout+stderr directly
 	// (needed because ListStats travels on stderr, which runFn does not
 	// carry). nil = real SSH via run(), reading lastStderr.
@@ -570,7 +574,27 @@ func (r *SSHRunner) consumeLastStderr() []byte {
 // PTY in sync when the local terminal is resized, and sends SIGWINCH to
 // self on detach so Bubble Tea re-queries the terminal size.
 func (r *SSHRunner) Attach(sessionID string) error {
-	return r.attachInteractive("session", "attach", sessionID)
+	cmd, transport, err := r.attachCommand("session", "attach", sessionID)
+	if err != nil {
+		return err
+	}
+	return runRemoteAttach(cmd, transport, r.imagePaste(sessionID))
+}
+
+// imagePaste is the Ctrl+V image route for one attached remote session
+// (remote_image_paste.go); nil when `[remote] paste_images = false`.
+func (r *SSHRunner) imagePaste(sessionID string) *remoteImagePaste {
+	if cfg, err := LoadUserConfig(); err == nil && cfg != nil && !cfg.Remote.PasteImagesEnabled() {
+		return nil
+	}
+	return &remoteImagePaste{
+		remote:    r.name,
+		readImage: clipboardImage,
+		upload: func(ctx context.Context, data []byte, ext string) (string, error) {
+			return r.UploadImage(ctx, sessionID, data, ext)
+		},
+		target: func(ctx context.Context) (string, string, error) { return r.PasteTarget(ctx, sessionID) },
+	}
 }
 
 // RunInteractiveCreation uses the same PTY flow as ordinary remote attach.
@@ -589,7 +613,7 @@ func (r *SSHRunner) attachInteractive(args ...string) error {
 	if err != nil {
 		return err
 	}
-	return runRemoteAttach(cmd, transport)
+	return runRemoteAttach(cmd, transport, nil)
 }
 
 // moshServerProbeTimeout bounds the pre-attach check that the remote can
@@ -638,7 +662,7 @@ func (r *SSHRunner) remoteHasMoshServer() bool {
 
 // runRemoteAttach runs an interactive transport command (ssh or mosh) in a
 // local PTY until it exits or the user detaches.
-func runRemoteAttach(cmd *exec.Cmd, transport string) error {
+func runRemoteAttach(cmd *exec.Cmd, transport string, paste *remoteImagePaste) error {
 	// Save original terminal state and set raw mode before the transport
 	// starts. Bubble Tea hands the terminal over in cooked mode, where IXON
 	// makes the tty swallow Ctrl+Q (0x11 is START) before any reader sees it;
@@ -717,7 +741,18 @@ func runRemoteAttach(cmd *exec.Cmd, transport string) error {
 	detachCh := make(chan struct{})
 	input := sshAttachInput{writer: ptmx}
 	outputDone := make(chan struct{})
-	output := &attachOutput{w: os.Stdout}
+	output := &attachOutput{w: os.Stdout, bracketed: &bracketedPasteTracker{}}
+	if paste != nil {
+		paste.write = func(p []byte) error { _, err := ptmx.Write(p); return err }
+		paste.bracketed = output.bracketed.enabled
+		paste.notice = output.progress
+		paste.alert = output.alert
+		input.paste = paste
+	}
+	// Every exit puts the owner's title back (stopRemoteAttach does it on
+	// the normal paths; this covers a panic). Registered before the sink so
+	// the sink is cleared first.
+	defer output.endNotices()
 
 	// Copy PTY output to stdout.
 	wg.Add(1)
@@ -847,6 +882,7 @@ func stopRemoteAttach(cmd *exec.Cmd, ptmx *os.File, cmdDone <-chan error, output
 		// network round trip, so finish it in the background with the output
 		// discarded and hand the terminal back now.
 		output.discard()
+		output.endNotices()
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		go func() {
 			select {
@@ -866,25 +902,149 @@ func stopRemoteAttach(cmd *exec.Cmd, ptmx *os.File, cmdDone <-chan error, output
 	case <-outputDone:
 	case <-time.After(50 * time.Millisecond):
 	}
+	// The terminal goes back to the TUI now: a Ctrl+V upload still in flight
+	// (remoteImagePaste.send) must not draw its notice over the dashboard,
+	// and the owner's title comes back.
+	output.discard()
+	output.endNotices()
 	return false
 }
 
 // attachOutput forwards attach output to the terminal until discard is
 // called, after which it swallows it so a transport winding down in the
-// background cannot draw over the dashboard.
+// background cannot draw over the dashboard. It also shows the attach's
+// notices in the terminal title (notice, progress, alert).
 type attachOutput struct {
 	mu        sync.Mutex
 	w         io.Writer
 	discarded bool
+	// bracketed follows the remote program's bracketed-paste mode (an image
+	// path typed by a Ctrl+V paste is wrapped like a paste when it is on).
+	bracketed *bracketedPasteTracker
+
+	// hold is how long a notice or an alert stays (0: attachNoticeHold).
+	hold time.Duration
+	// titleSaved: the owner's title was pushed (titlePush) and is popped
+	// when the notice clears, expires or the attach ends.
+	titleSaved bool
+	// noticeGen counts notices, so an older notice's timer leaves a newer
+	// one alone.
+	noticeGen uint64
+	// ended: the attach is over (endNotices); no notice is shown after it.
+	ended bool
+	// expiry restores the title after hold; stopped by each newer notice and
+	// by endNotices.
+	expiry *time.Timer
 }
+
+// attachNoticeHold is how long a notice stays in the title, the same 15 s a
+// local attach's notice stays on the tmux status line.
+const attachNoticeHold = 15 * time.Second
+
+// The owner's title is saved on the terminal's title stack before the first
+// notice (XTWINOPS 22;2) and put back after it (23;2). The pop is preceded
+// by an empty title: a terminal without a title stack (tmux among them) then
+// shows its default title instead of a stale notice.
+const (
+	titlePush = "\x1b[22;2t"
+	titlePop  = "\x1b]2;\x07\x1b[23;2t"
+)
 
 func (o *attachOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.bracketed != nil {
+		o.bracketed.observe(p)
+	}
 	if o.discarded {
 		return len(p), nil
 	}
 	return o.w.Write(p)
+}
+
+// notice shows one line in the terminal's title (OSC 2) for attachNoticeHold,
+// then puts the owner's title back; "" puts it back at once. The title is
+// used because no program in the attach draws over it and it leaves the
+// screen and its saved cursor alone. The local TUI's notices (the update
+// notice through tmux.SetAttachNoticeSink) come here.
+func (o *attachOutput) notice(text string) { o.show(text, false, true) }
+
+// progress is a notice that stays until the next notice replaces it (an
+// upload's "uploading…" line, replaced by its result).
+func (o *attachOutput) progress(text string) { o.show(text, false, false) }
+
+// alert is a notice that also rings the bell: where the title is not shown
+// (a local tmux pane, a terminal that hides it) the bell still says that
+// Ctrl+V did something.
+func (o *attachOutput) alert(text string) { o.show(text, true, true) }
+
+func (o *attachOutput) show(text string, bell, expire bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.discarded || o.ended {
+		return
+	}
+	o.noticeGen++
+	o.stopExpiryLocked()
+	if text == "" {
+		o.restoreTitleLocked()
+		return
+	}
+	// Every notice is cleaned here: a BEL or ESC in it would end the OSC
+	// early and the rest would act in the owner's terminal.
+	seq := "\x1b]2;" + stripControls(text) + "\x07"
+	if !o.titleSaved {
+		seq = titlePush + seq
+		o.titleSaved = true
+	}
+	if bell {
+		seq += "\a"
+	}
+	_, _ = o.w.Write([]byte(seq))
+	if !expire {
+		return
+	}
+	hold := o.hold
+	if hold <= 0 {
+		hold = attachNoticeHold
+	}
+	// The timer is stopped by the next notice and by endNotices; a callback
+	// already running only takes the lock and, once the attach has ended or
+	// a newer notice came, does nothing.
+	gen := o.noticeGen
+	o.expiry = time.AfterFunc(hold, func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.noticeGen == gen && !o.discarded && !o.ended {
+			o.restoreTitleLocked()
+		}
+	})
+}
+
+func (o *attachOutput) stopExpiryLocked() {
+	if o.expiry != nil {
+		o.expiry.Stop()
+		o.expiry = nil
+	}
+}
+
+func (o *attachOutput) restoreTitleLocked() {
+	if !o.titleSaved {
+		return
+	}
+	o.titleSaved = false
+	_, _ = o.w.Write([]byte(titlePop))
+}
+
+// endNotices puts the owner's title back when the attach ends, discarded
+// output or not, and turns every later notice into a no-op. Idempotent.
+func (o *attachOutput) endNotices() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.ended = true
+	o.noticeGen++
+	o.stopExpiryLocked()
+	o.restoreTitleLocked()
 }
 
 func (o *attachOutput) discard() {
@@ -898,6 +1058,9 @@ func (o *attachOutput) discard() {
 type sshAttachInput struct {
 	writer          io.Writer
 	detachRequested atomic.Bool
+	// paste takes a lone Ctrl+V when this machine's clipboard holds an image
+	// (nil: every key is forwarded as before).
+	paste *remoteImagePaste
 }
 
 func (input *sshAttachInput) forward(data []byte) (bool, error) {
@@ -908,6 +1071,9 @@ func (input *sshAttachInput) forward(data []byte) (bool, error) {
 			_, _ = input.writer.Write(data[:idx])
 		}
 		return true, nil
+	}
+	if input.paste.take(data) {
+		return false, nil
 	}
 	_, err := input.writer.Write(data)
 	return false, err
@@ -1713,6 +1879,34 @@ func (r *SSHRunner) remoteExec(ctx context.Context, remoteCmd string, stdin []by
 		return nil, fmt.Errorf("remote command failed: %w: %s", err, stderr.String())
 	}
 	return stdout.Bytes(), nil
+}
+
+// runWithStdin runs one remote agent-deck command with stdin attached, under
+// the same command timeout as Run. The persistent channel carries argv only,
+// so it takes a plain exec over the shared ControlMaster (remoteExec).
+//
+// Fork port: upstream (#2477) threads stdin through runExec so a read-only
+// verb refused by a saturated ControlMaster is retried; its only caller here
+// (session image-upload) is not read-only and would not be retried anyway.
+func (r *SSHRunner) runWithStdin(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	return r.runWithStdinFor(ctx, r.commandTimeout, stdin, args...)
+}
+
+// runWithStdinFor is runWithStdin under its own deadline (an image upload
+// gets longer than the command timeout); 0 means the 30 s default.
+func (r *SSHRunner) runWithStdinFor(ctx context.Context, timeout time.Duration, stdin []byte, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if r.runStdinFn != nil {
+		return r.runStdinFn(timeoutCtx, stdin, args...)
+	}
+	if r.runFn != nil {
+		return r.runFn(timeoutCtx, args...)
+	}
+	return r.remoteExec(timeoutCtx, r.buildRemoteCommand(args...), stdin)
 }
 
 // remoteVersionRe matches the first semver-looking token (with optional
