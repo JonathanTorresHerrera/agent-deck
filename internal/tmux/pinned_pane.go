@@ -72,6 +72,13 @@ func (s *Session) PinForSend() (*PinnedPane, error) {
 // still the Session's. If tmux can't name the pane, nothing may be typed.
 func (s *Session) PinActivePane() (*PinnedPane, error) {
 	paneID, err := s.resolvePaneID(s.Name)
+	if err == nil && !strings.HasPrefix(paneID, "%") {
+		// For a session that is gone, tmux names no pane and reports no error.
+		_, err = s.runBoundedOutput("has-session", "-t", s.Name)
+	}
+	if captureGoneFromErr(err) {
+		return nil, fmt.Errorf("can't tell which pane is active: %s: %w", tmuxErrorText(err), ErrCaptureGone)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("can't tell which pane is active: %s", tmuxErrorText(err))
 	}
@@ -182,6 +189,12 @@ func (p *PinnedPane) SendEnter() error {
 	}
 	p.ensureInsertModeOnTarget(p.target)
 	return p.sendEnterRawToTarget(p.target)
+}
+
+// SendNamedKey sends a tmux key name to the pane.
+func (p *PinnedPane) SendNamedKey(key string) error {
+	p.invalidateCache()
+	return runSendKeysBounded(keySenderExec(p.SocketName, "send-keys", "-t", p.target, key))
 }
 
 // SendCtrlC sends Ctrl+C to the pane.

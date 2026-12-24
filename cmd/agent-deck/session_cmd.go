@@ -3707,7 +3707,7 @@ func handleSessionSend(profile string, args []string) {
 		case deliveryNoEvidence:
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySendFailed:
-			var codexStop *codexSendStop
+			var codexStop *send.CodexStop
 			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || errors.As(sendErr, &codexStop) {
 				// Claude's folder-trust prompt or a Codex dialog came up after
 				// the text was typed, or the Codex pane could not be read
@@ -5101,10 +5101,10 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 	}
 	delivery, err := sendWithRetryTarget(target, message, skipClaudeDeliveryVerify(tool), tun.retry)
 	res.delivery = delivery
-	var codexStop *codexSendStop
+	var codexStop *send.CodexStop
 	switch {
 	case errors.As(err, &codexStop):
-		res.reasonCode = codexStop.reasonCode
+		res.reasonCode = codexStop.ReasonCode
 	case tmux.StoppedAtClaudeTrustPrompt(err):
 		// The prompt came up after the guard's look: before the first key
 		// (dialog_blocked), or after the text (send_failed).
@@ -5397,9 +5397,9 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 		// The baseline takes a capture and a status read, long enough for a
 		// modal to come up after executeSend's gate. Nothing is typed yet.
 		if delivery, reasonCode, gateErr := codexLastMomentGate(target); gateErr != nil {
-			return delivery, &codexSendStop{reasonCode, gateErr}
+			return delivery, &send.CodexStop{Delivery: delivery, ReasonCode: reasonCode, Err: gateErr}
 		}
-		err = target.SendKeysAndEnterChecked(message, target.CapturePaneFresh, codexBeforeEnterCheck(target, message))
+		err = target.SendKeysAndEnterChecked(message, target.CapturePaneFresh, send.CodexBeforeEnter(target, message))
 	} else {
 		err = sendInitialKeysChecked(target, message, opts.expectedPasteBreaks)
 	}

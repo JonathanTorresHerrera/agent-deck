@@ -112,17 +112,14 @@ func runContextVerify(out *CLIOutput, v contextView, sess contextLiveSession, op
 	// "agent-deck asked the agent for its panel" and "agent-deck appended
 	// /context to the operator's half-written prompt and submitted it".
 	//
-	// From here on, every look and every key uses the session's Claude pane.
-	// If it can't be confirmed, nothing is read or typed, and the refusal is
-	// logged like the trust prompt's.
-	if pane, ok := sess.(tmux.SendPinner); ok {
-		pinned, err := pane.PinForSend()
-		if err != nil {
-			emitContextVerifyFailure(out, v, spec.Command, err, jsonMode)
-			journalTrustPromptStop(v.Profile, opts.SessionID, err)
-			return contextExitError
-		}
-		sess = pinned
+	// From here on, every look and every key uses the same pane. If it can't be
+	// confirmed, nothing is read or typed, and the refusal is logged like the
+	// trust prompt's.
+	sess, err := pinContextVerifyPane(sess, v.Tool)
+	if err != nil {
+		emitContextVerifyFailure(out, v, spec.Command, err, jsonMode)
+		journalTrustPromptStop(v.Profile, opts.SessionID, err)
+		return contextExitError
 	}
 	draft, err := awaitContextVerifySendable(sess, v.Tool, opts.ReadyWait)
 	if err != nil {
@@ -134,7 +131,11 @@ func runContextVerify(out *CLIOutput, v contextView, sess contextLiveSession, op
 	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout+contextVerifyGrace)
 	defer cancel()
 
-	harness, runErr := verify.RunLive(ctx, spec, sess, sess, verify.LiveOptions{Timeout: opts.Timeout})
+	var keys verify.KeySender = sess
+	if session.IsCodexCompatible(v.Tool) {
+		keys = codexKeySender{sess}
+	}
+	harness, runErr := verify.RunLive(ctx, spec, sess, keys, verify.LiveOptions{Timeout: opts.Timeout})
 	warnings := restoreContextVerifyDraft(sess, draft)
 	if runErr != nil {
 		emitContextVerifyFailure(out, v, spec.Command, runErr, jsonMode)
@@ -167,6 +168,32 @@ func runContextVerify(out *CLIOutput, v contextView, sess contextLiveSession, op
 	default:
 		return contextExitOK
 	}
+}
+
+// pinContextVerifyPane keeps the comparison on one pane: Claude's own, or the
+// one that is active now for Codex.
+func pinContextVerifyPane(sess contextLiveSession, tool string) (contextLiveSession, error) {
+	var pane *tmux.PinnedPane
+	var err error
+	if pinner, ok := sess.(send.CodexPinner); ok && session.IsCodexCompatible(tool) {
+		pane, err = send.PinCodexPane(pinner)
+	} else if pinner, ok := sess.(tmux.SendPinner); ok {
+		pane, err = pinner.PinForSend()
+	} else {
+		return sess, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pane, nil
+}
+
+// codexKeySender looks for a Codex dialog before the command, and before the
+// Enter that submits it.
+type codexKeySender struct{ pane send.CodexPane }
+
+func (k codexKeySender) SendKeysAndEnter(keys string) error {
+	return send.TypeIntoCodex(k.pane, keys)
 }
 
 // awaitContextVerifySendable holds until the live session can actually accept a
@@ -202,6 +229,11 @@ func awaitContextVerifySendable(sess contextLiveSession, tool string, readyWait 
 		}
 		return "", fmt.Errorf("the session is still working, so there is nothing safe to type into: %w\n"+
 			"agent-deck will not drop a slash command into a mid-turn composer. Re-run when the session is idle", err)
+	}
+
+	if session.IsCodexCompatible(tool) {
+		// A dialog's selected option looks like an input box to the wait above.
+		return "", send.AwaitCodexInput(sess, readyWait, noteCodexUpdateSkipped)
 	}
 
 	if !claudeLike {
@@ -278,6 +310,9 @@ type contextLiveSession interface {
 	SendCtrlC() error
 	// SendKeysChunked types without submitting, used to restore a saved draft.
 	SendKeysChunked(string) error
+	// SendKeysAndEnterChecked looks at the pane between the text and Enter.
+	// With CapturePaneFresh it satisfies send.CodexPane.
+	SendKeysAndEnterChecked(keys string, capture func() (string, error), check tmux.PostPasteCheck) error
 }
 
 // contextLivePane returns the instance's live pane, or a nil interface when the

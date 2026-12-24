@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -70,7 +72,11 @@ func (c *codexScreen) CapturePaneFresh() (string, error) {
 	case c.typed == "" || c.enters > 0:
 		return gateIdlePane, nil
 	}
-	return "• Done.\n\n› " + strings.ReplaceAll(c.typed, "\n", "\n  ") + "\n\n  gpt-5.5 high · ~/scratch\n", nil
+	draft := strings.ReplaceAll(c.typed, "\n", "\n  ")
+	if n := utf8.RuneCountInString(c.typed); n > 1000 {
+		draft = fmt.Sprintf("[Pasted Content %d chars]", n)
+	}
+	return "• Done.\n\n› " + draft + "\n\n  gpt-5.5 high · ~/scratch\n", nil
 }
 
 func (c *codexScreen) GetStatus() (string, error) {

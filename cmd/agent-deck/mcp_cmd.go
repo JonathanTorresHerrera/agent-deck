@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
@@ -19,6 +20,9 @@ func continueAfterMCPRestart(inst *session.Instance) error {
 	if pane == nil || inst.Tool == "cursor" {
 		// Cursor restart already resumes the agent session.
 		return nil
+	}
+	if session.IsCodexCompatible(inst.Tool) {
+		return send.SendToCodex(pane, "continue", send.CodexInputWait, noteCodexUpdateSkipped)
 	}
 	return pane.SendKeysAndEnter("continue")
 }

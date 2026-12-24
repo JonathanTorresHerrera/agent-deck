@@ -7,12 +7,14 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/core"
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // How the commands report a message that was stopped with nothing wrong with
 // its session (core.MessageStopped): Claude's folder-trust prompt stopped it,
-// or the session's Claude pane could not be confirmed.
+// the session's Claude pane could not be confirmed, or a look at its Codex pane
+// stopped it.
 
 // pinForSend keeps a send on the session's Claude pane (see
 // tmux.Session.PinForSend). Its error wraps tmux.ErrAgentPaneUnconfirmed: that
@@ -42,10 +44,12 @@ func splitTrustPromptStop(err error) (messageErr, startErr error) {
 
 // splitLaunchSendStop is splitTrustPromptStop for a launch that sends its own
 // message (--no-wait), where nothing else checks that the new process is still
-// alive. A Claude pane that couldn't be confirmed because the pane is gone is a
-// failed start, not a stopped message: the process died.
+// alive. A Claude pane that couldn't be confirmed, or a look that stopped a
+// Codex message, because the pane is gone is a failed start, not a stopped
+// message: the process died.
 func splitLaunchSendStop(err error, paneGone bool) (messageErr, startErr error) {
-	if paneGone && errors.Is(err, tmux.ErrAgentPaneUnconfirmed) {
+	var codexStop *send.CodexStop
+	if paneGone && (errors.Is(err, tmux.ErrAgentPaneUnconfirmed) || errors.As(err, &codexStop)) {
 		return nil, err
 	}
 	return splitTrustPromptStop(err)

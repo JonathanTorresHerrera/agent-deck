@@ -96,6 +96,7 @@ agent-deck launch -g book-keeper -c claude   # no path: lands on the group's def
 Notes:
 - `[path]` omitted: resolves the target group's `default_path`, then the global `default_path` config key, then cwd — the same chain as `add` (#1303). An explicit `.` always means the current directory.
 - If Claude's folder-trust prompt stops the `-m` message, the session stays started and saved, even with `--startup-query`. `launch` exits 1 with "started, message not sent". The `--json` error keeps the usual launch fields and adds `code: DELIVERY_FAILED`, `started: true`, `message_sent: false` and the `delivery` that `session send` would report. `dialog_blocked` means that nothing was typed. After a person has answered the prompt, check the session, then use `session send`. The same happens, with `composer_blocked` and `reason_code: agent_pane_unconfirmed`, when agent-deck can't confirm Claude's pane (see `session send`).
+- A `-m` message that is typed into Codex waits for Codex's input box, with `--no-wait` for up to 30 seconds. If a Codex dialog is open, the result is the same: the session stays started and saved, and `launch` exits 1 with "started, message not sent". With `--no-wait` that also goes for an input box that doesn't appear in time. `delivery` is `dialog_blocked`, `not_ready` or `composer_blocked` when nothing was typed, and `send_failed` when a dialog opened after the text or the input box still holds the message. The update prompt is skipped with Escape; every other dialog waits for a person.
 - If the new Claude process runs on another account than the one it was launched with, `launch` exits 1 with `code: PROCESS_ACCOUNT_MISMATCH`, but the session is started, running and saved, so don't launch or start it again. The `-m` message is not sent. See [Process account mismatch](#process-account-mismatch).
 - `--account <name>` selects a named slot from `[profiles.<name>.claude].config_dir` for this session, matching `add --account`.
 - `--model <id>` and `--effort <level>` are the per-session overrides behind the TUI's Model ID and Reasoning effort rows (also on `add`). Effort levels: claude `low|medium|high|xhigh|max`, codex `minimal|low|medium|high|xhigh|max|ultra` plus any level the installed Codex advertises; other tools refuse the flag. When the installed Codex describes the chosen `--model`, only that model's levels are accepted. Both are echoed in `--json` output (`model`, `effort`) and by `session show --json`.
@@ -974,7 +975,7 @@ agent-deck mcp attach <session> <mcp> [--global] [--restart]
 - `--global`: Write to Claude config (all projects)
 - `--restart`: Restart session immediately
 
-After a `--restart`, the `mcp` and `skill` commands type "continue" where the tool needs it. If that is not delivered, for example because Claude's folder-trust prompt is open, the command still exits 0. It prints a warning, even with `-q`, or adds `continue_sent: false` and `continue_error` to `--json`.
+After a `--restart`, the `mcp` and `skill` commands type "continue" where the tool needs it. If that is not delivered, for example because Claude's folder-trust prompt or a Codex dialog is open, the command still exits 0. It prints a warning, even with `-q`, or adds `continue_sent: false` and `continue_error` to `--json`.
 
 ### mcp detach
 

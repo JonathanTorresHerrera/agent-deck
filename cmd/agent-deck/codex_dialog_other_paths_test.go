@@ -102,6 +102,7 @@ func TestCodexLaunchMessage_IsTypedOnce(t *testing.T) {
 		"plain":                          {"synthetic message", &codexScreen{}},
 		"looks like a menu":              {"1. fix the parser\n2. run the linter\n3. push", &codexScreen{}},
 		"Codex swallows the first Enter": {"synthetic message", &codexScreen{swallow: 1}},
+		"swallowed after a long brief":   {strings.Repeat("- synthetic step of a long brief\n", 200), &codexScreen{swallow: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -110,6 +111,24 @@ func TestCodexLaunchMessage_IsTypedOnce(t *testing.T) {
 			}
 			if tc.screen.typed != tc.message || tc.screen.enters != 1 {
 				t.Errorf("typed %q and submitted it %d times, want the message once", tc.screen.typed, tc.screen.enters)
+			}
+		})
+	}
+}
+
+// Text that stays in the input box is no failed start: the session is good, and
+// the message is there to submit.
+func TestCodexLaunchMessage_HeldInTheInputBox(t *testing.T) {
+	for name, message := range map[string]string{
+		"short": "synthetic message",
+		"long":  strings.Repeat("- synthetic step of a long brief\n", 200),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			screen := &codexScreen{swallow: 99}
+			assertLaunchStopped(t, sendLaunchMessage(screen, "codex", message), deliverySendFailed, "typed_not_submitted")
+			if screen.typed != message || screen.swallow != 97 {
+				t.Errorf("typed %d characters and pressed Enter %d times, want the message once and two Enters", len(screen.typed), 99-screen.swallow)
 			}
 		})
 	}

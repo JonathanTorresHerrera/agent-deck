@@ -118,6 +118,16 @@ func TestDeliverToCodexPane_NoRetryEnterIntoADialog(t *testing.T) {
 	}
 }
 
+// A startup dialog that is open after the Enter means Codex never got the text,
+// even though its selected option looks like a cleared input box.
+func TestDeliverToCodexPane_ReportsADialogThatOpensAfterEnter(t *testing.T) {
+	p := &fakeCodexPane{onEnter: func(p *fakeCodexPane) { p.dialog = codexTrustPane }}
+	requireDialogError(t, deliverToFakeCodex(p, "[slack] u: hi"))
+	if p.enters != 1 {
+		t.Errorf("pressed Enter %d times, want only the one before the dialog opened", p.enters)
+	}
+}
+
 func TestDeliverToCodexPane_StillDelivers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		pane   *fakeCodexPane

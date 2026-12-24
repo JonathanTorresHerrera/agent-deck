@@ -14404,9 +14404,54 @@ type codexDeliveryPane interface {
 	SendKeysAndEnterChecked(keys string, capture func() (string, error), check tmux.PostPasteCheck) error
 }
 
-// deliverToCodexPane is deliverToConductorPaneGuarded for a Codex session.
+// codexConductorInputWait is how long a delivery waits for a Codex conductor's
+// input box. A conductor at work shows it too.
+const codexConductorInputWait = 10 * time.Second
+
+// deliverToCodexPane is deliverToConductorPaneGuarded for a Codex session. An
+// Enter in a Codex dialog accepts its default, so it waits for the input box,
+// and looks for a dialog before the text and before every Enter. All of that
+// happens in the pane that is active now.
 func deliverToCodexPane(p codexDeliveryPane, msg string, guardOpts send.ComposerGuardOptions, maxChecks int, checkDelay time.Duration) error {
-	return deliverToConductorPaneGuarded(p, msg, guardOpts, maxChecks, checkDelay)
+	if pinner, ok := p.(send.CodexPinner); ok {
+		pane, err := send.PinCodexPane(pinner)
+		if err != nil {
+			return err
+		}
+		p = pane
+	}
+	if err := send.AwaitCodexInput(p, codexConductorInputWait, func(dialog send.CodexDialog) {
+		uiLog.Info("codex_update_prompt_skipped", slog.String("from", dialog.From), slog.String("to", dialog.To))
+	}); err != nil {
+		return err
+	}
+	if err := deliverToConductorPaneGuarded(codexConductorPane{p, msg}, msg, guardOpts, maxChecks, checkDelay); err != nil {
+		return err
+	}
+	// The selected option of a dialog looks like a cleared input box to that
+	// delivery.
+	return send.CodexStoppedAfterEnter(p, msg)
+}
+
+// codexConductorPane is a Codex pane during the delivery of msg. It doesn't
+// embed the pane, so that nothing can type past its looks.
+type codexConductorPane struct {
+	pane codexDeliveryPane
+	msg  string
+}
+
+func (p codexConductorPane) CapturePaneFresh() (string, error) { return p.pane.CapturePaneFresh() }
+func (p codexConductorPane) GetStatus() (string, error)        { return p.pane.GetStatus() }
+
+func (p codexConductorPane) SendKeysAndEnter(text string) error {
+	return send.TypeIntoCodex(p.pane, text)
+}
+
+func (p codexConductorPane) SendEnter() error {
+	if ok, err := send.CodexBeforeEnter(p.pane, p.msg)(p.pane.CapturePaneFresh()); !ok {
+		return err
+	}
+	return p.pane.SendEnter()
 }
 
 // clearConductorAndHeartbeat rechecks the composer independently for each

@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/send"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 const (
@@ -67,5 +70,20 @@ func TestCodexPin_NamedKeysStayOnThePane(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if keys() != "\x1b" || other() != "" {
 		t.Errorf("the pinned pane was sent %q and the new window %q, want one Escape in the pinned pane", keys(), other())
+	}
+}
+
+// A message can't be typed into a session that is gone, and then the session is
+// not kept either.
+func TestCodexPin_SaysWhenTheSessionIsGone(t *testing.T) {
+	// The other session keeps the tmux server running. Without a server tmux
+	// reports an error, but for a session that is gone it only names no pane.
+	startKeyLogPane(t, "codex", codexInputBoxText)
+	inst, _ := startKeyLogPane(t, "codex", codexInputBoxText)
+	if err := inst.tmuxSession.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := send.SendToCodex(inst.tmuxSession, "run the tests", 0, nil); !errors.Is(err, tmux.ErrCaptureGone) {
+		t.Errorf("err = %v, want one that says the pane is gone", err)
 	}
 }
