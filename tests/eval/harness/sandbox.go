@@ -79,7 +79,9 @@ func (s *Sandbox) EnvWithUpdateChecks() []string {
 		}
 		out = append(out, kv)
 	}
-	return out
+	// The binary under test is a fork build, which hides the passive update
+	// annotation and nudge (Patch 30c); opt back in for these tests.
+	return append(out, "AGENTDECK_FORK_UPDATE_CHECK=1")
 }
 
 // Env returns the base environment vector used when spawning the binary.

@@ -4191,7 +4191,10 @@ func handleUpdate(args []string) {
 	}
 
 	if *checkOnly {
-		if homebrewManaged {
+		if update.ForkInstallBlocked {
+			// Patch 30c: Patch 30 refuses the install this would suggest.
+			fmt.Println("\n" + forkCheckOnlyNote)
+		} else if homebrewManaged {
 			fmt.Printf("\nHomebrew-managed install detected at %s\n", installPath)
 			fmt.Printf("Run `%s` to install.\n", homebrewInstallCmd)
 		} else {

@@ -21,6 +21,11 @@ const forkUpdateRefusal = forkBuildMarker + ": this agent-deck is a custom fork;
 	"  - see what is available:   agent-deck update --check\n" +
 	"  - merge + install:          ~/.agent-deck/bin/agent-deck-update.sh (after the merge session's GO)"
 
+// forkCheckOnlyNote replaces "Run 'agent-deck update' to install." after
+// `agent-deck update --check` on a fork build (Patch 30c).
+const forkCheckOnlyNote = forkBuildMarker + ": this is upstream's release; this custom fork does not install it in place.\n" +
+	"  - merge + install:          ~/.agent-deck/bin/agent-deck-update.sh (after the merge session's GO)"
+
 // forkUpdateBlocked reports whether a parsed `agent-deck update` invocation
 // would install or schedule an install. Read-only modes stay allowed: --check
 // (with or without --json), --timer-status, and --uninstall-timer (removing

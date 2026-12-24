@@ -35,6 +35,9 @@ func isolateVersionUpdatePaths(t *testing.T) {
 	// These tests assert the annotation itself; CI exports the kill switch
 	// for the whole workflow (issue #2251), so clear the inherited value.
 	t.Setenv("AGENTDECK_SKIP_UPDATE_CHECK", "")
+	// This binary is a fork build (Patch 30c hides the passive annotation);
+	// opt back in so the annotation contract itself stays tested.
+	t.Setenv(update.ForkUpdateCheckEnv, "1")
 }
 
 // Conductor task #45 — `agent-deck --version` should append
