@@ -59,7 +59,7 @@ func TestFailedSends_WaitForTheErrorOnScreen(t *testing.T) {
 	earlier := errors.New("an earlier error")
 
 	home.setError(earlier)
-	finishSend(t, home, deliverInBackground(inst.GetTmuxSession(), "hi", "the first send", "first_send_failed"))
+	finishSend(t, home, deliverInBackground(inst.GetTmuxSession(), inst.Tool, "hi", "the first send", "first_send_failed"))
 	if home.err != earlier {
 		t.Errorf("a background failure replaced the error on screen: %v", home.err)
 	}

@@ -6717,11 +6717,11 @@ func (h *Home) backgroundStatusUpdate() {
 		}
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
 			h.clearOnCompactSent[inst.ID] = time.Now()
-			title := inst.Title
+			title, tool := inst.Title, inst.Tool
 			safego.Go(uiLog, "conductor_clear_and_heartbeat", func() {
 				time.Sleep(500 * time.Millisecond)
 				h.sendClearAndHeartbeat(title, func(body string) error {
-					return deliverToConductorPane(tmuxSess, body)
+					return deliverToSession(tmuxSess, tool, body)
 				}, 3*time.Second)
 			})
 		}
@@ -9327,7 +9327,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.setError(err)
 			return h, nil
 		}
-		return h, deliverInBackground(ts, msg.text, fmt.Sprintf("prompt to %q", inst.Title), "list_prompt_send_failed")
+		return h, deliverInBackground(ts, inst.Tool, msg.text, fmt.Sprintf("prompt to %q", inst.Title), "list_prompt_send_failed")
 
 	case sendFailedMsg:
 		h.queueFailedSend(msg.err)
@@ -14316,17 +14316,17 @@ func (h *Home) dispatchWatcherEvent(evt watcher.Event) tea.Cmd {
 		if ts == nil || ts.Name == "" {
 			return nil
 		}
-		return deliverInBackground(ts, msg, fmt.Sprintf("watcher event to %q", inst.Title), "dispatch_watcher_event_send_failed")
+		return deliverInBackground(ts, inst.Tool, msg, fmt.Sprintf("watcher event to %q", inst.Title), "dispatch_watcher_event_send_failed")
 	}
 	return nil
 }
 
-// deliverInBackground returns a command that delivers text to ts. A failure is
-// logged as event, and shown in the TUI as "<what> failed".
-func deliverInBackground(ts *tmux.Session, text, what, event string) tea.Cmd {
+// deliverInBackground returns a command that delivers text to ts, a session of
+// tool. A failure is logged as event, and shown in the TUI as "<what> failed".
+func deliverInBackground(ts *tmux.Session, tool, text, what, event string) tea.Cmd {
 	tmuxName := ts.Name
 	return func() tea.Msg {
-		err := deliverToConductorPane(ts, text)
+		err := deliverToSession(ts, tool, text)
 		if err == nil {
 			return nil
 		}
@@ -14388,6 +14388,25 @@ func (h *Home) showFailedSend() {
 // half-typed operator draft is held briefly, then refused without modifying it.
 func deliverToConductorPane(p guardableConductorPane, msg string) error {
 	return deliverToConductorPaneGuarded(p, msg, conductorComposerGuardOptions(), 40, 250*time.Millisecond)
+}
+
+// deliverToSession is deliverToConductorPane for a session of tool.
+func deliverToSession(ts *tmux.Session, tool, msg string) error {
+	if session.IsCodexCompatible(tool) {
+		return deliverToCodexPane(ts, msg, conductorComposerGuardOptions(), 40, 250*time.Millisecond)
+	}
+	return deliverToConductorPane(ts, msg)
+}
+
+// codexDeliveryPane is a Codex pane that a message is delivered to.
+type codexDeliveryPane interface {
+	guardableConductorPane
+	SendKeysAndEnterChecked(keys string, capture func() (string, error), check tmux.PostPasteCheck) error
+}
+
+// deliverToCodexPane is deliverToConductorPaneGuarded for a Codex session.
+func deliverToCodexPane(p codexDeliveryPane, msg string, guardOpts send.ComposerGuardOptions, maxChecks int, checkDelay time.Duration) error {
+	return deliverToConductorPaneGuarded(p, msg, guardOpts, maxChecks, checkDelay)
 }
 
 // clearConductorAndHeartbeat rechecks the composer independently for each
@@ -14605,7 +14624,7 @@ func (h *Home) dispatchHealthAlert(state watcher.HealthState) tea.Cmd {
 		if inst.Title == sessionTitle {
 			ts := inst.GetTmuxSession()
 			if ts != nil && ts.Name != "" {
-				return deliverInBackground(ts, alertMsg, fmt.Sprintf("health alert to %q", inst.Title), "dispatch_health_alert_send_failed")
+				return deliverInBackground(ts, inst.Tool, alertMsg, fmt.Sprintf("health alert to %q", inst.Title), "dispatch_health_alert_send_failed")
 			}
 			break
 		}

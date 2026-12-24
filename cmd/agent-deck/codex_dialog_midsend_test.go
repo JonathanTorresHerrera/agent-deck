@@ -44,13 +44,15 @@ var midSendDialogs = []struct{ name, pane, reason string }{
 }
 
 // codexScreen is a Codex pane whose screen follows what happens to it rather
-// than how often it is read. It shows its input box, with the text typed so
-// far, until a modal opens.
+// than how often it is read. It shows first, one screen per look, then its
+// input box, with the text typed so far, until a modal opens.
 type codexScreen struct {
+	first      []string
 	dialog     string // the modal on screen
 	unreadable bool
 	typed      string
 	enters     int
+	swallow    int                // Enters that Codex drops
 	onStatus   func(*codexScreen) // the status read between the gate and the text
 	onText     func(*codexScreen) // the text has just been typed
 }
@@ -59,6 +61,10 @@ func (c *codexScreen) CapturePaneFresh() (string, error) {
 	switch {
 	case c.unreadable:
 		return "", errors.New("capture-pane failed")
+	case len(c.first) > 0:
+		screen := c.first[0]
+		c.first = c.first[1:]
+		return screen, nil
 	case c.dialog != "":
 		return c.dialog, nil
 	case c.typed == "" || c.enters > 0:
@@ -97,7 +103,15 @@ func (c *codexScreen) SendKeysAndEnterChecked(keys string, capture func() (strin
 	return c.SendEnter()
 }
 
-func (c *codexScreen) SendEnter() error                  { c.enters++; return nil }
+func (c *codexScreen) SendEnter() error {
+	if c.swallow > 0 {
+		c.swallow--
+	} else {
+		c.enters++
+	}
+	return nil
+}
+
 func (c *codexScreen) SendCtrlC() error                  { return nil }
 func (c *codexScreen) SendKeysChunked(keys string) error { c.text(keys); return nil }
 

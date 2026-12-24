@@ -11,6 +11,18 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 )
 
+// continueAfterMCPRestart waits for a restarted agent to initialize, then tells
+// it to continue.
+func continueAfterMCPRestart(inst *session.Instance) error {
+	time.Sleep(2 * time.Second)
+	pane := inst.GetTmuxSession()
+	if pane == nil || inst.Tool == "cursor" {
+		// Cursor restart already resumes the agent session.
+		return nil
+	}
+	return pane.SendKeysAndEnter("continue")
+}
+
 // handleMCP handles all mcp subcommands
 func handleMCP(profile string, args []string) {
 	if len(args) == 0 {
@@ -480,12 +492,7 @@ func handleMCPAttach(profile string, args []string) {
 			}
 		} else {
 			restarted = true
-			// Auto-continue: wait for the agent to initialize, then send continue message.
-			time.Sleep(2 * time.Second)
-			if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil && inst.Tool != "cursor" {
-				// Cursor restart already resumes the agent session.
-				continueErr = tmuxSess.SendKeysAndEnter("continue")
-			}
+			continueErr = continueAfterMCPRestart(inst)
 		}
 	}
 
@@ -657,12 +664,7 @@ func handleMCPDetach(profile string, args []string) {
 			}
 		} else {
 			restarted = true
-			// Auto-continue: wait for the agent to initialize, then send continue message.
-			time.Sleep(2 * time.Second)
-			if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil && inst.Tool != "cursor" {
-				// Cursor restart already resumes the agent session.
-				continueErr = tmuxSess.SendKeysAndEnter("continue")
-			}
+			continueErr = continueAfterMCPRestart(inst)
 		}
 	}
 
