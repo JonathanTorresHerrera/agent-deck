@@ -73,6 +73,14 @@ const codexTrustPane = `> You are running Codex in /tmp/scratch
   Press enter to continue
 `
 
+// codexQuestionPane is Codex asking for a typed answer, in the shape of its own
+// v0.179.0 screen snapshots. The answer's row looks like the input box, and
+// there are no numbered options.
+func codexQuestionPane(footer string) string {
+	return "• Working (12s • esc to interrupt)\n\n" +
+		"  Question 1/1 (1 unanswered)\n  Share details.\n\n  › Type your answer (optional)\n\n\n\n  " + footer + "\n"
+}
+
 func TestDetectCodexDialog(t *testing.T) {
 	cases := []struct {
 		name string
@@ -82,6 +90,9 @@ func TestDetectCodexDialog(t *testing.T) {
 		{"update prompt", codexUpdateModalPane, CodexDialogUpdatePrompt},
 		{"approval", codexApprovalPane, CodexDialogApproval},
 		{"trust", codexTrustPane, CodexDialogTrust},
+		{"typed answer", codexQuestionPane("enter to submit answer | esc to interrupt"), CodexDialogMenu},
+		{"last typed answer", codexQuestionPane("enter to submit all | ⌃p / ⌃n change question | esc to interrupt"), CodexDialogMenu},
+		{"typed answer for an MCP server", codexQuestionPane("enter to submit | esc to cancel"), CodexDialogMenu},
 		{"idle composer", codexIdleComposerPane, ""},
 		{"busy turn", codexBusyPane, ""},
 		{"a draft that starts with a number", codexDraftListPane, ""},
