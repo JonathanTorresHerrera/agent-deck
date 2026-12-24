@@ -336,7 +336,7 @@ func CountReleasesBehind(currentVersion string, releases []Release) int {
 // banner instantly (never blocks on a GitHub call). Returns (nil, nil) if
 // there is no cache yet; err only on corruption.
 func CachedUpdateInfo(currentVersion string) (*UpdateInfo, error) {
-	if isUpdateCheckSkipped() {
+	if isUpdateCheckSkipped() || forkPassiveCheckSuppressed() {
 		return nil, nil
 	}
 	cache, err := loadCache()
@@ -620,6 +620,12 @@ func CheckForUpdate(currentVersion string, forceCheck bool) (*UpdateInfo, error)
 
 	// Env kill switch — never hits the network, never reads cache.
 	if isUpdateCheckSkipped() {
+		return info, nil
+	}
+	// Patch 30c: on a fork build only an explicit (forced) check looks
+	// upstream; the cache may already hold an upstream release, so this
+	// comes before the cache read.
+	if !forceCheck && forkPassiveCheckSuppressed() {
 		return info, nil
 	}
 
