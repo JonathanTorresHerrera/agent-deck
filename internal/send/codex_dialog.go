@@ -59,6 +59,10 @@ var codexMenuFooters = []string{
 	"enter to submit |",
 }
 
+// codexSubmitHintRE is the footer of an MCP server's question when "enter to
+// submit" is the last hint that fits on its row. Codex then leaves out the "|".
+var codexSubmitHintRE = regexp.MustCompile(`enter to submit \S+(?: / \S+)? (?:to cancel|to decline|change field)`)
+
 func codexTailLines(content string, n int) []string {
 	lines := strings.Split(content, "\n")
 	var tail []string
@@ -78,13 +82,13 @@ func codexTailLines(content string, n int) []string {
 // only makes a send wait or refuse with nothing typed.
 func DetectCodexDialog(content string) (CodexDialog, bool) {
 	tail := codexTailLines(content, 20)
-	joined := strings.ToLower(strings.Join(tail, "\n"))
+	// A narrow pane wraps these texts, so they are looked for without the line breaks.
+	text := strings.Join(strings.Fields(strings.Join(tail, " ")), " ")
+	joined := strings.ToLower(text)
 
-	for _, line := range tail {
-		if m := codexUpdateAvailableRE.FindStringSubmatch(line); m != nil {
-			if strings.Contains(joined, "update now") || strings.Contains(joined, "skip until next version") || strings.Contains(joined, "esc skip") {
-				return CodexDialog{Kind: CodexDialogUpdatePrompt, Line: strings.TrimSpace(line), From: m[1], To: m[2]}, true
-			}
+	if m := codexUpdateAvailableRE.FindStringSubmatch(text); m != nil {
+		if strings.Contains(joined, "update now") || strings.Contains(joined, "skip until next version") || strings.Contains(joined, "esc skip") {
+			return CodexDialog{Kind: CodexDialogUpdatePrompt, Line: m[0], From: m[1], To: m[2]}, true
 		}
 	}
 	for _, marker := range codexTrustMarkers {
@@ -112,6 +116,9 @@ func DetectCodexDialog(content string) (CodexDialog, bool) {
 		if strings.Contains(joined, footer) {
 			return CodexDialog{Kind: CodexDialogMenu, Line: footer}, true
 		}
+	}
+	if hint := codexSubmitHintRE.FindString(joined); hint != "" {
+		return CodexDialog{Kind: CodexDialogMenu, Line: hint}, true
 	}
 	return CodexDialog{}, false
 }
