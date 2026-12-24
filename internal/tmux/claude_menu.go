@@ -27,6 +27,7 @@ func StoppedAtClaudeMenu(err error) bool {
 var (
 	claudeMarkedRowRe = regexp.MustCompile(`^[\s│]*(?:❯|>(?:[\s\x{a0}]|$))`)
 	claudeOptionRowRe = regexp.MustCompile(`^[\s│]*\d+\.[\s\x{a0}]`)
+	claudeShellRowRe  = regexp.MustCompile(`^[\s│]*!(?:[\s\x{a0}]|$)`)
 	claudeRuleRowRe   = regexp.MustCompile(`^\s*[╭╰├]?[─━]{3}`)
 
 	// claudeMenuHints are the rows under the options that only a menu has.
@@ -53,6 +54,13 @@ func ClaudeMenuOpen(screen string) bool {
 		return false
 	}
 	below := rows[marked+1:]
+	// In shell mode, for a command like "!ls", the box marks its row with "!".
+	// A menu replaces the box, so a box below the last marked row means no menu.
+	for i := 1; i < len(below); i++ {
+		if claudeShellRowRe.MatchString(below[i]) && claudeRuleRowRe.MatchString(below[i-1]) && slices.ContainsFunc(below[i+1:], claudeRuleRowRe.MatchString) {
+			return false
+		}
+	}
 	// The marked row can also be a later line of the message, one that starts
 	// with ">", so the box is looked for from its top line.
 	top := lastRow(rows[:marked], claudeRuleRowRe)

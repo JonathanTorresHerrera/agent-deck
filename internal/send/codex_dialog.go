@@ -59,6 +59,20 @@ var codexMenuFooters = []string{
 	"enter to submit |",
 }
 
+// codexSubmitHintRE is the footer of an MCP server's question when "enter to
+// submit" is the last hint that fits on its row. Codex then leaves out the "|".
+var codexSubmitHintRE = regexp.MustCompile(`enter to submit \S+(?: / \S+)? (?:to cancel|to decline|change field)`)
+
+// codexKeyHintRE matches the last row of a Codex screen that takes the keys
+// itself: the hooks screen, where "t" trusts a hook, a list where Enter picks
+// the highlighted entry, a settings popup. The input box has other hints there.
+var codexKeyHintRE = regexp.MustCompile(`^\s*(?:t trust(?: all)? ·|space(?:/\S+)? toggle ·|managed \(always on\) ·|enter details ·|enter submit\s|\? help ·)|(?:^\s*|· )esc (?:back|close|cancel|clear)(?:\s|$)`)
+
+// codexComposerHints are last rows that name such a key too, while the input box
+// still holds the text: the file list under an "@", and a message that Codex
+// submits itself once it has started.
+var codexComposerHints = []string{" insert ·", "waiting for startup"}
+
 func codexTailLines(content string, n int) []string {
 	lines := strings.Split(content, "\n")
 	var tail []string
@@ -78,13 +92,13 @@ func codexTailLines(content string, n int) []string {
 // only makes a send wait or refuse with nothing typed.
 func DetectCodexDialog(content string) (CodexDialog, bool) {
 	tail := codexTailLines(content, 20)
-	joined := strings.ToLower(strings.Join(tail, "\n"))
+	// A narrow pane wraps these texts, so they are looked for without the line breaks.
+	text := strings.Join(strings.Fields(strings.Join(tail, " ")), " ")
+	joined := strings.ToLower(text)
 
-	for _, line := range tail {
-		if m := codexUpdateAvailableRE.FindStringSubmatch(line); m != nil {
-			if strings.Contains(joined, "update now") || strings.Contains(joined, "skip until next version") || strings.Contains(joined, "esc skip") {
-				return CodexDialog{Kind: CodexDialogUpdatePrompt, Line: strings.TrimSpace(line), From: m[1], To: m[2]}, true
-			}
+	if m := codexUpdateAvailableRE.FindStringSubmatch(text); m != nil {
+		if strings.Contains(joined, "update now") || strings.Contains(joined, "skip until next version") || strings.Contains(joined, "esc skip") {
+			return CodexDialog{Kind: CodexDialogUpdatePrompt, Line: m[0], From: m[1], To: m[2]}, true
 		}
 	}
 	for _, marker := range codexTrustMarkers {
@@ -111,6 +125,19 @@ func DetectCodexDialog(content string) (CodexDialog, bool) {
 	for _, footer := range codexMenuFooters {
 		if strings.Contains(joined, footer) {
 			return CodexDialog{Kind: CodexDialogMenu, Line: footer}, true
+		}
+	}
+	if hint := codexSubmitHintRE.FindString(joined); hint != "" {
+		return CodexDialog{Kind: CodexDialogMenu, Line: hint}, true
+	}
+	if len(tail) > 0 {
+		last := strings.ToLower(tail[len(tail)-1])
+		ownKeys := codexKeyHintRE.MatchString(last)
+		for _, hint := range codexComposerHints {
+			ownKeys = ownKeys && !strings.Contains(last, hint)
+		}
+		if ownKeys {
+			return CodexDialog{Kind: CodexDialogMenu, Line: strings.TrimSpace(last)}, true
 		}
 	}
 	return CodexDialog{}, false

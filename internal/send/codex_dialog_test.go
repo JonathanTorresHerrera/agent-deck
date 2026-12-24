@@ -73,6 +73,20 @@ const codexTrustPane = `> You are running Codex in /tmp/scratch
   Press enter to continue
 `
 
+// codexUpdateSmallPane is Codex's own v0.179.0 snapshot of its update prompt in
+// a pane of 28x12, where the versions and the footer wrap.
+const codexUpdateSmallPane = `  Update available · 0.0.0
+  → 9.9.9
+  Release notes:
+  https://github.com/opena
+  i/codex/releases/latest
+↑
+› 3. Skip until next version
+
+  enter continue · esc
+  skip
+`
+
 // codexQuestionPane is Codex asking for a typed answer, in the shape of its own
 // v0.179.0 screen snapshots. The answer's row looks like the input box, and
 // there are no numbered options.
@@ -80,6 +94,29 @@ func codexQuestionPane(footer string) string {
 	return "• Working (12s • esc to interrupt)\n\n" +
 		"  Question 1/1 (1 unanswered)\n  Share details.\n\n  › Type your answer (optional)\n\n\n\n  " + footer + "\n"
 }
+
+// codexHooksPane is Codex's own v0.179.0 snapshot of its hooks screen, with a
+// hook that waits for review. There "t" trusts every such hook.
+func codexHooksPane(footer string) string {
+	return "  Hooks\n  Lifecycle hooks from config and enabled plugins.\n\n  ⚠ 1 hook needs review before it can run.\n\n" +
+		"  Event                 Installed   Active      Review\n\n› PreToolUse            1           0           1\n" +
+		"  UserPromptSubmit      0           0           0\n↓\n\n  " + footer + "\n"
+}
+
+// codexDeniedPane is Codex's own v0.179.0 snapshot of the actions its automatic
+// review refused. Enter approves the selected one.
+const codexDeniedPane = `  Auto-review Denials
+  Select a denied action to approve.
+
+  Action                    Rationale
+› curl -sS --data-binary @… Would send a
+                            local source
+                            file to an
+                            external
+                            endpoint.
+
+  enter select · esc back
+`
 
 func TestDetectCodexDialog(t *testing.T) {
 	cases := []struct {
@@ -93,7 +130,25 @@ func TestDetectCodexDialog(t *testing.T) {
 		{"typed answer", codexQuestionPane("enter to submit answer | esc to interrupt"), CodexDialogMenu},
 		{"last typed answer", codexQuestionPane("enter to submit all | ⌃p / ⌃n change question | esc to interrupt"), CodexDialogMenu},
 		{"typed answer for an MCP server", codexQuestionPane("enter to submit | esc to cancel"), CodexDialogMenu},
+		{"typed answer for an MCP server, wrapped footer", codexQuestionPane("enter to submit\n  esc to cancel"), CodexDialogMenu},
+		{"typed answer for an MCP server, after an error", codexQuestionPane("Enter a value of at most 9. | enter to submit\n  ⌃p / ⌃n change field | f6 to decline | esc to cancel"), CodexDialogMenu},
+		{"update prompt, 28x12", codexUpdateSmallPane, CodexDialogUpdatePrompt},
+		{"hooks list", codexHooksPane("t trust all · enter review · esc close"), CodexDialogMenu},
+		{"hooks list, cut off in a narrow pane", codexHooksPane("t trust all · enter review"), CodexDialogMenu},
+		{"hook that waits for review", codexHooksPane("t trust · esc back"), CodexDialogMenu},
+		{"trusted hook", codexHooksPane("space/enter toggle · esc back"), CodexDialogMenu},
+		{"managed hook", codexHooksPane("Managed (always on) · esc back"), CodexDialogMenu},
+		{"no hooks", codexHooksPane("esc back"), CodexDialogMenu},
+		{"denied actions", codexDeniedPane, CodexDialogMenu},
+		{"settings", "  Notifications\n\n› [x] Notify when a turn ends\n\n  left/right group · / search · enter toggle · esc clear search/close\n", CodexDialogMenu},
+		{"question beside a running turn", "• Queued follow-up inputs\n\n  1 of 2\n  Which way?\n\n  Type your answer\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n", CodexDialogMenu},
 		{"idle composer", codexIdleComposerPane, ""},
+		{"idle composer under a reply about the hooks screen", "• Press t there:\n\n  t trust all · enter review · esc close\n\n" + codexIdleComposerPane, ""},
+		{"message that waits for Codex to start", "› hi\n\n  Waiting for startup  · esc cancel\n", ""},
+		{"composer over a status line with a title", "• Done.\n\n› Ask Codex to do anything\n\n  Fix details · gpt-5.5 high · ~/scratch\n", ""},
+		{"composer with the shortcut help", "• Done.\n\n› Ask Codex to do anything\n\n  / for commands    @ for file paths\n  ? / esc close\n", ""},
+		{"composer with the file list", "• Done.\n\n› look at @src\n\n  src/main.rs\n\n  enter/tab insert · esc close · ↑/↓ select · ←/→ filter\n", ""},
+		{"idle composer under a reply about a form", "• Fill in the form and press enter to submit\n  the answers.\n\n" + codexIdleComposerPane, ""},
 		{"busy turn", codexBusyPane, ""},
 		{"a draft that starts with a number", codexDraftListPane, ""},
 	}

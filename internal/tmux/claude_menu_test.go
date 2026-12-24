@@ -3,6 +3,7 @@ package tmux
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,7 @@ func TestClaudeMenuOpen(t *testing.T) {
 		"line between the options": {rule + " Approach\n\n❯ 1. A\n  2. B\n" + rule + "  3. Chat about this\n\nEnter to select\n", true},
 		"option below that line":   {rule + " Approach\n\n  1. A\n  2. B\n" + rule + "❯ 3. Chat about this\n\nEnter to select\n", true},
 		"below an old input box":   {rule + "❯ \n" + rule + "\n" + permission, true},
+		"below an old shell box":   {"❯ hi\n\n" + rule + "! ls\n" + rule + "\n" + permission, true},
 
 		"empty box":                    {rule + "❯\u00a0\n" + rule, false},
 		"list in the box":              {listInBox, false},
@@ -36,6 +38,7 @@ func TestClaudeMenuOpen(t *testing.T) {
 		"list in a named box":          {"──────── my-session ─\n> 1. fix\n  2. run\n" + rule, false},
 		"answered menu above the box":  {permission + "\n" + rule + "❯ \n" + rule, false},
 		"numbered reply above the box": {"● Plan:\n  1. a\n  2. b\n\n" + rule + "❯ yes\n" + rule, false},
+		"shell mode under a list":      {"❯ what is left?\n\n● Plan:\n  1. a\n  2. b\n\n" + rule + "!\u00a0ls\n" + rule + "  ! for shell mode\n", false},
 		"no marked row":                {"● Would you like me to push?\n", false},
 		"a shell prompt":               {"~/scratch\n❯ ", false},
 		"nothing":                      {"", false},
@@ -47,6 +50,9 @@ func TestClaudeMenuOpen(t *testing.T) {
 		})
 	}
 }
+
+// boxMarker matches the line above the input box and the box's marker.
+var boxMarker = regexp.MustCompile(`(?m)(^[^\n]*─{3}[^\n]*\n[\s│]*)❯`)
 
 // Real screens, with most of their words masked. Only these show a dialog. A
 // wrong "yes" for any other screen would refuse every message to that session.
@@ -64,7 +70,7 @@ func TestClaudeMenuOpen_RealScreens(t *testing.T) {
 	if err != nil || len(files) < 40 {
 		t.Fatalf("found %d screens, err = %v", len(files), err)
 	}
-	found := 0
+	found, shells := 0, 0
 	for _, file := range files {
 		screen, err := os.ReadFile(file)
 		if err != nil {
@@ -77,8 +83,18 @@ func TestClaudeMenuOpen_RealScreens(t *testing.T) {
 		if got := ClaudeMenuOpen(string(screen)); got != want {
 			t.Errorf("%s: ClaudeMenuOpen = %v, want %v", file, got, want)
 		}
+		// The same screen with its input box in shell mode, for a command like "!ls".
+		if shell := boxMarker.ReplaceAllString(string(screen), "$1!"); !want && shell != string(screen) {
+			shells++
+			if ClaudeMenuOpen(shell) {
+				t.Errorf("%s: a menu is reported when the input box is in shell mode", file)
+			}
+		}
 	}
 	if found != len(dialogs) {
 		t.Errorf("found %d of the %d screens with a dialog", found, len(dialogs))
+	}
+	if shells < 40 {
+		t.Errorf("only %d screens have an input box to put in shell mode", shells)
 	}
 }
