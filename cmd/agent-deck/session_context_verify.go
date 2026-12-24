@@ -255,6 +255,9 @@ func awaitContextVerifySendable(sess contextLiveSession, tool string, readyWait 
 	if guard.TrustPrompt {
 		return "", tmux.ErrClaudeTrustPrompt
 	}
+	if guard.Menu {
+		return "", tmux.ErrClaudeMenu
+	}
 	return guard.SavedDraft, nil
 }
 

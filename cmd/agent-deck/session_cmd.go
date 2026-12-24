@@ -3708,10 +3708,11 @@ func handleSessionSend(profile string, args []string) {
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySendFailed:
 			var codexStop *send.CodexStop
-			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || errors.As(sendErr, &codexStop) {
-				// Claude's folder-trust prompt or a Codex dialog came up after
-				// the text was typed, or the Codex pane could not be read
-				// before Enter: the message did not get through.
+			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || tmux.StoppedAtClaudeMenu(sendErr) || errors.As(sendErr, &codexStop) {
+				// Claude's folder-trust prompt, one of its menus or a Codex
+				// dialog came up after the text was typed, or the Codex pane
+				// could not be read before Enter: the message did not get
+				// through.
 				// The text may have been typed, so unlike the refusals below
 				// this is not safe to retry as it is.
 				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
@@ -3731,7 +3732,7 @@ func handleSessionSend(profile string, args []string) {
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliveryDialogBlocked:
 			// Nothing was typed: a Codex modal appeared just before typing, or
-			// Claude is at its folder-trust prompt.
+			// Claude is at its folder-trust prompt or at one of its menus.
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySocketWriteFailed:
 			// #2089: the write to the Claude messaging socket started and
@@ -5079,6 +5080,10 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 			res.delivery, res.reasonCode = deliveryDialogBlocked, reasonTrustPrompt
 			return res, tmux.ErrClaudeTrustPrompt
 		}
+		if guard.Menu {
+			res.delivery, res.reasonCode = deliveryDialogBlocked, send.ClaudeMenu
+			return res, tmux.ErrClaudeMenu
+		}
 		if guard.Refused {
 			res.delivery = deliveryComposerBlocked
 			return res, fmt.Errorf("message not sent: composer is occupied or unreadable; existing draft preserved")
@@ -5109,6 +5114,8 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 		// The prompt came up after the guard's look: before the first key
 		// (dialog_blocked), or after the text (send_failed).
 		res.reasonCode = reasonTrustPrompt
+	case tmux.StoppedAtClaudeMenu(err):
+		res.reasonCode = send.ClaudeMenu
 	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
 		// A guarded send refused before typing (composer_blocked).
 		res.reasonCode = reasonAgentPaneUnconfirmed
@@ -5411,7 +5418,7 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 		if errors.Is(err, tmux.ErrCanonicalLineOverflow) {
 			return deliveryLineTooLong, fmt.Errorf("message not delivered: %w", err)
 		}
-		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
+		if errors.Is(err, tmux.ErrClaudeTrustPrompt) || errors.Is(err, tmux.ErrClaudeMenu) {
 			return deliveryDialogBlocked, err
 		}
 		// A guarded Claude send that can't confirm the session's Claude pane

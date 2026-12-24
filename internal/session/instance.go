@@ -8146,7 +8146,7 @@ func (i *Instance) autoConfirmClaudeResumePicker() {
 	if err != nil {
 		return
 	}
-	_, _ = autoResolveClaudeResumePicker(ctx, pane, pane, autoResumeOptions{
+	_, _ = autoResolveClaudeResumePicker(ctx, pane, resumePickerPane{pane}, autoResumeOptions{
 		PollInterval: 250 * time.Millisecond,
 		Timeout:      3 * time.Second,
 	})

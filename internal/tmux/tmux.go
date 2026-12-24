@@ -6399,10 +6399,20 @@ func (s *Session) SendKeysAndEnter(keys string) error {
 	if err != nil {
 		return err
 	}
-	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil)
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil, false)
 }
 
-// SendKeysAndEnterToWindow is SendKeysAndEnter aimed at a specific tmux window
+// AnswerMenu is SendKeysAndEnter for keys that answer an open menu on purpose.
+// It is the one send to the session that Claude's menus don't stop.
+func (s *Session) AnswerMenu(keys string) error {
+	target, err := s.sendTarget()
+	if err != nil {
+		return err
+	}
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil, true)
+}
+
+// SendKeysAndEnterToWindow is AnswerMenu aimed at a specific tmux window
 // index rather than the session's active window. Quick-approve (#1369) uses it
 // to deliver "1"+Enter to the exact window showing a Claude prompt, which is
 // often not the active one in a multi-window session. For a Claude-compatible
@@ -6417,7 +6427,7 @@ func (s *Session) SendKeysAndEnterToWindow(windowIndex int, keys string) error {
 		}
 		target = paneID
 	}
-	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil)
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, nil, nil, true)
 }
 
 // PostPasteCheck inspects the pane immediately after the body has been staged
@@ -6446,12 +6456,13 @@ func (s *Session) SendKeysAndEnterChecked(keys string, capture func() (string, e
 	if err != nil {
 		return err
 	}
-	return s.sendKeysAndEnterCheckedToTarget(target, keys, capture, check)
+	return s.sendKeysAndEnterCheckedToTarget(target, keys, capture, check, false)
 }
 
 // sendKeysAndEnterCheckedToTarget is the shared implementation behind
-// SendKeysAndEnter, SendKeysAndEnterToWindow and SendKeysAndEnterChecked.
-func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture func() (string, error), check PostPasteCheck) error {
+// SendKeysAndEnter, AnswerMenu, SendKeysAndEnterToWindow and
+// SendKeysAndEnterChecked. answersMenu sends keys into a Claude menu too.
+func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture func() (string, error), check PostPasteCheck, answersMenu bool) error {
 	s.invalidateCache()
 	// Every step must use one pane. A session-name target is re-resolved by
 	// tmux on EVERY command, so the probe, the body and the Enter are three
@@ -6476,7 +6487,7 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		target = s.pinPane(target)
 	}
 	// Before the insert-mode Escape below, which would also answer the prompt.
-	if err := s.refuseAtClaudeTrustPrompt(target); err != nil {
+	if err := s.refuseAtClaudeDialog(target, answersMenu); err != nil {
 		return err
 	}
 	// Guarantee the composer is in insert mode BEFORE the paste so a vim
@@ -6506,9 +6517,12 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 			return fmt.Errorf("prompt delivery check withheld the submit")
 		}
 	}
-	// The prompt can also come up while the text is being typed.
-	if s.refuseAtClaudeTrustPrompt(target) != nil {
+	// A dialog can also come up while the text is being typed.
+	switch s.refuseAtClaudeDialog(target, answersMenu) {
+	case ErrClaudeTrustPrompt:
 		return ErrClaudeTrustPromptAfterText
+	case ErrClaudeMenu:
+		return ErrClaudeMenuAfterText
 	}
 	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
 	// the paste keeps us in insert; re-escaping here would drop back to normal
@@ -6539,7 +6553,7 @@ func (s *Session) sendTextOnlyToTarget(target, content string) error {
 	if s.claudeTrustGuard.Load() && !strings.HasPrefix(target, "%") {
 		return fmt.Errorf("%w: %q is not a pane ID", ErrAgentPaneUnconfirmed, target)
 	}
-	if err := s.refuseAtClaudeTrustPrompt(target); err != nil {
+	if err := s.refuseAtClaudeDialog(target, false); err != nil {
 		return err
 	}
 	return s.sendKeysChunkedToTarget(target, content)

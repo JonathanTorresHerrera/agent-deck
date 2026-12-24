@@ -1302,7 +1302,7 @@ func sendQuickApprove(inst *session.Instance, windowIndex int) error {
 		return nil
 	}
 	if windowIndex < 0 {
-		return tmuxSess.SendKeysAndEnter("1")
+		return tmuxSess.AnswerMenu("1")
 	}
 	return tmuxSess.SendKeysAndEnterToWindow(windowIndex, "1")
 }
@@ -14505,6 +14505,9 @@ func deliverToConductorPaneGuarded(p guardableConductorPane, msg string, guardOp
 	guard := send.GuardComposerDraft(p, guardOpts)
 	if guard.TrustPrompt {
 		return tmux.ErrClaudeTrustPrompt
+	}
+	if guard.Menu {
+		return tmux.ErrClaudeMenu
 	}
 	if guard.Refused {
 		return fmt.Errorf("message not sent: composer is occupied or unreadable; existing draft preserved")

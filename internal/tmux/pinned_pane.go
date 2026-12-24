@@ -168,23 +168,38 @@ func (p *PinnedPane) PaneLineCapacity() (int, bool) {
 }
 
 func (p *PinnedPane) SendKeysAndEnter(keys string) error {
-	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, nil, nil)
+	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, nil, nil, false)
 }
 
 func (p *PinnedPane) SendKeysAndEnterChecked(keys string, capture func() (string, error), check PostPasteCheck) error {
-	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, capture, check)
+	return p.sendKeysAndEnterCheckedToTarget(p.target, keys, capture, check, false)
 }
 
 func (p *PinnedPane) SendKeysChunked(content string) error {
 	return p.sendTextOnlyToTarget(p.target, content)
 }
 
-// SendEnter presses Enter in the pane. At Claude's folder-trust prompt it
-// presses nothing at all, not even the Escape that puts a vim-mode composer in
-// insert mode, and returns ErrClaudeTrustPrompt: either key would answer the
-// prompt.
+// SendEnter presses Enter in the pane, to submit text that was typed before. At
+// Claude's folder-trust prompt it presses nothing at all, not even the Escape
+// that puts a vim-mode composer in insert mode, and returns
+// ErrClaudeTrustPrompt: either key would answer the prompt. At one of Claude's
+// menus it returns ErrClaudeMenuAfterText.
 func (p *PinnedPane) SendEnter() error {
-	if err := p.refuseAtClaudeTrustPrompt(p.target); err != nil {
+	return p.pressEnter(false)
+}
+
+// AnswerMenuWithEnter is SendEnter for a menu whose selected option the caller
+// has read and wants.
+func (p *PinnedPane) AnswerMenuWithEnter() error {
+	return p.pressEnter(true)
+}
+
+func (p *PinnedPane) pressEnter(answersMenu bool) error {
+	switch err := p.refuseAtClaudeDialog(p.target, answersMenu); err {
+	case nil:
+	case ErrClaudeMenu:
+		return ErrClaudeMenuAfterText
+	default:
 		return err
 	}
 	p.ensureInsertModeOnTarget(p.target)

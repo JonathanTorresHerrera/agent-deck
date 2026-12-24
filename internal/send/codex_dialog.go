@@ -52,6 +52,11 @@ var codexMenuFooters = []string{
 	"press enter to confirm or esc to go back",
 	"enter continue · esc skip",
 	"enter to continue · esc to skip",
+	// A question that takes a typed answer. Its answer row looks like the input
+	// box, so a message would be submitted as the answer.
+	"enter to submit answer",
+	"enter to submit all",
+	"enter to submit |",
 }
 
 func codexTailLines(content string, n int) []string {

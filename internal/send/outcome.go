@@ -54,6 +54,10 @@ const (
 // send refused because the session's Claude pane could not be confirmed.
 const AgentPaneUnconfirmed = "agent_pane_unconfirmed"
 
+// ClaudeMenu is the reason code, and the stopped_by value, for a send that one
+// of Claude's menus stopped (tmux.StoppedAtClaudeMenu).
+const ClaudeMenu = "claude_menu"
+
 // ProcessAccountMismatch is the reason code, and the stopped_by value, for a
 // message held back because the session's new Claude process runs on another
 // account than the one it was launched with. Nothing was typed.
