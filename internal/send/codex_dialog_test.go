@@ -73,6 +73,20 @@ const codexTrustPane = `> You are running Codex in /tmp/scratch
   Press enter to continue
 `
 
+// codexUpdateSmallPane is Codex's own v0.179.0 snapshot of its update prompt in
+// a pane of 28x12, where the versions and the footer wrap.
+const codexUpdateSmallPane = `  Update available · 0.0.0
+  → 9.9.9
+  Release notes:
+  https://github.com/opena
+  i/codex/releases/latest
+↑
+› 3. Skip until next version
+
+  enter continue · esc
+  skip
+`
+
 // codexQuestionPane is Codex asking for a typed answer, in the shape of its own
 // v0.179.0 screen snapshots. The answer's row looks like the input box, and
 // there are no numbered options.
@@ -93,7 +107,11 @@ func TestDetectCodexDialog(t *testing.T) {
 		{"typed answer", codexQuestionPane("enter to submit answer | esc to interrupt"), CodexDialogMenu},
 		{"last typed answer", codexQuestionPane("enter to submit all | ⌃p / ⌃n change question | esc to interrupt"), CodexDialogMenu},
 		{"typed answer for an MCP server", codexQuestionPane("enter to submit | esc to cancel"), CodexDialogMenu},
+		{"typed answer for an MCP server, wrapped footer", codexQuestionPane("enter to submit\n  esc to cancel"), CodexDialogMenu},
+		{"typed answer for an MCP server, after an error", codexQuestionPane("Enter a value of at most 9. | enter to submit\n  ⌃p / ⌃n change field | f6 to decline | esc to cancel"), CodexDialogMenu},
+		{"update prompt, 28x12", codexUpdateSmallPane, CodexDialogUpdatePrompt},
 		{"idle composer", codexIdleComposerPane, ""},
+		{"idle composer under a reply about a form", "• Fill in the form and press enter to submit\n  the answers.\n\n" + codexIdleComposerPane, ""},
 		{"busy turn", codexBusyPane, ""},
 		{"a draft that starts with a number", codexDraftListPane, ""},
 	}
