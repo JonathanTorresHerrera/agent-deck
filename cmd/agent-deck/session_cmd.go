@@ -3707,9 +3707,11 @@ func handleSessionSend(profile string, args []string) {
 		case deliveryNoEvidence:
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySendFailed:
-			if tmux.StoppedAtClaudeTrustPrompt(sendErr) {
-				// Claude's folder-trust prompt came up after the text was
-				// typed: positive evidence the message did not get through.
+			var codexStop *codexSendStop
+			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || errors.As(sendErr, &codexStop) {
+				// Claude's folder-trust prompt or a Codex dialog came up after
+				// the text was typed, or the Codex pane could not be read
+				// before Enter: the message did not get through.
 				// The text may have been typed, so unlike the refusals below
 				// this is not safe to retry as it is.
 				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
@@ -4295,7 +4297,9 @@ const (
 	deliveryNoEvidence = "no_evidence"
 	// deliverySendFailed: the initial tmux send-keys itself failed, or (reason
 	// trust_prompt) Claude's folder-trust prompt came up after the text was
-	// typed. The text may have been typed.
+	// typed, or (reason the dialog's kind, or pane_unreadable) a Codex dialog
+	// did, or the Codex pane couldn't be read then. The text may have been
+	// typed.
 	deliverySendFailed = "send_failed"
 	// deliveryComposerBlocked: no input sent because composer safety was not
 	// established, (reason agent_pane_unconfirmed) the session's Claude pane
@@ -5039,10 +5043,18 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 	// modal or a live turn that appeared since the send's gate refuses with
 	// nothing typed.
 	if tun.codexLastMoment && session.IsCodexCompatible(tool) {
+		pinned, err := pinCodexForSend(target)
+		if err != nil {
+			res.delivery, res.reasonCode = deliveryComposerBlocked, reasonPaneUnreadable
+			return res, err
+		}
+		target = pinned
 		if delivery, reasonCode, err := codexLastMomentGate(target); err != nil {
 			res.delivery, res.reasonCode = delivery, reasonCode
 			return res, err
 		}
+		// Looks again right before the text, and before Enter.
+		tun.retry.codexGuard = true
 	}
 
 	if noWait && claudeLike {
@@ -5089,7 +5101,10 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 	}
 	delivery, err := sendWithRetryTarget(target, message, skipClaudeDeliveryVerify(tool), tun.retry)
 	res.delivery = delivery
+	var codexStop *codexSendStop
 	switch {
+	case errors.As(err, &codexStop):
+		res.reasonCode = codexStop.reasonCode
 	case tmux.StoppedAtClaudeTrustPrompt(err):
 		// The prompt came up after the guard's look: before the first key
 		// (dialog_blocked), or after the text (send_failed).
@@ -5226,6 +5241,10 @@ type sendRetryOptions struct {
 	checkDelay     time.Duration
 	maxFullResends int // Legacy option; full-body interrupt/resend recovery is disabled.
 	tool           string
+
+	// codexGuard makes a Codex send look at the pane right before the text and
+	// again before Enter. executeSend sets it with its own gate.
+	codexGuard bool
 
 	// expectedPasteBreaks, when > 0, is send.ExpectedPasteMarkerLineBreaks
 	// for this message: the number of hard line breaks Claude's composer
@@ -5373,7 +5392,18 @@ func sendWithRetryTarget(target sendRetryTarget, message string, skipVerify bool
 	// is the target taking this message up (submitted).
 	hookBusyBeforeSend := opts.hookBusyNow()
 
-	if err := sendInitialKeysChecked(target, message, opts.expectedPasteBreaks); err != nil {
+	var err error
+	if opts.codexGuard {
+		// The baseline takes a capture and a status read, long enough for a
+		// modal to come up after executeSend's gate. Nothing is typed yet.
+		if delivery, reasonCode, gateErr := codexLastMomentGate(target); gateErr != nil {
+			return delivery, &codexSendStop{reasonCode, gateErr}
+		}
+		err = target.SendKeysAndEnterChecked(message, target.CapturePaneFresh, codexBeforeEnterCheck(target, message))
+	} else {
+		err = sendInitialKeysChecked(target, message, opts.expectedPasteBreaks)
+	}
+	if err != nil {
 		// A refused over-long line is a distinct, actionable outcome: the
 		// transport typed nothing, so the composer is untouched and the
 		// caller must not retry the same body against the same pane

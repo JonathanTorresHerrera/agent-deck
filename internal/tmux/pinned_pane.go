@@ -18,8 +18,9 @@ var ErrAgentPaneUnconfirmed = errors.New("can't confirm the session's Claude pan
 // pinned to Claude's pane, confirmed when the send began: everything the send
 // types and everything it reads, the status included, uses that pane and no
 // other, so a window or pane that a person opens or focuses meanwhile can't
-// make the send check one pane and type into another. For other tools nothing
-// is pinned (see PinForSend). Everything else is still the Session's.
+// make the send check one pane and type into another. For other tools
+// PinForSend pins nothing; PinActivePane pins all but the status. Everything
+// else is still the Session's.
 type PinnedPane struct {
 	*Session
 	target string
@@ -63,6 +64,21 @@ func (s *Session) PinForSend() (*PinnedPane, error) {
 			resolvedPatterns: s.resolvedPatterns,
 		},
 	}, nil
+}
+
+// PinActivePane pins a send to the pane that is the session's active one now.
+// It is for a tool PinForSend doesn't pin: the send then reads and types in one
+// pane, even if a person opens or focuses another one meanwhile. The status is
+// still the Session's. If tmux can't name the pane, nothing may be typed.
+func (s *Session) PinActivePane() (*PinnedPane, error) {
+	paneID, err := s.resolvePaneID(s.Name)
+	if err != nil {
+		return nil, fmt.Errorf("can't tell which pane is active: %s", tmuxErrorText(err))
+	}
+	if !strings.HasPrefix(paneID, "%") {
+		return nil, errors.New("can't tell which pane is active: tmux named none")
+	}
+	return &PinnedPane{Session: s, target: paneID}, nil
 }
 
 // sendTarget is where a text send made on the Session itself goes: Claude's
@@ -124,6 +140,14 @@ func (s *Session) pinPane(target string) string {
 // PinForSend returns p: a send that is already pinned stays on its pane.
 func (p *PinnedPane) PinForSend() (*PinnedPane, error) { return p, nil }
 
+// PinActivePane returns p if it is already pinned to a pane.
+func (p *PinnedPane) PinActivePane() (*PinnedPane, error) {
+	if strings.HasPrefix(p.target, "%") {
+		return p, nil
+	}
+	return p.Session.PinActivePane()
+}
+
 func (p *PinnedPane) CapturePaneFresh() (string, error) {
 	return p.capturePaneFreshFrom(p.target)
 }
@@ -172,10 +196,10 @@ func (p *PinnedPane) SendCtrlC() error {
 // carries no cue), read with the history kept across this pin's calls, as the
 // Session's status keeps it (see judgeFrame). The Session's status reads the
 // session's active pane, so it can describe a pane other than the one the
-// send types into. This one never reports "starting". Without a pin it is the
-// Session's status.
+// send types into. This one never reports "starting". Without a judge, so for
+// every tool but Claude, it is the Session's status.
 func (p *PinnedPane) GetStatus() (string, error) {
-	if p.target == p.Name {
+	if p.judge == nil {
 		return p.Session.GetStatus()
 	}
 	out, err := p.runBoundedOutput("display-message", "-t", p.target, "-p", tmuxFmt("#{pane_dead}", "#{pane_title}"))

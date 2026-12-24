@@ -128,3 +128,31 @@ func TestGenericCodexPromptDetectorMistakesTheUpdatePromptForAComposer(t *testin
 		t.Fatal("dialog gate missed the update prompt the prompt detector accepts")
 	}
 }
+
+func TestCodexDialogOverMessage(t *testing.T) {
+	const list = "1. fix the parser and keep its error text the same\n2. run the linter"
+	// The input box wraps the first item and indents what follows it.
+	const listPane = "• Done.\n\n› 1. fix the parser and keep its\n  error text the same\n  2. run the linter\n\n  gpt-5.5 high · ~/scratch\n"
+	if _, ok := DetectCodexDialog(listPane); !ok {
+		t.Fatal("DetectCodexDialog no longer reads a typed list as a menu, so this test proves nothing")
+	}
+	// An earlier list scrolled just out of the detector's reach must stay out
+	// of it when the message's own rows are masked.
+	older := "› 1. an older list\n  2. with two items\n" + strings.Repeat("• row\n", 16)
+	for _, tc := range []struct{ name, pane, message, kind string }{
+		{"the message is a list", listPane, list, ""},
+		{"an older list above it", older + listPane, list, ""},
+		{"trust prompt", codexTrustPane, list, CodexDialogTrust},
+		{"update prompt", codexUpdateModalPane, list, CodexDialogUpdatePrompt},
+		{"approval prompt", codexApprovalPane, list, CodexDialogApproval},
+		{"approval prompt, short message", codexApprovalPane, "Yes", CodexDialogApproval},
+		{"idle input box", codexIdleComposerPane, list, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialog, ok := CodexDialogOverMessage(tc.pane, tc.message)
+			if ok != (tc.kind != "") || dialog.Kind != tc.kind {
+				t.Fatalf("dialog = %+v (ok=%v), want kind %q", dialog, ok, tc.kind)
+			}
+		})
+	}
+}
