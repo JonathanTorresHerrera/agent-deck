@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/git"
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/telemetry"
 	"github.com/asheshgoplani/agent-deck/internal/vcs"
@@ -81,10 +82,13 @@ func launchMessageStopped(storage *session.Storage, id, launchKey string) {
 }
 
 // sendLaunchMessage sends a --no-wait launch's message to the session's pane
-// and checks that Claude took it. A message that Claude's folder-trust prompt
-// or an unconfirmed Claude pane stopped returns an error that says so
-// (core.MessageStopped).
+// and checks that the agent took it. A message that Claude's folder-trust
+// prompt, an unconfirmed Claude pane or a look at the Codex pane stopped returns
+// an error that says so (core.MessageStopped).
 func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
+	if session.IsCodexCompatible(tool) {
+		return sendCodexLaunchMessage(pane, message)
+	}
 	// #1777 provenance probe: a freshly launched session has an empty
 	// composer, so a "[Pasted text …]" marker appearing during verification
 	// is this prompt's own collapse and the Enter nudge stays attributable.
@@ -118,6 +122,24 @@ func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
 	}
 	if session.IsClaudeCompatible(tool) {
 		err = trustPromptStopNow(target, err)
+	}
+	return err
+}
+
+// sendCodexLaunchMessage waits until the new Codex shows its input box, and
+// types the message once. The check after a Claude launch types it again when it
+// can't tell that it arrived, and by then a Codex dialog can be open.
+func sendCodexLaunchMessage(pane sendRetryTarget, message string) error {
+	target, err := pinCodexForSend(pane)
+	if err != nil {
+		return err
+	}
+	if err := send.AwaitCodexInput(target, send.CodexInputWait, noteCodexUpdateSkipped); err != nil {
+		return err
+	}
+	submitted, err := send.SubmitToCodex(target, message, 2*time.Second)
+	if err == nil && !submitted {
+		fmt.Fprintln(os.Stderr, "warning: launch prompt may not have been submitted: agent-deck could not confirm that Codex took it")
 	}
 	return err
 }

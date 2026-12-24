@@ -8,6 +8,7 @@ import (
 
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect"
 	"github.com/asheshgoplani/agent-deck/internal/ctxinspect/verify"
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // parityTestView returns the minimal view the parity renderer needs.
@@ -272,6 +273,12 @@ func (f *fakeContextLiveSession) SendCtrlC() error                  { f.ctrlC++;
 func (f *fakeContextLiveSession) SendKeysAndEnter(keys string) error {
 	f.sentEnter = keys
 	return nil
+}
+func (f *fakeContextLiveSession) SendKeysAndEnterChecked(keys string, capture func() (string, error), check tmux.PostPasteCheck) error {
+	if ok, err := check(capture()); !ok {
+		return err
+	}
+	return f.SendKeysAndEnter(keys)
 }
 func (f *fakeContextLiveSession) SendKeysChunked(keys string) error {
 	if f.chunkedErr != nil {

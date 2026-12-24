@@ -71,7 +71,7 @@ const (
 	// the queue worker owns longer waits and retries a target_busy refusal.
 	codexQueueWorkerBusyWait = 30 * time.Second
 	// codexUpdateSkipVerify bounds the check that Escape closed the prompt.
-	codexUpdateSkipVerify = 3 * time.Second
+	codexUpdateSkipVerify = send.CodexUpdateSkipVerify
 )
 
 // codexEvidencePastFence is the delivery evidence for the send that captured
@@ -187,49 +187,19 @@ func probeCodexDelivery(inst *session.Instance, target paneCapturer, rollout *se
 	return decideCodexDelivery(pane, hookBusy, hookKnown, rollout)
 }
 
-type codexKeyTarget interface {
-	paneCapturer
-	SendNamedKey(key string) error
+type codexKeyTarget = send.CodexKeyPane
+
+// skipCodexUpdatePrompt is send.SkipCodexUpdatePrompt with a note on stderr.
+func skipCodexUpdatePrompt(target codexKeyTarget, verify time.Duration) (send.CodexDialog, bool, error) {
+	dialog, skipped, err := send.SkipCodexUpdatePrompt(target, verify)
+	if skipped {
+		noteCodexUpdateSkipped(dialog)
+	}
+	return dialog, skipped, err
 }
 
-// skipCodexUpdatePrompt answers Codex's startup update prompt with Escape,
-// which the prompt's own footer ("enter continue · esc skip") defines as
-// Skip. It acts only on the complete prompt shape, verifies the prompt
-// closed, and never sends Enter or a digit, so it can never choose "Update
-// now" (JT: never auto-accept updates). AGENTDECK_CODEX_UPDATE_SKIP=0
-// disables it; the send then refuses with dialog_blocked instead.
-func skipCodexUpdatePrompt(target codexKeyTarget, verify time.Duration) (send.CodexDialog, bool, error) {
-	if os.Getenv("AGENTDECK_CODEX_UPDATE_SKIP") == "0" {
-		return send.CodexDialog{}, false, nil
-	}
-	raw, err := target.CapturePaneFresh()
-	if err != nil {
-		return send.CodexDialog{}, false, err
-	}
-	dialog, ok := send.IsCodexUpdatePrompt(tmux.StripANSI(raw))
-	if !ok {
-		return send.CodexDialog{}, false, nil
-	}
-	if err := target.SendNamedKey("Escape"); err != nil {
-		return dialog, false, fmt.Errorf("send Escape to the Codex update prompt: %w", err)
-	}
-	deadline := time.Now().Add(verify)
-	for {
-		time.Sleep(200 * time.Millisecond)
-		raw, err := target.CapturePaneFresh()
-		if err == nil {
-			content := tmux.StripANSI(raw)
-			if _, still := send.IsCodexUpdatePrompt(content); !still {
-				if d, open := send.DetectCodexDialog(content); !open || d.Kind != send.CodexDialogUpdatePrompt {
-					fmt.Fprintf(os.Stderr, "Note: skipped the Codex update prompt (%s → %s) with Escape; no update was installed\n", dialog.From, dialog.To)
-					return dialog, true, nil
-				}
-			}
-		}
-		if !time.Now().Before(deadline) {
-			return dialog, false, fmt.Errorf("the Codex update prompt (%s → %s) is still open after Escape", dialog.From, dialog.To)
-		}
-	}
+func noteCodexUpdateSkipped(dialog send.CodexDialog) {
+	fmt.Fprintf(os.Stderr, "Note: skipped the Codex update prompt (%s → %s) with Escape; no update was installed\n", dialog.From, dialog.To)
 }
 
 // codexVerdictRefusal is the nothing-typed refusal for an undeliverable
@@ -268,7 +238,7 @@ func waitForCodexDeliverable(inst *session.Instance, target codexKeyTarget, budg
 // reasonPaneUnreadable: the Codex pane could not be read right before typing,
 // so composer safety was not established (delivery composer_blocked), or right
 // before Enter, when the text may have been typed (delivery send_failed).
-const reasonPaneUnreadable = "pane_unreadable"
+const reasonPaneUnreadable = send.PaneUnreadable
 
 // codexLastMomentCaptureAttempts bounds the re-reads of a pane whose capture
 // failed before the gate gives up and refuses.
@@ -289,58 +259,19 @@ func readCodexPaneSettled(target paneCapturer) codexPaneState {
 	return pane
 }
 
-// activePanePinner is a pane that a Codex send can be pinned to.
-type activePanePinner interface {
-	PinActivePane() (*tmux.PinnedPane, error)
-}
-
 // pinCodexForSend keeps a Codex send on one pane, so that the pane it checks
 // is the pane it types into. A target that can't be pinned is returned as it
 // is.
 func pinCodexForSend(target sendRetryTarget) (sendRetryTarget, error) {
-	pinner, ok := target.(activePanePinner)
+	pinner, ok := target.(send.CodexPinner)
 	if !ok {
 		return target, nil
 	}
-	pinned, err := pinner.PinActivePane()
+	pinned, err := send.PinCodexPane(pinner)
 	if err != nil {
-		return nil, fmt.Errorf("the Codex pane could not be found right before typing; nothing was typed: %w", err)
+		return nil, err
 	}
 	return pinned, nil
-}
-
-// codexSendStop is a Codex send that its look at the pane stopped. The delivery
-// returned with it says whether the text may have been typed.
-type codexSendStop struct {
-	reasonCode string
-	err        error
-}
-
-func (e *codexSendStop) Error() string { return e.err.Error() }
-func (e *codexSendStop) Unwrap() error { return e.err }
-
-// codexBeforeEnterCheck is the look at a Codex pane between the text and Enter.
-// A modal that came up since the gate would take that Enter as its answer, and
-// its default can be "Trust and continue", "Update now" or "Yes, proceed". It
-// fails closed like the gate, and it presses nothing: by now the text may have
-// been typed, so the send is not safe to repeat. A running turn is no reason to
-// stop here, because Codex keeps the text for that turn.
-func codexBeforeEnterCheck(target paneCapturer, message string) tmux.PostPasteCheck {
-	return func(raw string, captureErr error) (bool, error) {
-		for attempt := 1; captureErr != nil && attempt < codexLastMomentCaptureAttempts; attempt++ {
-			time.Sleep(100 * time.Millisecond)
-			raw, captureErr = target.CapturePaneFresh()
-		}
-		if captureErr != nil {
-			return false, &codexSendStop{reasonPaneUnreadable, fmt.Errorf(
-				"the Codex pane could not be read before Enter; the text may have been typed, but it was not submitted: %w", captureErr)}
-		}
-		if dialog, open := send.CodexDialogOverMessage(tmux.StripANSI(raw), message); open {
-			return false, &codexSendStop{dialog.Kind, fmt.Errorf(
-				"a Codex dialog appeared while the message was being typed (%s); its text may have been typed, but Enter was not pressed. Answer the dialog in the session", dialog.Line)}
-		}
-		return true, nil
-	}
 }
 
 // codexLastMomentGate is the check executeSend makes right before typing,

@@ -13,9 +13,10 @@ import (
 
 // A message can be stopped with nothing wrong with its session: Claude's
 // folder-trust prompt stopped it, the session's Claude pane couldn't be
-// confirmed, or its new Claude process runs on another account than it was
-// launched with. session.start then keeps the session and says what stopped
-// the message, with the delivery and reason code that `session send` reports.
+// confirmed, a look at its Codex pane stopped it, or its new Claude process runs
+// on another account than it was launched with. session.start then keeps the
+// session and says what stopped the message, with the delivery and reason code
+// that `session send` reports.
 func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cause            error
@@ -24,6 +25,8 @@ func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 		"trust prompt, nothing typed": {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPrompt), "dialog_blocked", send.CodexDialogTrust},
 		"trust prompt, maybe typed":   {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPromptAfterText), "send_failed", send.CodexDialogTrust},
 		"pane unconfirmed":            {fmt.Errorf("%w: no live first pane", tmux.ErrAgentPaneUnconfirmed), "composer_blocked", send.AgentPaneUnconfirmed},
+		"Codex dialog, nothing typed": {fmt.Errorf("start: %w", &send.CodexStop{Delivery: "dialog_blocked", ReasonCode: send.CodexDialogUpdatePrompt, Err: errors.New("a dialog is open")}), "dialog_blocked", send.CodexDialogUpdatePrompt},
+		"Codex dialog, maybe typed":   {fmt.Errorf("start: %w", &send.CodexStop{Delivery: "send_failed", ReasonCode: send.CodexDialogTrust, Err: errors.New("a dialog opened")}), "send_failed", send.CodexDialogTrust},
 		"process on another account":  {&session.ProcessAccountMismatchError{SessionID: "s-1"}, "composer_blocked", send.ProcessAccountMismatch},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -44,7 +47,11 @@ func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 			}
 		})
 	}
-	for name, err := range map[string]error{"another error": errors.New("tmux failed"), "no error": nil} {
+	for name, err := range map[string]error{
+		"another error":      errors.New("tmux failed"),
+		"no error":           nil,
+		"Codex pane is gone": &send.CodexStop{Delivery: "composer_blocked", ReasonCode: send.PaneUnreadable, Err: fmt.Errorf("capture: %w", tmux.ErrCaptureGone)},
+	} {
 		if MessageStopped(err) {
 			t.Errorf("%s: MessageStopped = true: a failed start would keep its session", name)
 		}

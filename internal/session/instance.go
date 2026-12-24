@@ -6039,7 +6039,22 @@ func (i *Instance) sendMessageWhenReady(message string) error {
 		if errors.Is(err, tmux.ErrClaudeTrustPrompt) {
 			return err
 		}
+		if IsCodexCompatible(i.Tool) {
+			// A dialog can be what kept Codex from getting ready. It stopped
+			// the message, not the start.
+			var stop *send.CodexStop
+			if look := send.AwaitCodexInput(i.tmuxSession, 0, nil); errors.As(look, &stop) && stop.Delivery == "dialog_blocked" {
+				return look
+			}
+		}
 		return fmt.Errorf("timeout waiting for agent to be ready")
+	}
+	if IsCodexCompatible(i.Tool) {
+		// The selected option of a Codex dialog looks like an input box to the
+		// wait above, and the Enter that submits the message would accept it.
+		return send.SendToCodex(i.tmuxSession, message, send.CodexInputWait, func(dialog send.CodexDialog) {
+			sessionLog.Info("codex_update_prompt_skipped", slog.String("from", dialog.From), slog.String("to", dialog.To))
+		})
 	}
 	// From here on, every look and every key uses the same pane. For Claude
 	// that is its own pane, and if tmux can't confirm it nothing is sent: the

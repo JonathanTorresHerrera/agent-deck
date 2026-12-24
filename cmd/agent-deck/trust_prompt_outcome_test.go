@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/send"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
@@ -74,6 +75,7 @@ func TestSplitTrustPromptStop(t *testing.T) {
 func TestSplitLaunchSendStop(t *testing.T) {
 	refusal := fmt.Errorf("%w: the pane is dead", tmux.ErrAgentPaneUnconfirmed)
 	prompt := fmt.Errorf("send: %w", tmux.ErrClaudeTrustPromptAfterText)
+	codexStop := &send.CodexStop{Delivery: deliveryNotReady, ReasonCode: reasonReadinessTimeout, Err: errors.New("no input box")}
 	for name, tc := range map[string]struct {
 		err      error
 		paneGone bool
@@ -82,6 +84,8 @@ func TestSplitLaunchSendStop(t *testing.T) {
 		"pane refusal, pane gone": {refusal, true, false},
 		"pane refusal, pane live": {refusal, false, true},
 		"trust prompt, pane gone": {prompt, true, true},
+		"Codex stop, pane gone":   {codexStop, true, false},
+		"Codex stop, pane live":   {codexStop, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			messageErr, startErr := splitLaunchSendStop(tc.err, tc.paneGone)
