@@ -97,6 +97,9 @@ type ComposerGuardResult struct {
 	// draft. Refused is set with it, and callers report
 	// tmux.ErrClaudeTrustPrompt.
 	TrustPrompt bool
+	// Menu means the refusal is one of Claude's menus, not a draft. Refused is
+	// set with it, and callers report tmux.ErrClaudeMenu.
+	Menu bool
 	// Legacy delivery metadata remains zero: operator input is preserved in
 	// place, never saved, cleared, or restored by automated delivery.
 	SavedDraft   string
@@ -199,5 +202,5 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 	if err == nil && composerProvenanceFree(raw, strip) {
 		return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 	}
-	return ComposerGuardResult{Held: time.Since(start), Refused: true}
+	return ComposerGuardResult{Held: time.Since(start), Refused: true, Menu: err == nil && tmux.ClaudeMenuOpen(raw)}
 }

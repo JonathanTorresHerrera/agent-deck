@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
 // trustPromptText is Claude's full-screen folder-trust prompt, with "No, exit"
@@ -142,7 +144,7 @@ func TestClaudeTrustPrompt_NothingIsTypedOrPressed(t *testing.T) {
 // The prompt can also come up while the text is being typed. Enter must still
 // not answer it, and the error must not claim that nothing was sent.
 func TestClaudeTrustPrompt_NoEnterIfItComesUpDuringTyping(t *testing.T) {
-	assertNoEnterIfItComesUp(t, trustPromptText(">"), "Esc to cancel")
+	assertNoEnterIfItComesUp(t, trustPromptText(">"), "Esc to cancel", "folder-trust prompt")
 }
 
 // Claude can ignore that text and cover the key hint with a message, so the
@@ -150,35 +152,38 @@ func TestClaudeTrustPrompt_NoEnterIfItComesUpDuringTyping(t *testing.T) {
 func TestClaudeTrustPrompt_NoEnterIfTheTextCoversItsHint(t *testing.T) {
 	for _, message := range []string{"wait a second, then press again", "↓ after a second"} {
 		t.Run(message, func(t *testing.T) {
-			assertNoEnterIfItComesUp(t, coveredTrustPromptText(message), "Not answered yet")
+			assertNoEnterIfItComesUp(t, coveredTrustPromptText(message), "Not answered yet", "folder-trust prompt")
 		})
 	}
 }
 
 // assertNoEnterIfItComesUp sends text to a pane whose first byte brings up
-// prompt. It waits until shows is on screen before the check for Enter.
-func assertNoEnterIfItComesUp(t *testing.T, prompt, shows string) {
+// prompt. It waits until shows is on screen before the check for Enter, and
+// requires an error that contains names.
+func assertNoEnterIfItComesUp(t *testing.T, prompt, shows, names string) {
 	t.Helper()
 	inst, keys := startKeyLogPaneRunning(t, "claude", prompt, screenOnFirstByte)
 	pane := inst.tmuxSession
-	untilPromptIsUp := func(string, error) (bool, error) {
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if screen, err := pane.CapturePaneFresh(); err == nil && strings.Contains(screen, shows) {
-				return true, nil
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		return false, errors.New("the prompt never came up")
-	}
-	err := pane.SendKeysAndEnterChecked("run the tests", pane.CapturePaneFresh, untilPromptIsUp)
+	err := pane.SendKeysAndEnterChecked("run the tests", pane.CapturePaneFresh, untilShown(pane, shows))
 	assertKeysArrive(t, keys, "run the tests")
 	time.Sleep(300 * time.Millisecond)
 	if sent := keys(); strings.Contains(sent, "\r") {
-		t.Errorf("pressed Enter at the trust prompt: the pane was sent %q", sent)
+		t.Errorf("pressed Enter at the prompt: the pane was sent %q", sent)
 	}
-	if err == nil || !strings.Contains(err.Error(), "folder-trust prompt") || strings.Contains(err.Error(), "nothing was sent") {
-		t.Errorf("err = %v, want the folder-trust prompt named without claiming nothing was sent", err)
+	if err == nil || !strings.Contains(err.Error(), names) || strings.Contains(err.Error(), "nothing was sent") {
+		t.Errorf("err = %v, want the %s named without claiming nothing was sent", err, names)
+	}
+}
+
+// untilShown holds a send between its text and Enter until the pane shows text.
+func untilShown(pane *tmux.Session, text string) tmux.PostPasteCheck {
+	return func(string, error) (bool, error) {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if screen, err := pane.CapturePaneFresh(); err == nil && strings.Contains(screen, text) {
+				return true, nil
+			}
+		}
+		return false, errors.New("the pane never showed " + text)
 	}
 }
 

@@ -117,6 +117,10 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		warnTrustPrompt(warn)
 		return tmux.ErrClaudeTrustPromptAfterText
 	}
+	if capture.OK && tmux.ClaudeMenuOpen(capture.Raw) {
+		warnClaudeMenu(warn)
+		return nil
+	}
 	if attrib.EnterWouldSubmitForeignDraft(capture, tmux.StripANSI) {
 		if warn != nil {
 			fmt.Fprintln(warn, "warning: launch prompt not consumed and the composer holds unattributable content; skipping the retry so nothing unauthored is submitted")
@@ -132,6 +136,10 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		retryErr = target.SendEnter()
 	} else {
 		retryErr = target.SendKeysAndEnter(message)
+	}
+	if tmux.StoppedAtClaudeMenu(retryErr) {
+		warnClaudeMenu(warn)
+		return nil
 	}
 	// A refused retry submitted nothing, whatever the pane shows next. Any
 	// other send error is left to the poll.
@@ -177,6 +185,15 @@ func warnTruncated(warn io.Writer) {
 func warnUnknown(warn io.Writer) {
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: composer appears clear but no paste marker was visible to confirm the message arrived intact")
+	}
+}
+
+// warnClaudeMenu reports that one of Claude's menus hides whether the prompt
+// arrived. Enter was pressed once already, so Claude can have the prompt, and be
+// asking for a permission for it.
+func warnClaudeMenu(warn io.Writer) {
+	if warn != nil {
+		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: a Claude menu opened before it could be confirmed; answer the menu, then check the session before you send the prompt again")
 	}
 }
 

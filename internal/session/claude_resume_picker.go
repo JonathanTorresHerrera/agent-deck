@@ -20,6 +20,12 @@ type claudeResumePickerSender interface {
 	SendEnter() error
 }
 
+// resumePickerPane answers the picker in a pane that refuses every other Enter
+// at a menu.
+type resumePickerPane struct{ *tmux.PinnedPane }
+
+func (p resumePickerPane) SendEnter() error { return p.AnswerMenuWithEnter() }
+
 // autoResumeOptions tunes how aggressively we sample the pane after spawn.
 type autoResumeOptions struct {
 	PollInterval time.Duration

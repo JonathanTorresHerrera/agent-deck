@@ -147,8 +147,9 @@ func ClaudeTrustPromptOpen(screen string) bool {
 }
 
 // SetClaudeTrustGuard makes this session's text sends (SendKeysAndEnter and its
-// variants, SendKeysChunked) return ErrClaudeTrustPrompt at the prompt instead
-// of typing, and makes those that press Enter check for it again first. It also
+// variants, SendKeysChunked) return ErrClaudeTrustPrompt at the prompt, and
+// ErrClaudeMenu at one of Claude's menus, instead of typing, and makes those
+// that press Enter check for both again first. It also
 // keeps every such send on Claude's pane, the first pane of the first window
 // (or of the window SendKeysAndEnterToWindow names), and refuses it with
 // ErrAgentPaneUnconfirmed when tmux can't confirm that pane (see PinForSend).
@@ -158,15 +159,21 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 	s.claudeTrustGuard.Store(on)
 }
 
-// refuseAtClaudeTrustPrompt is the guard's check on target, the pane about to
-// be typed into. A screen that cannot be read refuses nothing.
-func (s *Session) refuseAtClaudeTrustPrompt(target string) error {
+// refuseAtClaudeDialog is the guard's check on target, the pane about to be
+// typed into. Claude's menus refuse a send too, with ErrClaudeMenu, unless it
+// answers one on purpose. A screen that cannot be read refuses nothing.
+func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	if !s.claudeTrustGuard.Load() {
 		return nil
 	}
 	screen, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
-	if err == nil && ClaudeTrustPromptOpen(string(screen)) {
+	switch {
+	case err != nil:
+		return nil
+	case ClaudeTrustPromptOpen(string(screen)):
 		return ErrClaudeTrustPrompt
+	case !answersMenu && ClaudeMenuOpen(string(screen)):
+		return ErrClaudeMenu
 	}
 	return nil
 }

@@ -63,8 +63,9 @@ func MessageNotSentText(id, title string, cause error) string {
 }
 
 // MessageStopped reports whether err stopped a message but left its session
-// started: Claude's folder-trust prompt stopped it, the session's Claude pane
-// could not be confirmed, a look at its Codex pane stopped it, or the new
+// started: Claude's folder-trust prompt or one of its menus stopped it, the
+// session's Claude pane could not be confirmed, a look at its Codex pane
+// stopped it, or the new
 // Claude process runs on another account than the one it was launched with
 // (session.ErrProcessAccountMismatch). A start that fails this way keeps its
 // session. If the Codex pane is gone, the session is not running either.
@@ -73,7 +74,7 @@ func MessageStopped(err error) bool {
 	if errors.As(err, &codexStop) {
 		return !errors.Is(err, tmux.ErrCaptureGone)
 	}
-	return tmux.StoppedAtClaudeTrustPrompt(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed) ||
+	return tmux.StoppedAtClaudeTrustPrompt(err) || tmux.StoppedAtClaudeMenu(err) || errors.Is(err, tmux.ErrAgentPaneUnconfirmed) ||
 		errors.Is(err, session.ErrProcessAccountMismatch)
 }
 
@@ -88,6 +89,10 @@ func MessageStopDelivery(err error) (delivery, reasonCode string) {
 		return codexStop.Delivery, codexStop.ReasonCode
 	case errors.Is(err, tmux.ErrClaudeTrustPrompt):
 		return "dialog_blocked", send.CodexDialogTrust
+	case errors.Is(err, tmux.ErrClaudeMenu):
+		return "dialog_blocked", send.ClaudeMenu
+	case errors.Is(err, tmux.ErrClaudeMenuAfterText):
+		return "send_failed", send.ClaudeMenu
 	case errors.Is(err, tmux.ErrClaudeTrustPromptAfterText):
 		return "send_failed", send.CodexDialogTrust
 	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
