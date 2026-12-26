@@ -1,6 +1,9 @@
 package tmux
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Fixtures captured live from a Claude Code pane (tmux capture-pane) in the
 // three states that matter for the bg-work-after-Stop false-yellow bug:
@@ -88,6 +91,54 @@ func TestClaudeBackgroundWorkPending(t *testing.T) {
 				t.Fatalf("claudeBackgroundWorkPending(%s) = %v, want %v", c.name, got, c.want)
 			}
 		})
+	}
+}
+
+// The input box and footer that Claude Code 2.x draws below the transcript.
+const idleInputBox = "\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n" +
+	"  Opus 5.6 │ my-project ████████░░ 84%\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 10 agents\n"
+
+// Claude leaves the "Waiting for…" line in the transcript. Once the turn went
+// on below it, the line is history: idle sessions stayed running for hours
+// because of it, and nothing sent to them arrived.
+func TestClaudeBackgroundWorkPending_NewestSignOfTheTurnWins(t *testing.T) {
+	const wait = "✻ Waiting for 1 background agent to finish\n\n"
+	const report = "● Agent \"Review the parser\" finished · 26s\n\n  Ran 1 shell command\n\n● The reviewer found no defects.\n\n"
+	const summary = "✻ Worked for 37m 3s · done 5:14 PM\n"
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"agent reported back, turn finished", "● Asked a reviewer.\n\n" + wait + report + summary + idleInputBox, false},
+		{"finished with shells left running", wait + report + "✻ Baked for 13s · done 2:02 PM · 1 shell still running\n" + idleInputBox, false},
+		{"waited twice, then finished", wait + report + wait + report + summary + idleInputBox, false},
+		{"new prompt after the wait, stopped by the operator", wait + "❯ stop that and look at the logs\n  ⎿  Interrupted by user\n" + idleInputBox, false},
+		{"older prompt glyph", wait + "> stop that\n  ⎿  Interrupted by user\n" + strings.ReplaceAll(idleInputBox, "❯", ">"), false},
+
+		{"still waiting", "● Asked a reviewer.\n\n" + wait + idleInputBox, true},
+		{"earlier turn finished, this one waits", summary + "\n❯ now review it\n\n● Asked a reviewer.\n\n" + wait + idleInputBox, true},
+		{"waits again after a first report", wait + report + wait + idleInputBox, true},
+		{"typed but unsent text in the input box", wait + strings.ReplaceAll(idleInputBox, "❯ ", "❯ and then run the tests"), true},
+		{"roster, tip and token counter below the wait", wait + "  ⎿  Tip: Use /feedback to help us improve!\n⏺ main\n  ◯ Explore  Probe  15s · ↑ 13.9k tokens\n          123608 tokens\n" + idleInputBox, true},
+		{"zero-duration no-op line is not a finished turn", wait + "✻ Crunched for 0s\n" + idleInputBox, true},
+		{"wait line wrapped in a narrow pane", "✻ Waiting for 1 background agent to\n  finish\n" + idleInputBox, true},
+		{"wrapped wait line, then finished", "✻ Waiting for 1 background agent to\n  finish\n\n● Done.\n\n" + summary + idleInputBox, false},
+		{"summary quoted in prose is not a finished turn", wait + "  it said Worked for 2s\n" + idleInputBox, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := claudeBackgroundWorkPending(c.content); got != c.want {
+				t.Fatalf("claudeBackgroundWorkPending = %v, want %v for:\n%s", got, c.want, c.content)
+			}
+		})
+	}
+	finished := "● Asked a reviewer.\n\n" + wait + report + summary + idleInputBox
+	if got := ClassifyPaneFrame("claude", finished); got != FrameWaiting {
+		t.Errorf("finished turn below an old wait line = %s, want waiting", got)
+	}
+	if got := ClassifyPaneFrame("claude", wait+idleInputBox); got != FrameActive {
+		t.Errorf("turn that still waits for an agent = %s, want active", got)
 	}
 }
 

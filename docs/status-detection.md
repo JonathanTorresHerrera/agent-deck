@@ -43,7 +43,10 @@ corpus in `internal/tmux/testdata/status_corpus` by `pane_corpus_test.go`.
 5. Open Claude menu at the tail with no live busy cue near it → not busy.
 6. Busy indicator (tool patterns over the last 25 lines, spinner scan, 6 s
    spinner grace) → `active`.
-7. Claude awaiting a background agent → `active`.
+7. Claude awaiting a background agent → `active`, unless a completed-turn
+   line or a later submitted prompt stands below the `Waiting for…` line. The
+   line stays in the transcript, so without that check a finished session
+   stayed running and held every send that waits for the turn to end.
 8. Prompt indicator → `waiting` (or `idle` once the operator attached).
 9. Otherwise history: `starting` inside the 2 min startup window, else the
    previous stable status / `waiting`.

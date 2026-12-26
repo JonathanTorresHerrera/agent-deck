@@ -14,7 +14,8 @@ import (
 //
 //	✻ Waiting for 1 background agent to finish
 //
-// Nothing the operator types here is needed, so the session stays green.
+// Nothing the operator types here is needed, so the session stays green for as
+// long as that line is the newest sign of the turn (claudeTurnMovedOn).
 //
 // claudeBackgroundShellRe: run_in_background shells or a Monitor left behind
 // by a turn that is otherwise complete:
@@ -46,8 +47,46 @@ const backgroundWorkScanLines = 20
 // shows a turn that is still owed a background agent's result, i.e. Claude
 // will resume without operator input. Pure and Claude-shaped; callers gate it
 // to Claude sessions.
+//
+// The "Waiting for…" line stays in the transcript after the agent has reported
+// back, so only what stands BELOW the last one tells whether it still holds.
+// Matching the line alone left a finished session running for as long as the
+// line was in the tail. An idle session prints nothing that could push it out,
+// and every send that waits for the turn to end was held until it expired.
 func claudeBackgroundWorkPending(content string) bool {
-	return paneTailMatches(content, claudeAwaitedAgentRe)
+	if content == "" {
+		return false
+	}
+	recent := strings.Join(lastNLines(content, backgroundWorkScanLines), "\n")
+	hits := claudeAwaitedAgentRe.FindAllStringIndex(recent, -1)
+	if len(hits) == 0 {
+		return false
+	}
+	return !claudeTurnMovedOn(recent[hits[len(hits)-1][1]:])
+}
+
+// claudeTurnMovedOn reports whether the text below an awaited-agent line shows
+// that Claude went on after it: a completed-turn summary ("✻ Worked for 2m 3s ·
+// done 5:14 PM"), or a later submitted prompt. The bottom-most prompt line is
+// the input box, or the cursor of an open menu, so text on that one is not a
+// submitted prompt. Any other output below the line proves nothing: rosters,
+// tips and token counters are drawn there while the agent is still running.
+func claudeTurnMovedOn(below string) bool {
+	lines := strings.Split(below, "\n")
+	seenInputBox := false
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(StripANSI(lines[i]))
+		if IsClaudeCompletedTurnLine(line) {
+			return true
+		}
+		if isPrompt, hasText := isClaudePromptLine(line); isPrompt {
+			if seenInputBox && hasText {
+				return true
+			}
+			seenInputBox = true
+		}
+	}
+	return false
 }
 
 // claudeBackgroundShellsPending reports whether the (ANSI-stripped) Claude
