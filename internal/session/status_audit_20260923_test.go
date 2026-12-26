@@ -117,6 +117,47 @@ func TestAudit_ClaudeAwaitingBackgroundAgentStaysRunning(t *testing.T) {
 	}
 }
 
+// The agent reported back and the turn finished, but its "Waiting for…" line is
+// still in the pane tail. That line kept finished sessions running, so sends
+// that wait for the turn to end never went out.
+const claudeFinishedAfterBackgroundAgent = "● Asked a reviewer.\n" +
+	"\n" +
+	"✻ Waiting for 1 background agent to finish\n" +
+	"\n" +
+	"● Agent \"Review the parser\" finished · 26s\n" +
+	"\n" +
+	"● The reviewer found no defects.\n" +
+	"\n" +
+	"✻ Worked for 37m 3s · done 5:14 PM\n" +
+	"\n" +
+	"────────────────────────────────────────────────────────────\n" +
+	"❯ \n" +
+	"────────────────────────────────────────────────────────────\n" +
+	"  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 10 agents\n"
+
+func TestAudit_ClaudeFinishedAfterBackgroundAgentIsWaiting(t *testing.T) {
+	inst, cleanup := startPaneInstance(t, "claude", "claude-agent-reported", claudeFinishedAfterBackgroundAgent)
+	defer cleanup()
+	storage, err := NewStorageWithProfile("_test-audit-claude-agent-reported")
+	if err != nil {
+		t.Fatalf("storage: %v", err)
+	}
+	defer storage.Close()
+	fresh := persistAndReload(t, storage, inst, StatusRunning)
+	if status, _ := cliPass(t, fresh); status != StatusWaiting {
+		t.Fatalf("fresh process = %q, want waiting: the turn finished after the agent reported back", status)
+	}
+
+	// The Stop hook path asks the pane on its own.
+	inst.UpdateHookStatus(&HookStatus{Status: "waiting", Event: "Stop", UpdatedAt: time.Now()})
+	if err := inst.UpdateStatus(); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	if got := inst.GetStatusThreadSafe(); got != StatusWaiting {
+		t.Fatalf("status after the Stop hook = %q, want waiting", got)
+	}
+}
+
 // A Claude session driving many sub-agents: the roster is drawn under the
 // footer, one row per agent, and pushes the spinner line out of every
 // bottom-anchored detector window. 18 rows here; the real session had 3 and
