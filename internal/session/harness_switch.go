@@ -65,7 +65,8 @@ type HarnessSwitchOptions struct {
 	// sets it: it shows its user that Claude needs an account choice and helps
 	// to make it, or that the session has stopped. Every other caller gets
 	// ErrSwitchAccountDialog or ErrSwitchTargetGone, and the session goes back
-	// to its source account.
+	// to its source account. A switch that had nothing to start only gets the
+	// first of them, and leaves its session alone (checkRepeatedSwitch).
 	LeaveAccountDialog bool
 }
 
@@ -120,7 +121,8 @@ type HarnessSwitchResult struct {
 	// up: one of the SwitchRollback constants, or "" for any other switch.
 	Rollback string
 	// TargetScreen says what this operation saw on the screen of the target it
-	// started: one of the SwitchTarget constants, or "" if it didn't look.
+	// started, or of the session it had nothing to start for: one of the
+	// SwitchTarget constants, or "" if it didn't look.
 	TargetScreen string
 	// nativeSource/nativeTarget are the exact durable mutation for the
 	// post-lifecycle registry CAS. They remain private so callers cannot forge

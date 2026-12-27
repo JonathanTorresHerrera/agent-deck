@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -32,6 +34,8 @@ func TestSwitchTargetScreen(t *testing.T) {
 	flicker := slices.Repeat([]string{box, shown}, 50)
 	second := copyQuestionScreen(t)
 	copied := "  Copied to " + accountDialogAddress + ". The original stays with the account that started it.\n\n" + box
+	unruled := unruledAccountDialog(t)
+	quoted := "● Claude shows this:\n\n  " + strings.ReplaceAll(strings.TrimSpace(shown), "\n", "\n  ") + "\n"
 	for name, tc := range map[string]struct {
 		pane    scriptedSwitchPane
 		want    string
@@ -49,8 +53,20 @@ func TestSwitchTargetScreen(t *testing.T) {
 		"dialog quoted above the box": {pane: scriptedSwitchPane{frames: looks(1, "● Claude shows this:\n"+shown+strings.Repeat("  more of the reply\n", 10)+box)}, want: inputBox, seconds: 4.75},
 
 		"dialog without its title":        {pane: scriptedSwitchPane{frames: looks(1, top)}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
+		"dialog without Claude's line":    {pane: scriptedSwitchPane{frames: looks(1, unruled)}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
+		"dialog that a reply quotes":      {pane: scriptedSwitchPane{frames: looks(1, quoted)}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
 		"dialog of an ever new process":   {pane: scriptedSwitchPane{frames: looks(1, shown), pid: countingPID()}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
 		"dialog of a process nobody sees": {pane: scriptedSwitchPane{frames: looks(1, shown), pid: func() (int, error) { return 0, errors.New("busy") }}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
+
+		// Once something has come up, a look that sees nothing doesn't end the
+		// watch, also after the 15 s that it waits for something.
+		"dialog, late repaint, dialog":      {pane: scriptedSwitchPane{frames: slices.Concat(looks(59, blank), looks(2, shown), looks(1, blank), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
+		"dialog, late unread, dialog":       {pane: scriptedSwitchPane{frames: slices.Concat(looks(59, blank), looks(2, shown), looks(1, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
+		"box, late repaint, dialog":         {pane: scriptedSwitchPane{frames: slices.Concat(looks(50, blank), looks(11, box), looks(1, blank), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
+		"box, late unread, dialog":          {pane: scriptedSwitchPane{frames: slices.Concat(looks(50, blank), looks(11, box), looks(1, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
+		"dialog, nothing on the last look":  {pane: scriptedSwitchPane{frames: slices.Concat(looks(60, blank), looks(19, box), looks(5, shown), looks(1, blank))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"dialog, nothing on the last two":   {pane: scriptedSwitchPane{frames: slices.Concat(looks(60, blank), looks(19, box), looks(4, shown), looks(1, blank))}, want: nothing, seconds: 21},
+		"second question, last look unread": {pane: scriptedSwitchPane{frames: append(looks(84, second), paneUnreadFrame)}, want: dialog, seconds: 21, reason: dialog, kept: true},
 
 		// Claude asks the second question only after somebody chose to copy the
 		// conversation. So its session is never stopped, also if the dialog is
@@ -72,7 +88,7 @@ func TestSwitchTargetScreen(t *testing.T) {
 
 		"input box":                 {pane: scriptedSwitchPane{frames: looks(1, box)}, want: inputBox, seconds: 4.75},
 		"input box that comes late": {pane: scriptedSwitchPane{frames: append(looks(58, blank), box)}, want: inputBox, seconds: 19.25},
-		"input box that goes away":  {pane: scriptedSwitchPane{frames: append(looks(19, box), blank)}, want: nothing, seconds: 15},
+		"input box that goes away":  {pane: scriptedSwitchPane{frames: append(looks(19, box), blank)}, want: nothing, seconds: 21},
 		"neither":                   {pane: scriptedSwitchPane{frames: looks(1, blank)}, want: nothing, seconds: 15},
 		"box and dialog in turns":   {pane: scriptedSwitchPane{frames: flicker}, want: nothing, seconds: 21},
 
@@ -119,6 +135,15 @@ func TestSwitchTargetScreen(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unruledAccountDialog is the dialog without Claude's line above its title. A
+// switch reports it, but doesn't stop a session because of it.
+func unruledAccountDialog(t *testing.T) string {
+	t.Helper()
+	_, screen, found := strings.Cut(accountDialogScreen(t), "▔\n")
+	require.True(t, found, "the real screen has no line above its title")
+	return screen
 }
 
 // countingPID names another process each time it is asked.
@@ -385,6 +410,142 @@ func TestSwitchAccountDialog_ALaterSwitchWorks(t *testing.T) {
 	require.Equal(t, string(want), string(got))
 }
 
+// A switch that is refused at the dialog can leave the session there, and its
+// record then names the new account. The same switch again has nothing to start.
+// It must look at the session, or it reports that it worked.
+func TestSwitchAccountDialog_ARepeatIsRefusedToo(t *testing.T) {
+	const blank = "Resuming the conversation\n"
+	shown, box := accountDialogScreen(t), claudeSwitchFrame("")
+	for name, tc := range map[string]struct {
+		frames  []string // what the session shows by then
+		ended   bool     // it isn't running anymore
+		opts    HarnessSwitchOptions
+		want    any // target_screen
+		seconds float64
+		refused bool
+	}{
+		"still at the dialog":      {frames: looks(1, unruledAccountDialog(t)), want: "account_dialog", refused: true},
+		"the whole dialog":         {frames: looks(1, shown), want: "account_dialog", refused: true},
+		"at the second question":   {frames: looks(1, copyQuestionScreen(t)), want: "account_dialog", refused: true},
+		"repainted, dialog":        {frames: []string{blank, blank, shown}, want: "account_dialog", seconds: 0.5, refused: true},
+		"unreadable, dialog":       {frames: []string{paneUnreadFrame, shown}, want: "account_dialog", seconds: 0.25, refused: true},
+		"answered":                 {frames: looks(1, box), want: "input_box"},
+		"something else":           {frames: looks(1, blank), want: "nothing_in_time", seconds: 1.75},
+		"its process has ended":    {frames: looks(1, paneDeadFrame), want: "gone"},
+		"stopped":                  {frames: looks(1, shown), ended: true},
+		"the TUI, which helps":     {frames: looks(1, shown), opts: HarnessSwitchOptions{Trigger: "tui", LeaveAccountDialog: true}},
+		"without a restart either": {frames: looks(1, shown), opts: HarnessSwitchOptions{NoStart: true}, want: "account_dialog", refused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newDialogSwitch(t, "repeat", unruledAccountDialog(t))
+			_, progress, err := s.run(t, HarnessSwitchOptions{})
+			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			require.Equal(t, SwitchRollbackTargetKept, progress["rollback"])
+			journals, stops := switchJournalsOf(t, s.inst.ID), s.stops
+
+			s.inst = recordOnlyStoredRow(t, s.storage, s.inst.ID) // as the next command loads it
+			require.Equal(t, "personal", s.inst.Account)
+			s.pane, s.running = &scriptedSwitchPane{frames: tc.frames}, !tc.ended
+			started := switchExitNow()
+			result, progress, err := s.run(t, tc.opts)
+
+			require.InDelta(t, tc.seconds, switchExitNow().Sub(started).Seconds(), 0.001)
+			if tc.want == nil {
+				require.Zero(t, s.pane.reads)
+			}
+			require.Equal(t, []string{"personal"}, *s.starts, "a repeat starts nothing")
+			require.Zero(t, s.kills, "a repeat stops nothing")
+			require.Equal(t, stops, s.stops)
+			require.Equal(t, "personal", s.storedAccount(t))
+			require.Equal(t, journals, switchJournalsOf(t, s.inst.ID))
+			receipt := lastSwitchReceipt(t, s.home)
+			for _, fields := range []map[string]any{progress, receipt} {
+				require.Equal(t, tc.want, fields["target_screen"])
+				require.Equal(t, false, fields["account_committed"], "a repeat saves no account")
+			}
+			require.Equal(t, !tc.refused, result.Committed)
+			require.False(t, result.Restarted)
+			if !tc.refused {
+				require.NoError(t, err)
+				require.Equal(t, "pending", progress["status"])
+				require.Equal(t, "pending", receipt["outcome"])
+				require.NotContains(t, progress, "reason_code")
+				require.NotContains(t, progress, "rollback")
+				return
+			}
+			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			require.NotContains(t, err.Error(), accountDialogAddress)
+			require.Equal(t, "failed", progress["status"])
+			require.Equal(t, "failed", receipt["outcome"])
+			require.Equal(t, "verifying", progress["failed_step"])
+			require.Equal(t, "verifying", receipt["step"])
+			for _, fields := range []map[string]any{progress, receipt} {
+				require.Equal(t, "account_dialog", fields["reason_code"])
+				require.Equal(t, "target_kept", fields["rollback"])
+			}
+
+			// The same through the adapter of `session switch-account`.
+			account, err := SwitchAccount(s.cfg, s.inst, "personal", AccountSwitchOptions{Storage: s.storage, NoRestart: tc.opts.NoStart})
+			require.Nil(t, account)
+			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			require.Equal(t, "account_dialog", HarnessSwitchProgressFor(nil, err).ReasonCode)
+		})
+	}
+}
+
+// The error names the real reason why nobody could check the record: it changed,
+// or it couldn't be read. A database that is busy for a moment is no reason.
+func TestSwitchAccountDialog_SaysWhyTheRecordWasNotChecked(t *testing.T) {
+	const changed, unread = "its record changed during the switch", "its record could not be checked"
+	for name, tc := range map[string]struct {
+		meanwhile func(t *testing.T, s *dialogSwitch)
+		want, not string
+	}{
+		"moved": {func(t *testing.T, s *dialogSwitch) { moveStoredAccount(t, s.storage, s.inst.ID, "spare") }, changed, unread},
+		"deleted": {func(t *testing.T, s *dialogSwitch) {
+			_, err := s.storage.db.DB().Exec("DELETE FROM instances WHERE id = ?", s.inst.ID)
+			require.NoError(t, err)
+		}, changed, unread},
+		"unreadable": {func(t *testing.T, s *dialogSwitch) { require.NoError(t, s.storage.db.Close()) }, unread, changed},
+		"busy for a moment": {func(t *testing.T, s *dialogSwitch) {
+			other, err := sql.Open("sqlite", s.storage.dbPath)
+			require.NoError(t, err)
+			conn, err := other.Conn(context.Background())
+			require.NoError(t, err)
+			_, err = conn.ExecContext(context.Background(), "BEGIN IMMEDIATE")
+			require.NoError(t, err)
+			released := make(chan struct{})
+			go func() {
+				defer close(released)
+				time.Sleep(300 * time.Millisecond)
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+				_ = conn.Close()
+				_ = other.Close()
+			}()
+			t.Cleanup(func() { <-released })
+		}, "put back on its source account", "record"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newDialogSwitch(t, "why", accountDialogScreen(t))
+			nativeSwitchTargetPane = func(*Instance) switchTargetPane {
+				tc.meanwhile(t, s)
+				return s.pane
+			}
+			_, progress, err := s.run(t, HarnessSwitchOptions{})
+			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), tc.not)
+			if tc.want == changed || tc.want == unread {
+				require.Zero(t, s.kills)
+				require.Equal(t, "target_kept", progress["rollback"])
+				return
+			}
+			require.Equal(t, 1, s.kills)
+			require.Equal(t, "source_started", progress["rollback"])
+		})
+	}
+}
+
 // The switch looks once more right before it stops the target. If a person has
 // answered the dialog by then, the session is theirs, and the switch goes on
 // as if the dialog had never been there.
@@ -585,6 +746,34 @@ func TestSwitchRollback_Interrupted(t *testing.T) {
 			_, err := switchTo(s, account)
 			require.NoError(t, err)
 			require.Equal(t, account, s.storedAccount(t))
+		})
+	}
+	// Nor does it stand in for a switch that worked while the session is still at
+	// the dialog. Refusing it must not leave its journal unfinished.
+	for name, setUp := range map[string]func(s *dialogSwitch){
+		"during the start, asked again for the target": func(*dialogSwitch) {
+			nativeSwitchStart = func(*Instance) error { panic(killed) }
+		},
+		"during the watch, asked again for the target": func(s *dialogSwitch) {
+			s.pane.pid = func() (int, error) { panic(killed) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := interrupted(t, "again", setUp)
+			require.Equal(t, "personal", s.inst.Account)
+			s.running, s.pane.pid = true, nil
+			result, err := switchTo(s, "personal")
+			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			require.False(t, result.Committed)
+			require.Empty(t, *s.starts)
+			require.Zero(t, s.kills)
+			require.Equal(t, switchCompleted, s.journal(t)["state"])
+
+			s.inst = recordOnlyStoredRow(t, s.storage, s.inst.ID)
+			s.pane = &scriptedSwitchPane{frames: []string{claudeSwitchFrame("")}}
+			_, err = switchTo(s, "spare")
+			require.NoError(t, err)
+			require.Equal(t, "spare", s.storedAccount(t))
 		})
 	}
 	t.Run("after the stop, asked again for the target", func(t *testing.T) {

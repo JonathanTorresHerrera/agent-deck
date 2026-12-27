@@ -29,15 +29,24 @@ var (
 	claudeOptionRowRe = regexp.MustCompile(`^[\s│]*\d+\.[\s\x{a0}]`)
 	claudeShellRowRe  = regexp.MustCompile(`^[\s│]*!(?:[\s\x{a0}]|$)`)
 	claudeRuleRowRe   = regexp.MustCompile(`^\s*[╭╰├]?[─━]{3}`)
-
-	// claudeMenuHints are what the rows under the options start with only in a
-	// menu, as squeezeScreen returns it (see claudeMenuHintIn).
-	claudeMenuHints = []string{
-		"entertoselect",
-		"entertoconfirm",
-		"no,andtellclaudewhattododifferently",
-	}
+	claudeMenuHintRe  = claudeMenuHint("enter to select", "enter to confirm", "no, and tell claude what to do differently")
 )
+
+// claudeMenuHint matches texts that the rows under the options hold only in a
+// menu. A hint starts a row, or follows a "·" in it, and can have "Press" before
+// it. Without that, "each data center to select" would hold one. It also ends
+// where its last word does: "Enter to selectAll()" is none. A narrow pane wraps
+// a hint anywhere, also inside a word, but never leaves a blank row in it.
+func claudeMenuHint(texts ...string) *regexp.Regexp {
+	const blank = `[ \t\x{a0}│]*`
+	const gap = blank + `(?:\n` + blank + `)?`
+	hints := make([]string, len(texts))
+	for i, text := range texts {
+		letters := strings.Split(strings.ReplaceAll(text, " ", ""), "")
+		hints[i] = strings.Join(letters, gap)
+	}
+	return regexp.MustCompile(`(?im)(?:^|·)` + blank + `(?:press` + gap + `)?(?:` + strings.Join(hints, "|") + `)(?:[^\pL\pN_]|$)`)
+}
 
 // ClaudeMenuOpen reports whether screen ends in one of Claude's menus, and not
 // in the input box. Both mark a row with "❯" or ">". The box has a line right
@@ -78,46 +87,7 @@ func ClaudeMenuOpen(screen string) bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) || claudeMenuHintIn(below)
-}
-
-// claudeMenuHintIn reports whether one of claudeMenuHints is in rows. A hint
-// starts a row, or follows a "·" in it, and can have "Press" before it. Without
-// that, "each data center to select" would hold one. A narrow pane wraps a hint
-// anywhere, so the rows below are added for as long as they go on with it.
-func claudeMenuHintIn(rows []string) bool {
-	texts := make([]string, len(rows))
-	for i, row := range rows {
-		texts[i] = strings.Trim(squeezeScreen(row), "│")
-	}
-	for i, row := range texts {
-		parts := strings.Split(row, "·")
-		for _, part := range parts[:len(parts)-1] {
-			if startsClaudeMenuHint(part, nil) {
-				return true
-			}
-		}
-		if startsClaudeMenuHint(parts[len(parts)-1], texts[i+1:]) {
-			return true
-		}
-	}
-	return false
-}
-
-// startsClaudeMenuHint reports whether text starts with one of claudeMenuHints,
-// or does with the rows below it.
-func startsClaudeMenuHint(text string, below []string) bool {
-	text = strings.TrimPrefix(text, "press")
-	return slices.ContainsFunc(claudeMenuHints, func(hint string) bool {
-		joined := text
-		for _, row := range below {
-			if joined == "" || row == "" || !strings.HasPrefix(hint, joined) {
-				break
-			}
-			joined += row
-		}
-		return strings.HasPrefix(joined, hint)
-	})
+	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) || claudeMenuHintRe.MatchString(strings.Join(below, "\n"))
 }
 
 // lastRow returns the index of the last row that re matches, or -1.

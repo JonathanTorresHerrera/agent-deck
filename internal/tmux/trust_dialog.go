@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // TrustDialog is a first-run folder-trust prompt drawn by Claude Code or Codex.
@@ -167,19 +168,17 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 // that: an answer is a "1" or an Enter meant for another menu, and there Enter
 // ends the session or goes back to where it does.
 //
-// Any dialog can be behind a screen that can't be read. So a second failed read
-// refuses too, with ErrClaudeScreenUnread. After the text, afterText turns that
-// into an error that doesn't say the send is safe to repeat.
-func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
+// Any dialog can be behind a screen that can't be read, so that refuses too, with
+// ErrClaudeScreenUnread, and with ErrCaptureGone as well if the pane is gone.
+// typed says that the text of the send is in the session already. afterText then
+// turns the error into one that doesn't say the send is safe to repeat.
+func (s *Session) refuseAtClaudeDialog(target string, answersMenu, typed bool) error {
 	if !s.claudeTrustGuard.Load() {
 		return nil
 	}
-	var out []byte
-	var err error
-	for range 2 {
-		if out, err = s.runBoundedOutput("capture-pane", "-t", target, "-p"); err == nil {
-			break
-		}
+	out, err := s.readClaudeScreen(target, typed)
+	if captureGoneFromErr(err) {
+		return fmt.Errorf("%w: %s: %w", ErrClaudeScreenUnread, tmuxErrorText(err), ErrCaptureGone)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %s", ErrClaudeScreenUnread, tmuxErrorText(err))
@@ -192,6 +191,31 @@ func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 		return ErrClaudeMenu
 	}
 	return nil
+}
+
+// How often the guard reads a screen that it can't read at first, and how long it
+// waits in between. Text without its Enter stays in the input box, so more is
+// tried for it.
+const (
+	claudeScreenReads          = 2
+	claudeScreenReadsAfterText = 5
+	claudeScreenReadWait       = 150 * time.Millisecond
+)
+
+// readClaudeScreen reads the visible screen of target for the guard. A pane that
+// is gone isn't read again. More than claudeScreenReads are only made while they
+// fail fast: one that hangs takes tmuxPollTimeout.
+func (s *Session) readClaudeScreen(target string, typed bool) ([]byte, error) {
+	started := time.Now()
+	for read := 1; ; read++ {
+		out, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
+		again := read < claudeScreenReads ||
+			(typed && read < claudeScreenReadsAfterText && time.Since(started) < tmuxPollTimeout)
+		if err == nil || captureGoneFromErr(err) || !again {
+			return out, err
+		}
+		time.Sleep(claudeScreenReadWait)
+	}
 }
 
 // ErrClaudeScreenUnread refuses a send because Claude's screen can't be read. As
@@ -218,6 +242,8 @@ func afterText(refused error) error {
 		return ErrClaudeTrustPromptAfterText
 	case errors.Is(refused, ErrClaudeMenu):
 		return ErrClaudeMenuAfterText
+	case errors.Is(refused, ErrCaptureGone):
+		return fmt.Errorf("%w: %w", ErrClaudeScreenUnreadAfterText, ErrCaptureGone)
 	case refused != nil:
 		return ErrClaudeScreenUnreadAfterText
 	}

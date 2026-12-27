@@ -42,7 +42,8 @@ type HarnessSwitchProgress struct {
 	// that have one: a SwitchReason constant. Reason is text for a person.
 	ReasonCode string `json:"reason_code,omitempty"`
 	// TargetScreen says what the switch saw on the screen of the target it
-	// started: one of the SwitchTarget constants, or nothing if it didn't look.
+	// started, or of the session it had nothing to start for: one of the
+	// SwitchTarget constants, or nothing if it didn't look.
 	TargetScreen string `json:"target_screen,omitempty"`
 	// Rollback says what happened to the session after its target did not come
 	// up: one of the SwitchRollback constants.
@@ -181,6 +182,10 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		if err == nil && result != nil && result.Committed && opts.Storage != nil {
 			err = opts.Storage.CommitNativeHarnessSwitch(inst, result)
 		}
+		if err == nil {
+			// After the commit, so that a refusal leaves no unfinished journal.
+			err = checkRepeatedSwitch(inst, opts, result)
+		}
 		p.FinalAccount = inst.Account
 		if result != nil {
 			// The executor marks an install on the progress as it happens, so
@@ -227,7 +232,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				p.Steps[i].Status = "completed"
 				p.Steps[i].CompletedAt = &now
 			}
-			if opts.NoStart && (p.Steps[i].ID == "resuming" || p.Steps[i].ID == "verifying") {
+			if opts.NoStart && p.Steps[i].Status != "failed" && (p.Steps[i].ID == "resuming" || p.Steps[i].ID == "verifying") {
 				p.Steps[i].Status = "skipped"
 				p.Steps[i].CompletedAt = &now
 			}

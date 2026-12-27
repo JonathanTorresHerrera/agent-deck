@@ -46,6 +46,11 @@ type NativeHarnessSwitchIdentity struct {
 // already stopped the source must read the row again before it restarts it.
 var ErrNativeSwitchSourceConflict = errors.New("native switch source identity conflict")
 
+// ErrNativeSwitchTargetConflict is wrapped by ConfirmNativeHarnessSwitchTarget
+// if the stored row is not the switch's target, or was deleted. Its other errors
+// only say that the row could not be read, for example from a busy database.
+var ErrNativeSwitchTargetConflict = errors.New("native switch target identity conflict")
+
 // CloneInstanceRow returns an owned snapshot, including the mutable JSON bytes.
 func CloneInstanceRow(row *InstanceRow) *InstanceRow {
 	if row == nil {
@@ -134,14 +139,14 @@ func (s *StateDB) confirmNativeHarnessSwitchTargetOnce(target NativeHarnessSwitc
 		}
 	}
 	if current == nil {
-		return nil, fmt.Errorf("native switch target deletion conflict for instance %s", target.ID)
+		return nil, fmt.Errorf("%w for instance %s: its row was deleted", ErrNativeSwitchTargetConflict, target.ID)
 	}
 	claudeID, codexID, err := nativeSessionIDs(current.ToolData)
 	if err != nil {
 		return nil, err
 	}
 	if current.Tool != target.Tool || current.Account != target.Account || current.ProjectPath != target.ProjectPath || current.Command != target.Command || claudeID != target.ClaudeSessionID || codexID != target.CodexSessionID {
-		return nil, fmt.Errorf("native switch target identity conflict for instance %s", target.ID)
+		return nil, fmt.Errorf("%w for instance %s", ErrNativeSwitchTargetConflict, target.ID)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return nil, err

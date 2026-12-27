@@ -130,30 +130,45 @@ func TestLaunchRetryRefused_ByAnUnconfirmedPane(t *testing.T) {
 
 // Any other error from the retry is left as it was: the check looks at the
 // pane again and goes by what it shows. That includes a retry refused because the
-// screen couldn't be read. The launch must not say that the message was not sent
-// then: it was typed once, and someone would send it twice.
+// screen couldn't be read, before or after its text. The launch must not say that
+// the message was not sent then: it was typed once, and someone would send it
+// twice.
 func TestLaunchRetryRefused_OtherErrorsAreLeftToThePoll(t *testing.T) {
 	const msg = "explain this code"
 	boom, unread := errors.New("tmux: boom"), fmt.Errorf("%w: busy", tmux.ErrClaudeScreenUnread)
+	typed := tmux.ErrClaudeScreenUnreadAfterText
 	for name, tc := range map[string]struct {
 		refusal        error
 		after, warning string
+		bareEnter      bool // the message is behind Claude's paste marker, so the retry is one Enter
 	}{
-		"taken after all":             {boom, paneConsumed, ""},
-		"still unsent":                {boom, paneUnsent(msg), "may not have been consumed"},
-		"screen unread, but taken":    {unread, paneConsumed, ""},
-		"screen unread, still unsent": {unread, paneUnsent(msg), "may not have been consumed"},
+		"taken after all":                       {refusal: boom, after: paneConsumed},
+		"still unsent":                          {refusal: boom, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"screen unread, but taken":              {refusal: unread, after: paneConsumed},
+		"screen unread, still unsent":           {refusal: unread, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"unread before Enter, but taken":        {refusal: typed, after: paneConsumed},
+		"unread before Enter, still unsent":     {refusal: typed, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"unread before a bare Enter, but taken": {refusal: typed, after: paneFullMarker, bareEnter: true},
+		"unread before a bare Enter, not taken": {refusal: typed, after: paneThreeLineMarkerComposer, bareEnter: true, warning: "may not have been consumed"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			message, before := msg, paneUnsent(msg)
+			if tc.bareEnter {
+				message, before = threeLineMessage, paneThreeLineMarkerComposer
+			}
 			pane := &refusedRetryPane{
 				mockSendRetryTarget: &mockSendRetryTarget{},
-				before:              paneUnsent(msg),
+				before:              before,
 				after:               tc.after,
+				enterRetry:          tc.bareEnter,
 				retryErr:            tc.refusal,
 			}
 			var warn bytes.Buffer
-			if err := verifyPromptConsumedAfterLaunchAttributed(pane, msg, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
+			if err := verifyPromptConsumedAfterLaunchAttributed(pane, message, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
 				t.Errorf("err = %v, want none", err)
+			}
+			if !pane.retried.Load() {
+				t.Error("the message was not retried")
 			}
 			if pane.looksAfter.Load() == 0 {
 				t.Error("the check did not look at the pane after the failed retry")

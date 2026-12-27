@@ -720,11 +720,13 @@ agent-deck session switch-account "My Project" work
 
 Accounts are the profiles named in `config.toml` (`[profiles.<name>.claude].config_dir`).
 
-After the restart of a running Claude session, the command watches the session's screen. Claude can't resume a conversation by itself if another login started it. It shows a dialog instead ("This session belongs to another account"), whose first option closes Claude. If that dialog is there, the switch has failed: the command exits 1, never answers the dialog, stops the target's Claude and puts the session back on its source account. A target whose Claude has ended by then fails the switch the same way. `session switch` to another Claude account does the same.
+After the restart of a running Claude session, the command watches the session's screen. Claude can't resume a conversation by itself if another login started it. It shows a dialog instead ("This session belongs to another account"), whose first option closes Claude. If that dialog is there, the switch has failed: the command exits 1, never answers the dialog, stops the target's Claude and puts the session back on its source account. It stops that Claude only if the whole dialog is on screen, with Claude's line above its title. Otherwise it could be a dialog that a reply quotes, so the session is left as it is. A target whose Claude has ended by then fails the switch the same way. `session switch` to another Claude account does the same.
+
+A switch to the account that the session's record names already has nothing to start. If the session is running, the command looks at its screen for up to 2 seconds, because an earlier switch can have left it at the dialog (`rollback: target_kept`, below). If the dialog or its second question is there, the command exits 1 with `reason_code: account_dialog` and `rollback: target_kept`, and stops nothing. `account_committed` is `false` then, unless this command had to repair the record. So go by `reason_code` and `rollback`.
 
 If a person chooses "Copy to … and continue" there, Claude asks a second question ("Copy this session to …?"). That is still the dialog, not success. But somebody is answering it, so from then on the command doesn't stop the session, also if "Go Back" leads back to the dialog. It watches for up to 21 seconds. If one of the two questions is still there then, it exits 1 with `rollback: target_kept`. The person can still answer after that, so the session can end up at work on the target account. If the question has been answered, the switch ends as if the dialog had never been there.
 
-The dialog can come up seconds after an input box, so the command waits until the input box has been there for about 5 seconds. It gives up after 15 seconds, or 21 if something came up late. `target_screen` says what it saw. It is in the `--json` output of a switch that worked too, and missing if the command did not look:
+The dialog can come up seconds after an input box, so the command waits until the input box has been there for about 5 seconds. It gives up after 15 seconds if neither has come up, and otherwise after 21. `target_screen` says what it saw. It is in the `--json` output of a switch that worked too, and missing if the command did not look:
 
 | `target_screen` | The session's screen |
 |---|---|
@@ -737,20 +739,20 @@ The `--json` error of a failed switch has `code: INVALID_OPERATION`, `attempt_id
 
 - `reason_code`: `account_dialog` if the target's Claude stopped at that dialog, `target_gone` if it ended.
 - `target_screen`: `account_dialog` or `gone`, as above.
-- `rollback`: what happened to the session after its target was started and did not come up.
+- `rollback`: what happened to the session whose target did not come up.
 
 | `rollback` | The session |
 |---|---|
 | `source_started` | Is back on its source account, and its Claude was started again. That it was started doesn't say that it is ready yet. |
 | `source_start_failed` | Is back on its source account, but stopped. Start it again. |
 | `target_stopped` | Has no tmux session anymore, but was not put back: its record could not be, or a process of the target may still run. Check both before you start it. |
-| `target_kept` | Was left as it is, at the dialog, because a person is answering it, its record had changed since, its Claude could not be stopped, the whole dialog was never on screen, or the switch's journal could not be saved. Look at the session and at its record before you stop it or switch it again: whoever is answering can be done at any moment. |
+| `target_kept` | Was left as it is, at the dialog, because a person is answering it, the switch had started nothing, its record had changed since or could not be checked, its Claude could not be stopped, the whole dialog was never on screen, or the switch's journal could not be saved. Look at the session and at its record before you stop it or switch it again: whoever is answering can be done at any moment. |
 
-The same three fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. With `target_stopped` and `target_kept`, `account_committed` is `true` because the switch had written the target account, but the record can have changed since: read it again before you act on it. The copy of the conversation stays in the target account's config dir.
+The same three fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. With `target_stopped` and `target_kept`, `account_committed` is `true` if this switch had written the target account, but the record can have changed since: read it again before you act on it. The copy of the conversation stays in the target account's config dir.
 
 If the command is killed on its way back, the session can be left stopped with the target account in its record. Another switch to that account then fails and says so. Switch the session to its source account, or start it as it is.
 
-With `input_box` and `nothing_in_time` the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice. With `--no-restart`, or for a session that is stopped, nothing is started, so nothing is looked at: the dialog can come up at the next start.
+With `input_box` and `nothing_in_time` the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice. For a session that is stopped, nothing is started and nothing is looked at: the dialog can come up at the next start. With `--no-restart` the command starts nothing either, and looks only at a session that runs on the account already.
 
 ### session audit-accounts
 

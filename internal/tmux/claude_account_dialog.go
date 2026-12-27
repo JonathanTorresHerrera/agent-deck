@@ -39,6 +39,11 @@ type ClaudeAccountDialog struct {
 	// screen. Without it, the options are enough to keep keys away, but not to
 	// act on what the dialog says.
 	LoggedInAs, CopyTo string
+	// Ruled says that Claude's own line is right above the title: a row of "▔"
+	// that starts in the pane's first column. A dialog that is only quoted in a
+	// reply is indented, so it has no such line. Whoever stops a session because
+	// of the dialog needs it. Keys are kept away without it.
+	Ruled bool
 	// Selected is the marked option, 1 to 3 from the top, or 1 to 2 in the
 	// second question.
 	Selected int
@@ -70,6 +75,9 @@ var (
 		`([❯>]?)(?:\d[.)])?changelogin` +
 		`([❯>]?)(?:\d[.)])?copyto(.+?)andcontinue` + claudeAccountHint)
 	claudeCopyQuestionRE = regexp.MustCompile(`([❯>]?)(?:\d[.)])?continue([❯>]?)(?:\d[.)])?goback` + claudeAccountHint)
+
+	// claudeAccountRuleRE is the line above the dialog, on the unsqueezed screen.
+	claudeAccountRuleRE = regexp.MustCompile(`^▔+\s*$`)
 )
 
 // DetectClaudeAccountDialog reads the dialog, or its second question, from a
@@ -117,10 +125,18 @@ func DetectClaudeAccountDialog(screen string) (ClaudeAccountDialog, bool) {
 	// this one.
 	if title := strings.LastIndex(above, claudeAccountTitle); title > strings.LastIndex(above, claudeAccountExit) {
 		if top := claudeAccountTopRE.FindStringSubmatch(above[title:]); top != nil {
-			d.LoggedInAs = top[1]
+			d.LoggedInAs, d.Ruled = top[1], claudeAccountRuled(screen)
 		}
 	}
 	return d, true
+}
+
+// claudeAccountRuled reports whether Claude's line is right above the last title
+// on screen. A blank row between them doesn't matter.
+func claudeAccountRuled(screen string) bool {
+	rows := strings.Split(StripANSI(screen), "\n")
+	line := lastRow(rows, claudeAccountRuleRE)
+	return line >= 0 && strings.LastIndex(squeezeScreen(strings.Join(rows[line+1:], "\n")), claudeAccountTitle) == 0
 }
 
 // squeezeScreen is a screen's text in lower case with all whitespace removed.

@@ -244,6 +244,10 @@ func TestClaudeMenuOpen_KeyHintStartsARow(t *testing.T) {
 		"│ Enter to confirm · Esc to cancel │\n",
 		"│ Enter to │\n│ confirm  │\n",
 		" Press Enter to confirm or Esc to go back\n",
+		" Enter to select/Esc to cancel\n",
+		" Enter to select\n Esc to cancel\n",
+		" Enter to select",
+		"   No, and tell Claude what to\n   do differently (esc)\n",
 	} {
 		if !ClaudeMenuOpen(options + row) {
 			t.Errorf("not reported as an open menu with the hint %q", row)
@@ -254,6 +258,10 @@ func TestClaudeMenuOpen_KeyHintStartsARow(t *testing.T) {
 		" Pick the data center\n to select it.\n",
 		" The call center to confirm it is closed.\n",
 		" Enter\n\n to select\n",
+		" Enter to selectAll() is a method.\n",
+		" Enter to sel\nectAll() is a method.\n",
+		" press Enter to confirmation pages\n",
+		" ↑/↓ to navigate · Enter to select2\n",
 	} {
 		if ClaudeMenuOpen(options + row) {
 			t.Errorf("reported as an open menu because of the words %q", row)
@@ -284,16 +292,18 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 		case "last option selected":
 			want = 3
 		}
+		// Two of the screens were written by hand, without Claude's line.
+		ruled := !strings.HasPrefix(name, "wrapped")
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "someone@example.com" || dialog.CopyTo != dialog.LoggedInAs || dialog.Selected != want {
-			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected", name, dialog, open, want)
+		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "someone@example.com" || dialog.CopyTo != dialog.LoggedInAs || dialog.Selected != want || dialog.Ruled != ruled {
+			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected, and Ruled = %v", name, dialog, open, want, ruled)
 		}
 	}
 	// No login is read from a dialog without its title: that is how a caller
 	// that needs the whole dialog tells the two apart.
 	for name, screen := range accountDialogTops(t) {
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "" || dialog.CopyTo != "someone@example.com" || dialog.Selected != 1 {
+		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "" || dialog.CopyTo != "someone@example.com" || dialog.Selected != 1 || dialog.Ruled {
 			t.Errorf("%s: dialog = %+v, open = %v, want it open and without a login", name, dialog, open)
 		}
 	}
@@ -316,6 +326,40 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 	other := strings.Replace(shown, "Copy to someone@", "Copy to other@", 1)
 	if dialog, open := DetectClaudeAccountDialog(other); !open || dialog.CopyTo != "other@example.com" {
 		t.Errorf("another login to copy to: dialog = %+v, open = %v", dialog, open)
+	}
+}
+
+// Only Claude draws its line in the pane's first column, right above the title. A
+// dialog that a reply quotes is indented as a whole, or has no line. Such a dialog
+// still keeps keys away, but nobody may stop a session because of it.
+func TestDetectClaudeAccountDialog_Rule(t *testing.T) {
+	shown := accountDialogScreen(t)
+	above, below, found := strings.Cut(shown, "▔\n")
+	if !found {
+		t.Fatal("the real screen has no line above its title")
+	}
+	line := above[strings.LastIndex(above, "\n")+1:] + "▔"
+	indented := "● Claude shows this:\n\n  " + strings.ReplaceAll(strings.TrimSuffix(shown, "\n"), "\n", "\n  ") + "\n"
+	for name, tc := range map[string]struct {
+		screen string
+		ruled  bool
+	}{
+		"real screen":                        {shown, true},
+		"coloured":                           {strings.Replace(shown, line, "\x1b[38;5;246m"+line+"\x1b[39m", 1), true},
+		"line wrapped by a narrow pane":      {strings.Replace(shown, line, line+"\n▔▔▔▔", 1), true},
+		"title wrapped by a narrow pane":     {strings.Replace(shown, "belongs to another", "belongs\n  to another", 1), true},
+		"a line in an old reply too":         {line + "\n  Another box\n\n" + shown, true},
+		"no line":                            {below, false},
+		"another kind of line":               {strings.Repeat("─", 20) + "\n" + below, false},
+		"text between the line and title":    {strings.Replace(shown, line, line+"\n  Something else", 1), false},
+		"line with a name in it":             {strings.Replace(shown, line, line+" work ▔", 1), false},
+		"quoted, and indented":               {indented, false},
+		"quoted below an answered one":       {shown + "\n● Done.\n" + indented, false},
+		"quoted without a line, below a one": {shown + "\n● Done.\n" + below, false},
+	} {
+		if dialog, open := DetectClaudeAccountDialog(tc.screen); !open || dialog.LoggedInAs == "" || dialog.Ruled != tc.ruled {
+			t.Errorf("%s: dialog = %+v, open = %v, want it open, whole and Ruled = %v", name, dialog, open, tc.ruled)
+		}
 	}
 }
 

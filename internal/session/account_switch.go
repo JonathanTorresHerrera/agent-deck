@@ -53,7 +53,8 @@ type AccountSwitchResult struct {
 	// switch wrote. CommitAccountSwitch updates it.
 	AccountCommitted bool
 	// TargetScreen says what this switch saw on the screen of the session it
-	// restarted: one of the SwitchTarget constants, or "" if it didn't look.
+	// restarted, or had nothing to restart for: one of the SwitchTarget
+	// constants, or "" if it didn't look.
 	TargetScreen string
 
 	// nativeResult is the executor-issued storage-CAS capability. It is kept

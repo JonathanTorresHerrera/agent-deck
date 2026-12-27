@@ -6488,7 +6488,7 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		target = s.pinPane(target)
 	}
 	// Before the insert-mode Escape below, which would also answer the prompt.
-	if err := s.refuseAtClaudeDialog(target, answersMenu); err != nil {
+	if err := s.refuseAtClaudeDialog(target, answersMenu, false); err != nil {
 		return err
 	}
 	// Guarantee the composer is in insert mode BEFORE the paste so a vim
@@ -6519,7 +6519,7 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		}
 	}
 	// A dialog can also come up while the text is being typed.
-	if err := afterText(s.refuseAtClaudeDialog(target, answersMenu)); err != nil {
+	if err := afterText(s.refuseAtClaudeDialog(target, answersMenu, true)); err != nil {
 		return err
 	}
 	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
@@ -6551,7 +6551,7 @@ func (s *Session) sendTextOnlyToTarget(target, content string) error {
 	if s.claudeTrustGuard.Load() && !strings.HasPrefix(target, "%") {
 		return fmt.Errorf("%w: %q is not a pane ID", ErrAgentPaneUnconfirmed, target)
 	}
-	if err := s.refuseAtClaudeDialog(target, false); err != nil {
+	if err := s.refuseAtClaudeDialog(target, false, false); err != nil {
 		return err
 	}
 	return s.sendKeysChunkedToTarget(target, content)

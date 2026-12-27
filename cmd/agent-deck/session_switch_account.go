@@ -152,7 +152,8 @@ func handleSessionSwitchAccount(profile string, args []string) {
 }
 
 // switchAccountSuccessFields are the --json fields of a switch that happened.
-// target_screen is there only if the switch looked at the session it restarted.
+// target_screen is there only if the switch looked at the session it restarted,
+// or at one that runs on the account already.
 func switchAccountSuccessFields(inst *session.Instance, result *session.AccountSwitchResult) map[string]any {
 	data := map[string]any{
 		"attempt_id":           result.AttemptID,
@@ -178,8 +179,9 @@ func switchAccountSuccessFields(inst *session.Instance, result *session.AccountS
 
 // switchAccountFailureFields are the --json fields of a switch that did not
 // happen. reason_code is there only for a failure that has a stable name,
-// target_screen only if the switch looked at the target it started, and
-// rollback only if that target did not come up.
+// target_screen only if the switch looked at the target it started, or at the
+// session it had nothing to start for, and rollback only if that one is not at
+// work on the new account.
 func switchAccountFailureFields(switchErr error) map[string]any {
 	data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
 	progress := session.HarnessSwitchProgressFor(nil, switchErr)

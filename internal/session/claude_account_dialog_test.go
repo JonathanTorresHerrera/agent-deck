@@ -163,8 +163,9 @@ func TestClaudeKeyHints_LowerCaseFootersAreRecognized(t *testing.T) {
 }
 
 // failCaptures puts a tmux on PATH whose next capture-pane calls go as the plan
-// says, one letter each: "o" works, "x" fails, and "X" fails from then on. It
-// works again once the plan is used up. Everything else goes to the real tmux.
+// says, one letter each: "o" works, "x" fails, "X" fails from then on, and "g"
+// says that the pane is gone. It works again once the plan is used up.
+// Everything else goes to the real tmux.
 func failCaptures(t *testing.T) (plan func(string)) {
 	t.Helper()
 	realTmux, err := exec.LookPath("tmux")
@@ -180,6 +181,7 @@ for a in "$@"; do
     case "$plan" in
       X*) echo busy >&2; exit 1 ;;
       x*) printf %%s "${plan#x}" > %[1]q; echo busy >&2; exit 1 ;;
+      g*) printf %%s "${plan#g}" > %[1]q; echo "can't find pane: %%1" >&2; exit 1 ;;
       o*) printf %%s "${plan#o}" > %[1]q ;;
     esac
     break
@@ -223,9 +225,24 @@ func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
 			require.Empty(t, keys()[before:], "sent without a look at the screen")
 			require.ErrorContains(t, err, "could not be read")
 			require.Equal(t, !tc.typed, errors.Is(err, tmux.ErrAgentPaneUnconfirmed), "that error says that nothing was typed")
+			require.NotErrorIs(t, err, tmux.ErrCaptureGone, "the pane is there")
+
+			// A pane that is gone doesn't come back, so it is asked only once.
+			plan("g")
+			err = tc.send()
+			plan("")
+			require.ErrorIs(t, err, tmux.ErrCaptureGone)
+			require.Equal(t, !tc.typed, errors.Is(err, tmux.ErrAgentPaneUnconfirmed), "that error says that nothing was typed")
+			time.Sleep(300 * time.Millisecond)
+			require.Empty(t, keys()[before:], "sent to a pane that is gone")
 
 			plan("x")
-			require.NoError(t, tc.send(), "one failed read is tried again")
+			if tc.typed {
+				plan("xxxx") // the text waits for this Enter, so more is tried
+			}
+			started := time.Now()
+			require.NoError(t, tc.send(), "a failed read is tried again")
+			require.GreaterOrEqual(t, time.Since(started), 150*time.Millisecond, "but not at once: what made it fail can still be there")
 			require.Eventually(t, func() bool { return keys()[before:] == tc.keys }, 5*time.Second, 50*time.Millisecond, "the pane was not sent %q", tc.keys)
 		})
 	}
@@ -257,15 +274,43 @@ func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
 		}
 	}
 
-	t.Run("after the text", func(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plan string // the look before the text, then those before its Enter
+		gone bool
+	}{
+		"after the text":           {plan: "oX"},
+		"after the text, all five": {plan: "oxxxxx"},
+		"after the text, gone":     {plan: "og", gone: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := len(keys())
+			plan(tc.plan)
+			err := pane.SendKeysAndEnter("run the tests")
+			plan("")
+			time.Sleep(300 * time.Millisecond)
+			require.Equal(t, "run the tests", keys()[before:], "Enter was pressed without a look at the screen")
+			require.ErrorContains(t, err, "Enter was not pressed")
+			require.NotErrorIs(t, err, tmux.ErrAgentPaneUnconfirmed, "that error says that nothing was typed")
+			require.Equal(t, tc.gone, errors.Is(err, tmux.ErrCaptureGone))
+		})
+	}
+	t.Run("after the text, for a moment", func(t *testing.T) {
 		before := len(keys())
-		plan("oX")
-		err := pane.SendKeysAndEnter("run the tests")
-		plan("")
-		time.Sleep(300 * time.Millisecond)
-		require.Equal(t, "run the tests", keys()[before:], "Enter was pressed without a look at the screen")
-		require.ErrorContains(t, err, "Enter was not pressed")
-		require.NotErrorIs(t, err, tmux.ErrAgentPaneUnconfirmed, "that error says that nothing was typed")
+		plan("oxxxx")
+		defer plan("")
+		require.NoError(t, pane.SendKeysAndEnter("run the tests"))
+		require.Eventually(t, func() bool { return keys()[before:] == "run the tests\r" }, 5*time.Second, 50*time.Millisecond, "the text was left in the session without its Enter")
+	})
+
+	// Claude ends during a send. That is not a session that only missed its
+	// message (core.MessageStopped).
+	t.Run("really gone", func(t *testing.T) {
+		inst, _ := startKeyLogPane(t, "claude", claudeInputBoxText())
+		pinned, err := inst.tmuxSession.PinForSend()
+		require.NoError(t, err)
+		require.NoError(t, inst.tmuxSession.Kill())
+		require.ErrorIs(t, pinned.SendKeysAndEnter("run the tests"), tmux.ErrCaptureGone)
+		require.ErrorIs(t, pinned.SendEnter(), tmux.ErrCaptureGone)
 	})
 
 	// Other tools have no such dialogs, and their screens aren't looked at.

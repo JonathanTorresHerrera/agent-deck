@@ -51,9 +51,11 @@ func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 		})
 	}
 	for name, err := range map[string]error{
-		"another error":      errors.New("tmux failed"),
-		"no error":           nil,
-		"Codex pane is gone": &send.CodexStop{Delivery: "composer_blocked", ReasonCode: send.PaneUnreadable, Err: fmt.Errorf("capture: %w", tmux.ErrCaptureGone)},
+		"another error":                      errors.New("tmux failed"),
+		"no error":                           nil,
+		"Claude pane is gone, nothing typed": fmt.Errorf("send: %w: %w", tmux.ErrClaudeScreenUnread, tmux.ErrCaptureGone),
+		"Claude pane is gone, maybe typed":   fmt.Errorf("send: %w: %w", tmux.ErrClaudeScreenUnreadAfterText, tmux.ErrCaptureGone),
+		"Codex pane is gone":                 &send.CodexStop{Delivery: "composer_blocked", ReasonCode: send.PaneUnreadable, Err: fmt.Errorf("capture: %w", tmux.ErrCaptureGone)},
 	} {
 		if MessageStopped(err) {
 			t.Errorf("%s: MessageStopped = true: a failed start would keep its session", name)

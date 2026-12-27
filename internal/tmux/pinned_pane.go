@@ -197,7 +197,7 @@ func (p *PinnedPane) AnswerMenuWithEnter() error {
 }
 
 func (p *PinnedPane) pressEnter(answersMenu bool) error {
-	if err := p.refuseAtClaudeDialog(p.target, answersMenu); errors.Is(err, ErrClaudeTrustPrompt) {
+	if err := p.refuseAtClaudeDialog(p.target, answersMenu, true); errors.Is(err, ErrClaudeTrustPrompt) {
 		return err
 	} else if err != nil {
 		return afterText(err)
