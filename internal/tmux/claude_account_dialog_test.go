@@ -285,7 +285,7 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 			want = 3
 		}
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if !open || dialog.LoggedInAs != "someone@example.com" || dialog.CopyTo != dialog.LoggedInAs || dialog.Selected != want {
+		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "someone@example.com" || dialog.CopyTo != dialog.LoggedInAs || dialog.Selected != want {
 			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected", name, dialog, open, want)
 		}
 	}
@@ -293,7 +293,7 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 	// that needs the whole dialog tells the two apart.
 	for name, screen := range accountDialogTops(t) {
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if !open || dialog.LoggedInAs != "" || dialog.CopyTo != "someone@example.com" || dialog.Selected != 1 {
+		if !open || dialog.CopyQuestion || dialog.LoggedInAs != "" || dialog.CopyTo != "someone@example.com" || dialog.Selected != 1 {
 			t.Errorf("%s: dialog = %+v, open = %v, want it open and without a login", name, dialog, open)
 		}
 	}
@@ -328,8 +328,8 @@ func TestDetectClaudeAccountDialog_CopyQuestion(t *testing.T) {
 			want = 1
 		}
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if !open || dialog.LoggedInAs != "" || dialog.CopyTo != "" || dialog.Selected != want {
-			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected and no login", name, dialog, open, want)
+		if want := (ClaudeAccountDialog{CopyQuestion: true, Selected: want}); !open || dialog != want {
+			t.Errorf("%s: dialog = %+v, open = %v, want %+v", name, dialog, open, want)
 		}
 	}
 	for name, screen := range copyQuestionQuotes(t) {

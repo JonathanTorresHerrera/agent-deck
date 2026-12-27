@@ -6,7 +6,8 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
-// ClaudeOwnershipDialog recognizes a live menu, never a bare mention in history.
+// ClaudeOwnershipDialog recognizes a live menu, the account dialog or its second
+// question, never a bare mention in history.
 // This is advisory only. The account and the choice to copy belong to the user.
 func ClaudeOwnershipDialog(raw string) bool {
 	_, open := tmux.DetectClaudeAccountDialog(raw)
@@ -14,11 +15,11 @@ func ClaudeOwnershipDialog(raw string) bool {
 }
 
 // ownershipChoice returns the login the dialog names and its marked option, 1
-// to 3 from the top, or 0 if the option to copy names another login or the
-// dialog's top isn't on screen.
+// to 3 from the top, or 0 if the option to copy names another login, the
+// dialog's top isn't on screen, or its second question is up.
 func ownershipChoice(raw string) (string, int) {
 	dialog, open := tmux.DetectClaudeAccountDialog(raw)
-	if !open || dialog.CopyTo != dialog.LoggedInAs {
+	if !open || dialog.CopyQuestion || dialog.CopyTo != dialog.LoggedInAs {
 		return "", 0
 	}
 	return dialog.LoggedInAs, dialog.Selected

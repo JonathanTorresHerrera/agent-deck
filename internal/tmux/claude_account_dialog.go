@@ -16,9 +16,22 @@ import (
 //	  Copy to someone@example.com and continue
 //	enter to confirm · esc to exit
 //
-// "Exit Claude Code" is selected first, so any Enter ends the session. Where
-// the conversation goes is a person's choice, so nothing here may answer it.
+// "Exit Claude Code" is selected first, so any Enter ends the session. Once a
+// person has chosen to copy, Claude asks a second question:
+//
+//	Copy this session to someone@example.com?
+//	Continuing this conversation in a new account shares its history, …
+//	  Continue
+//	> Go Back
+//	enter to confirm · esc to cancel
+//
+// "Go Back" is selected first and leads back to the dialog, so there two Enters
+// end the session. Where the conversation goes is a person's choice, so nothing
+// here may answer either of them.
 type ClaudeAccountDialog struct {
+	// CopyQuestion says that the second question is on screen. It is up only
+	// because somebody is answering the dialog. Its logins are not read.
+	CopyQuestion bool
 	// LoggedInAs is the login the dialog names, and CopyTo the one in its last
 	// option. Both are in lower case and without spaces. They are for comparing
 	// only: a login never goes into a message, a log or a record. LoggedInAs is
@@ -26,7 +39,8 @@ type ClaudeAccountDialog struct {
 	// screen. Without it, the options are enough to keep keys away, but not to
 	// act on what the dialog says.
 	LoggedInAs, CopyTo string
-	// Selected is the marked option, 1 to 3 from the top.
+	// Selected is the marked option, 1 to 3 from the top, or 1 to 2 in the
+	// second question.
 	Selected int
 }
 
@@ -36,34 +50,47 @@ const maxAccountDialogTail = 16 * 1024
 const (
 	claudeAccountTitle = "thissessionbelongstoanotheraccount"
 	claudeAccountExit  = "exitclaudecode" // the first option
+
+	// The key hint has other forms. After Ctrl+C or a key that Claude dropped, a
+	// message covers it, as at the folder-trust prompt (claudeTrustCovered), and
+	// a narrow pane cuts it off with "…".
+	claudeAccountHint = `(?:entertoconfirm·escto(?:exit|cancel)|press.{1,16}againtoexit|(?i:` + claudeTrustCovered + `)|(?:enter|press).{0,20}…)$`
 )
 
 // The dialog as squeezeScreen returns it, so that no wrapping, blank row or
 // capital can hide it: what is above the first option, the marker on that
 // option, and the rest up to the end of the screen. The "$" tells an open
 // dialog from a quoted one, which has the input box, a status line or a shell
-// prompt below it.
-//
-// The key hint has other forms. After Ctrl+C or a key that Claude dropped, a
-// message covers it, as at the folder-trust prompt (claudeTrustCovered), and a
-// narrow pane cuts it off with "…".
+// prompt below it. The second question is known by its two options alone: they
+// are enough to keep keys away, and its title can be off screen.
 var (
 	claudeAccountTopRE    = regexp.MustCompile(`^` + claudeAccountTitle + `startedas.+?loggedinas(.+?)[❯>]?(?:\d[.)])?$`)
 	claudeAccountMarkerRE = regexp.MustCompile(`[❯>](?:\d[.)])?$`)
 	claudeAccountRestRE   = regexp.MustCompile(`^` + claudeAccountExit +
 		`([❯>]?)(?:\d[.)])?changelogin` +
-		`([❯>]?)(?:\d[.)])?copyto(.+?)andcontinue` +
-		`(?:entertoconfirm·esctoexit|press.{1,16}againtoexit|(?i:` + claudeTrustCovered + `)|(?:enter|press).{0,18}…)$`)
+		`([❯>]?)(?:\d[.)])?copyto(.+?)andcontinue` + claudeAccountHint)
+	claudeCopyQuestionRE = regexp.MustCompile(`([❯>]?)(?:\d[.)])?continue([❯>]?)(?:\d[.)])?goback` + claudeAccountHint)
 )
 
-// DetectClaudeAccountDialog reads the dialog from a screen that ends in it,
-// with one of its options marked. All three options must be on screen, but not
-// what is above them: a low pane doesn't show it.
+// DetectClaudeAccountDialog reads the dialog, or its second question, from a
+// screen that ends in it, with one of its options marked. All its options must
+// be on screen, but not what is above them: a low pane doesn't show it.
 func DetectClaudeAccountDialog(screen string) (ClaudeAccountDialog, bool) {
 	if len(screen) > maxAccountDialogTail {
 		screen = screen[len(screen)-maxAccountDialogTail:]
 	}
 	text := squeezeScreen(screen)
+	if question := claudeCopyQuestionRE.FindStringSubmatch(text); question != nil {
+		first, second := question[1] != "", question[2] != ""
+		if first == second {
+			return ClaudeAccountDialog{}, false
+		}
+		d := ClaudeAccountDialog{CopyQuestion: true, Selected: 1}
+		if second {
+			d.Selected = 2
+		}
+		return d, true
+	}
 	options := strings.LastIndex(text, claudeAccountExit)
 	if options < 0 {
 		return ClaudeAccountDialog{}, false

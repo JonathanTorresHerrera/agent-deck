@@ -47,7 +47,8 @@ const (
 	// SwitchTargetGone: the target's tmux session, or the process in its pane,
 	// has ended.
 	SwitchTargetGone = "gone"
-	// SwitchTargetAccountDialog: Claude's account dialog.
+	// SwitchTargetAccountDialog: Claude's account dialog, or the second question
+	// it asks once a person has chosen to copy the conversation.
 	SwitchTargetAccountDialog = "account_dialog"
 )
 
@@ -94,7 +95,8 @@ const (
 	// box can be there seconds before the dialog. The dialog stops a session, so
 	// one that is only quoted there for a moment must not count. A dialog that
 	// never shows all of itself, or whose process can't be told, is reported
-	// after twice its looks, but its session isn't stopped.
+	// after twice its looks, but its session isn't stopped. Nor is the session of
+	// a person who is answering it. They get all of the time above.
 	switchTargetReadyLooks  = 20
 	switchTargetDialogLooks = 6
 	switchTargetGoneLooks   = 2
@@ -131,10 +133,29 @@ var (
 // switchTargetLook is one look at the target's pane. seen is a SwitchTarget
 // constant, but "" if there was neither an input box nor the dialog. pid is the
 // pane's process if the dialog is there from its title to its key hint, which is
-// what a stop needs, and 0 otherwise.
+// what a stop needs, and 0 otherwise. copyQuestion says that it is the dialog's
+// second question.
 type switchTargetLook struct {
-	seen string
-	pid  int
+	seen         string
+	pid          int
+	copyQuestion bool
+}
+
+// switchTargetWatch is a switch's watch on its target's pane.
+type switchTargetWatch struct {
+	pane switchTargetPane
+	// until is when it stops waiting for something to come up.
+	until time.Time
+	// answering says that the dialog's second question was there on some look, so
+	// a person is answering. "Go Back" leads back to the dialog, so what is there
+	// later doesn't change that, and the session is never stopped.
+	answering bool
+}
+
+func (w *switchTargetWatch) look() switchTargetLook {
+	look := lookAtSwitchTarget(w.pane)
+	w.answering = w.answering || look.copyQuestion
+	return look
 }
 
 func lookAtSwitchTarget(pane switchTargetPane) switchTargetLook {
@@ -150,7 +171,7 @@ func lookAtSwitchTarget(pane switchTargetPane) switchTargetLook {
 		return switchTargetLook{}
 	}
 	if dialog, open := tmux.DetectClaudeAccountDialog(raw); open {
-		look := switchTargetLook{seen: SwitchTargetAccountDialog}
+		look := switchTargetLook{seen: SwitchTargetAccountDialog, copyQuestion: dialog.CopyQuestion}
 		if pid, err := pane.PanePID(); err == nil && dialog.LoggedInAs != "" {
 			look.pid = pid
 		}
@@ -162,15 +183,16 @@ func lookAtSwitchTarget(pane switchTargetPane) switchTargetLook {
 	return switchTargetLook{}
 }
 
-// watchSwitchTarget looks at the target's pane until one thing has been there
-// for its looks, or until waitUntil, if neither an input box nor the dialog is
-// there then. It only looks. The dialog comes with the pid of the process that
-// showed all of it on every one of its looks, or 0 if none did.
-func watchSwitchTarget(pane switchTargetPane, waitUntil time.Time) switchTargetLook {
+// run looks at the target's pane until one thing has been there for its looks,
+// or until its time is up, if neither an input box nor the dialog is there then.
+// It only looks. The dialog comes with the pid of the process that showed all of
+// it on every one of its looks, or 0 if none did. A dialog that a person is
+// answering has the whole time, and never a pid.
+func (w *switchTargetWatch) run() switchTargetLook {
 	var last switchTargetLook
 	same, whole := 0, 0 // looks in a row that saw the same, and the whole dialog of one process
 	for {
-		look := lookAtSwitchTarget(pane)
+		look := w.look()
 		if look.seen != last.seen {
 			same = 0
 		}
@@ -193,18 +215,18 @@ func watchSwitchTarget(pane switchTargetPane, waitUntil time.Time) switchTargetL
 				return look
 			}
 		case SwitchTargetAccountDialog:
-			if whole == switchTargetDialogLooks {
+			if !w.answering && whole == switchTargetDialogLooks {
 				return look
 			}
-			if same == 2*switchTargetDialogLooks || !now.Before(waitUntil.Add(switchTargetSettle)) {
+			if (!w.answering && same == 2*switchTargetDialogLooks) || !now.Before(w.until.Add(switchTargetSettle)) {
 				return switchTargetLook{seen: look.seen}
 			}
 		default:
-			if !now.Before(waitUntil) {
+			if !now.Before(w.until) {
 				return switchTargetLook{seen: SwitchTargetNothing}
 			}
 		}
-		if !now.Before(waitUntil.Add(switchTargetSettle)) {
+		if !now.Before(w.until.Add(switchTargetSettle)) {
 			return switchTargetLook{seen: SwitchTargetNothing}
 		}
 		switchExitSleep(switchPoll)
@@ -224,14 +246,14 @@ func settleNativeClaudeTarget(storage *Storage, inst *Instance, pane switchTarge
 	if result.nativeStorageAcknowledgement && completeNativeHarnessSwitchJournal(result) == nil {
 		j.State = switchCompleted
 	}
-	waitUntil := switchExitNow().Add(switchTargetWait)
+	watch := &switchTargetWatch{pane: pane, until: switchExitNow().Add(switchTargetWait)}
 	for {
-		look := watchSwitchTarget(pane, waitUntil)
+		look := watch.run()
 		result.TargetScreen = look.seen
 		if look.seen != SwitchTargetAccountDialog && look.seen != SwitchTargetGone {
 			return nil
 		}
-		changed, err := failSwitchAtTarget(storage, inst, pane, look, journalPath, j, result)
+		changed, err := failSwitchAtTarget(storage, inst, watch, look, journalPath, j, result)
 		if !changed {
 			return err
 		}
@@ -244,8 +266,9 @@ func settleNativeClaudeTarget(storage *Storage, inst *Instance, pane switchTarge
 // changed since the switch wrote it, or if its Claude can't be stopped. The
 // session is then left as it is. If the last look before the stop doesn't see
 // what look saw, nothing is done, and changed is true: a person has answered the
-// dialog, or started the session again.
-func failSwitchAtTarget(storage *Storage, inst *Instance, pane switchTargetPane, look switchTargetLook, journalPath string, j *switchJournal, result *HarnessSwitchResult) (changed bool, err error) {
+// dialog, or started the session again. A person who is still answering it when
+// the watch ends keeps the session as it is.
+func failSwitchAtTarget(storage *Storage, inst *Instance, watch *switchTargetWatch, look switchTargetLook, journalPath string, j *switchJournal, result *HarnessSwitchResult) (changed bool, err error) {
 	cause, failed, left := ErrSwitchAccountDialog, "target stopped at Claude's account dialog", SwitchRollbackTargetKept
 	if look.seen == SwitchTargetGone {
 		cause, failed, left = ErrSwitchTargetGone, "target ended after its start", SwitchRollbackTargetStopped
@@ -262,6 +285,9 @@ func failSwitchAtTarget(storage *Storage, inst *Instance, pane switchTargetPane,
 	if err := confirmSwitchTargetRecorded(storage, result, j); err != nil {
 		return false, leave(left, fmt.Errorf("the session was left as it is, because its record changed during the switch: %w", err))
 	}
+	if look.seen == SwitchTargetAccountDialog && watch.answering {
+		return false, leave(left, errors.New("the session was left as it is, because a person is answering that question"))
+	}
 	if look.seen == SwitchTargetAccountDialog && look.pid == 0 {
 		return false, leave(left, errors.New("the session was left as it is, because the dialog was never on screen as a whole, or its process could not be told"))
 	}
@@ -272,7 +298,7 @@ func failSwitchAtTarget(storage *Storage, inst *Instance, pane switchTargetPane,
 		*j = before
 		return false, leave(left, fmt.Errorf("the session was left as it is, because the switch's journal could not be saved: %w", err))
 	}
-	if lookAtSwitchTarget(pane) != look {
+	if watch.look() != look {
 		*j = before
 		if err := writeSwitchJournal(journalPath, j); err != nil {
 			return false, leave(SwitchRollbackTargetKept, fmt.Errorf("its screen changed before it was stopped, so the session was left as it is, but the switch's journal could not be saved: %w", err))
@@ -282,7 +308,7 @@ func failSwitchAtTarget(storage *Storage, inst *Instance, pane switchTargetPane,
 	if err := nativeSwitchKillTarget(inst); err != nil {
 		// Whatever the pane shows, a process of the target may still run. Two
 		// Claudes must not have one conversation, so the source isn't started.
-		if exists, probeErr := pane.ProbeExists(); look.seen == SwitchTargetAccountDialog && (probeErr != nil || exists) {
+		if exists, probeErr := watch.pane.ProbeExists(); look.seen == SwitchTargetAccountDialog && (probeErr != nil || exists) {
 			return false, leave(SwitchRollbackTargetKept, fmt.Errorf("the session was left as it is, because that Claude could not be stopped: %w", err))
 		}
 		return false, leave(SwitchRollbackTargetStopped, fmt.Errorf("the session was not started again, because a process of that Claude may still run: %w", err))

@@ -163,8 +163,9 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 
 // refuseAtClaudeDialog is the guard's check on target, the pane about to be
 // typed into. Claude's menus refuse a send too, with ErrClaudeMenu, unless it
-// answers one on purpose. The account dialog refuses even that: an answer is a
-// "1" or an Enter meant for another menu, and there Enter ends the session.
+// answers one on purpose. The account dialog and its second question refuse even
+// that: an answer is a "1" or an Enter meant for another menu, and there Enter
+// ends the session or goes back to where it does.
 //
 // Any dialog can be behind a screen that can't be read. So a second failed read
 // refuses too, with ErrClaudeScreenUnread. After the text, afterText turns that

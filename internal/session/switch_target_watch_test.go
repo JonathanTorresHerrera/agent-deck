@@ -65,7 +65,7 @@ func TestSwitchTargetScreen(t *testing.T) {
 		"both questions, answered":                {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(4, second), looks(4, shown), looks(4, second), looks(1, copied))}, want: inputBox, seconds: 8.5},
 		"second question, answered late":          {pane: scriptedSwitchPane{frames: append(looks(70, second), copied)}, want: nothing, seconds: 21},
 		"second question, then gone":              {pane: scriptedSwitchPane{frames: append(looks(4, second), paneGoneFrame)}, want: gone, seconds: 1.25, reason: "target_gone"},
-		"second question quoted above the box":    {pane: scriptedSwitchPane{frames: looks(1, "● Claude shows this:\n"+second+"\n"+box)}, want: inputBox, seconds: 4.75},
+		"second question quoted above the box":    {pane: scriptedSwitchPane{frames: looks(1, "● Claude shows this:\n"+second+strings.Repeat("  more of the reply\n", 10)+box)}, want: inputBox, seconds: 4.75},
 
 		"input box":                 {pane: scriptedSwitchPane{frames: looks(1, box)}, want: inputBox, seconds: 4.75},
 		"input box that comes late": {pane: scriptedSwitchPane{frames: append(looks(58, blank), box)}, want: inputBox, seconds: 19.25},

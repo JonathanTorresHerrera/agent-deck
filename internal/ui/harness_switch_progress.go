@@ -388,7 +388,7 @@ func (h *Home) switchDetailsText() string {
 		}
 		part := copy.Text()
 		if h.switchOwnership[p.OperationID] {
-			parts = append(parts, "Claude needs an account choice. Open this session and check Logged in as. Check the highlighted choice before pressing Enter. Confirm Copy to … and continue only for the intended account. Otherwise use Change login or exit. Do not retry while the menu is open.\n"+part)
+			parts = append(parts, "Claude needs an account choice. Open this session and check Logged in as. Check the highlighted choice before pressing Enter. Confirm Copy to … and continue only for the intended account. Claude then asks once more: Continue copies the conversation, Go Back returns to the first question. Otherwise use Change login or exit. Do not retry while the menu is open.\n"+part)
 			continue
 		}
 		if p.Status == "pending" {
