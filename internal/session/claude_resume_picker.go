@@ -56,7 +56,7 @@ func looksLikeClaudeResumePicker(pane string) bool {
 		}
 	}
 	first := len(lines) - 1 - len(claudeResumePickerOptions)
-	if first < 0 || lines[len(lines)-1] != "Enter to confirm · Esc to cancel" {
+	if first < 0 || !isClaudeMenuFooter(lines[len(lines)-1]) {
 		return false
 	}
 	for i, option := range claudeResumePickerOptions {

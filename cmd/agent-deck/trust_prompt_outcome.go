@@ -13,8 +13,8 @@ import (
 
 // How the commands report a message that was stopped with nothing wrong with
 // its session (core.MessageStopped): Claude's folder-trust prompt stopped it,
-// the session's Claude pane could not be confirmed, or a look at its Codex pane
-// stopped it.
+// the session's Claude pane could not be confirmed or read, or a look at its
+// Codex pane stopped it.
 
 // pinForSend keeps a send on the session's Claude pane (see
 // tmux.Session.PinForSend). Its error wraps tmux.ErrAgentPaneUnconfirmed: that
@@ -49,7 +49,7 @@ func splitTrustPromptStop(err error) (messageErr, startErr error) {
 // message: the process died.
 func splitLaunchSendStop(err error, paneGone bool) (messageErr, startErr error) {
 	var codexStop *send.CodexStop
-	if paneGone && (errors.Is(err, tmux.ErrAgentPaneUnconfirmed) || errors.As(err, &codexStop)) {
+	if paneGone && (tmux.StoppedAtUnconfirmedPane(err) || errors.As(err, &codexStop)) {
 		return nil, err
 	}
 	return splitTrustPromptStop(err)

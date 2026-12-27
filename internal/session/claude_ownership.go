@@ -1,62 +1,28 @@
 package session
 
 import (
-	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
 )
 
-// ClaudeOwnershipDialog recognizes a live menu, never a bare mention in history.
+// ClaudeOwnershipDialog recognizes a live menu, the account dialog or its second
+// question, never a bare mention in history.
 // This is advisory only. The account and the choice to copy belong to the user.
 func ClaudeOwnershipDialog(raw string) bool {
-	_, choice := ownershipChoice(raw)
-	return choice != 0
+	_, open := tmux.DetectClaudeAccountDialog(raw)
+	return open
 }
 
+// ownershipChoice returns the login the dialog names and its marked option, 1
+// to 3 from the top, or 0 if the option to copy names another login, the
+// dialog's top isn't on screen, or its second question is up.
 func ownershipChoice(raw string) (string, int) {
-	const title = "This session belongs to another account"
-	// A preview may include the entire pane history. Bound work before stripping ANSI.
-	const maxTail = 16 * 1024
-	if len(raw) > maxTail {
-		raw = raw[len(raw)-maxTail:]
-	}
-	if !strings.Contains(raw, "another account") {
+	dialog, open := tmux.DetectClaudeAccountDialog(raw)
+	if !open || dialog.CopyQuestion || dialog.CopyTo != dialog.LoggedInAs {
 		return "", 0
 	}
-	lines := strings.Split(strings.TrimSpace(tmux.StripANSI(raw)), "\n")
-	if len(lines) > 18 {
-		lines = lines[len(lines)-18:]
-	}
-	var rows []string
-	for _, line := range lines {
-		if text := strings.TrimSpace(line); text != "" {
-			rows = append(rows, text)
-		}
-	}
-	if len(rows) < 7 {
-		return "", 0
-	}
-	rows = rows[len(rows)-7:]
-	if rows[0] != title || !strings.HasPrefix(rows[1], "Started as ") || !strings.HasPrefix(rows[2], "Logged in as ") || rows[6] != "Enter to confirm · Esc to exit" {
-		return "", 0
-	}
-	selected := 0
-	for i := 3; i <= 5; i++ {
-		if strings.HasPrefix(rows[i], "> ") || strings.HasPrefix(rows[i], "❯ ") {
-			if selected != 0 {
-				return "", 0
-			}
-			selected = i - 2
-			_, rows[i], _ = strings.Cut(rows[i], " ")
-			rows[i] = strings.TrimSpace(rows[i])
-		}
-	}
-	login := strings.TrimSpace(strings.TrimPrefix(rows[2], "Logged in as "))
-	if selected == 0 || login == "" || rows[3] != "Exit Claude Code" || rows[4] != "Change login" || rows[5] != "Copy to "+login+" and continue" {
-		return "", 0
-	}
-	return login, selected
+	return dialog.LoggedInAs, dialog.Selected
 }
 
 type ownershipPane interface {

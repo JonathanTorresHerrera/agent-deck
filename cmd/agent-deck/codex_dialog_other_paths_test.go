@@ -138,6 +138,11 @@ func TestCodexLaunchMessage_HeldInTheInputBox(t *testing.T) {
 // it is sent.
 func startCodexKeyLogPane(t *testing.T, screen string) (*session.Instance, string) {
 	t.Helper()
+	return startToolKeyLogPane(t, "codex", screen)
+}
+
+func startToolKeyLogPane(t *testing.T, tool, screen string) (*session.Instance, string) {
+	t.Helper()
 	skipIfNoTmuxBinaryCLI(t)
 	dir := t.TempDir()
 	for name, content := range map[string]string{
@@ -148,8 +153,9 @@ func startCodexKeyLogPane(t *testing.T, screen string) (*session.Instance, strin
 			t.Fatal(err)
 		}
 	}
-	inst := session.NewInstanceWithTool("codex-paths", dir, "codex")
+	inst := session.NewInstanceWithTool(tool+"-paths", dir, tool)
 	sess := inst.GetTmuxSession()
+	sess.SetClaudeTrustGuard(session.IsClaudeCompatible(tool))
 	if err := sess.Start("sh " + filepath.Join(dir, "pane.sh") + " " + dir); err != nil {
 		t.Fatalf("tmux start: %v", err)
 	}

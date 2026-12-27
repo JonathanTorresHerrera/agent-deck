@@ -15,9 +15,10 @@ import (
 // config dir, so the restarted session resumes with full context. The
 // migration is copy-only: the old account keeps its copy.
 //
-// The flow itself lives in session.SwitchAccount, shared with the TUI's Edit
-// Session dialog; this handler only parses flags, resolves the session,
-// persists the result and renders output.
+// The flow itself lives in session.SwitchAccount, a front of
+// session.ExecuteHarnessSwitch, which `session switch` and the TUI (Edit Session
+// included) call directly; this handler only parses flags, resolves the
+// session, persists the result and renders output.
 func handleSessionSwitchAccount(profile string, args []string) {
 	fs := flag.NewFlagSet("session switch-account", flag.ContinueOnError)
 	trigger := fs.String("trigger", "", "Switch origin: cli or rotator")
@@ -108,14 +109,7 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		if errors.Is(switchErr, session.ErrSwitchDestinationDivergent) {
 			message += "; re-run with --archive-destination to archive it and switch anyway"
 		}
-		data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
-		if progress := session.HarnessSwitchProgressFor(nil, switchErr); progress != nil {
-			data["operation_id"] = progress.OperationID
-			data["account_committed"] = progress.AccountCommitted
-			data["record_only"] = progress.RecordOnly
-			data["transcript_installed"] = progress.TranscriptInstalled
-		}
-		out.ErrorWithData(message, ErrCodeInvalidOperation, data)
+		out.ErrorWithData(message, ErrCodeInvalidOperation, switchAccountFailureFields(switchErr))
 		os.Exit(1)
 	}
 	for _, warning := range result.Warnings {
@@ -154,20 +148,58 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		conversation += "; record repaired, nothing copied"
 	}
 	out.Success(fmt.Sprintf("Switched %s: account %q -> %q; %s", inst.Title, result.OldAccount, result.NewAccount, conversation),
-		map[string]interface{}{
-			"attempt_id":           result.AttemptID,
-			"success":              true,
-			"id":                   inst.ID,
-			"title":                inst.Title,
-			"old_account":          result.OldAccount,
-			"new_account":          result.NewAccount,
-			"migrated_path":        result.MigratedPath,
-			"destination_archived": result.DestinationArchived,
-			"claude_session_id":    inst.ClaudeSessionID,
-			"restarted":            result.Restarted,
-			"operation_id":         result.OperationID,
-			"record_only":          result.RecordOnly,
-			"transcript_installed": result.TranscriptInstalled,
-			"account_committed":    result.AccountCommitted,
-		})
+		switchAccountSuccessFields(inst, result))
+}
+
+// switchAccountSuccessFields are the --json fields of a switch that happened.
+// target_screen is there only if the switch looked at the session it restarted,
+// or at one that runs on the account already.
+func switchAccountSuccessFields(inst *session.Instance, result *session.AccountSwitchResult) map[string]any {
+	data := map[string]any{
+		"attempt_id":           result.AttemptID,
+		"success":              true,
+		"id":                   inst.ID,
+		"title":                inst.Title,
+		"old_account":          result.OldAccount,
+		"new_account":          result.NewAccount,
+		"migrated_path":        result.MigratedPath,
+		"destination_archived": result.DestinationArchived,
+		"claude_session_id":    inst.ClaudeSessionID,
+		"restarted":            result.Restarted,
+		"operation_id":         result.OperationID,
+		"record_only":          result.RecordOnly,
+		"transcript_installed": result.TranscriptInstalled,
+		"account_committed":    result.AccountCommitted,
+	}
+	if result.TargetScreen != "" {
+		data["target_screen"] = result.TargetScreen
+	}
+	return data
+}
+
+// switchAccountFailureFields are the --json fields of a switch that did not
+// happen. reason_code is there only for a failure that has a stable name,
+// target_screen only if the switch looked at the target it started, or at the
+// session it had nothing to start for, and rollback only if that one is not at
+// work on the new account.
+func switchAccountFailureFields(switchErr error) map[string]any {
+	data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
+	progress := session.HarnessSwitchProgressFor(nil, switchErr)
+	if progress == nil {
+		return data
+	}
+	data["operation_id"] = progress.OperationID
+	data["account_committed"] = progress.AccountCommitted
+	data["record_only"] = progress.RecordOnly
+	data["transcript_installed"] = progress.TranscriptInstalled
+	if progress.ReasonCode != "" {
+		data["reason_code"] = progress.ReasonCode
+	}
+	if progress.TargetScreen != "" {
+		data["target_screen"] = progress.TargetScreen
+	}
+	if progress.Rollback != "" {
+		data["rollback"] = progress.Rollback
+	}
+	return data
 }

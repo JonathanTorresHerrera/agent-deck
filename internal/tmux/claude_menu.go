@@ -29,25 +29,39 @@ var (
 	claudeOptionRowRe = regexp.MustCompile(`^[\s│]*\d+\.[\s\x{a0}]`)
 	claudeShellRowRe  = regexp.MustCompile(`^[\s│]*!(?:[\s\x{a0}]|$)`)
 	claudeRuleRowRe   = regexp.MustCompile(`^\s*[╭╰├]?[─━]{3}`)
-
-	// claudeMenuHints are the rows under the options that only a menu has.
-	claudeMenuHints = []string{
-		"Enter to select",
-		"Enter to confirm",
-		"No, and tell Claude what to do differently",
-	}
+	claudeMenuHintRe  = claudeMenuHint("enter to select", "enter to confirm", "no, and tell claude what to do differently")
 )
+
+// claudeMenuHint matches texts that the rows under the options hold only in a
+// menu. A hint starts a row, or follows a "·" in it, and can have "Press" before
+// it. Without that, "each data center to select" would hold one. It also ends
+// where its last word does: "Enter to selectAll()" is none. A narrow pane wraps
+// a hint anywhere, also inside a word, but never leaves a blank row in it.
+func claudeMenuHint(texts ...string) *regexp.Regexp {
+	const blank = `[ \t\x{a0}│]*`
+	const gap = blank + `(?:\n` + blank + `)?`
+	hints := make([]string, len(texts))
+	for i, text := range texts {
+		letters := strings.Split(strings.ReplaceAll(text, " ", ""), "")
+		hints[i] = strings.Join(letters, gap)
+	}
+	return regexp.MustCompile(`(?im)(?:^|·)` + blank + `(?:press` + gap + `)?(?:` + strings.Join(hints, "|") + `)(?:[^\pL\pN_]|$)`)
+}
 
 // ClaudeMenuOpen reports whether screen ends in one of Claude's menus, and not
 // in the input box. Both mark a row with "❯" or ">". The box has a line right
 // above that row and one below the text, so what is in the box is never taken
 // for a menu. A menu has another option in the rows right above the marked row,
-// or an option or a key hint below it.
+// or an option or a key hint below it. The account dialog is a menu too (see
+// ClaudeAccountDialog).
 //
 // It is stricter than hasOpenInteractiveMenu, which only labels a session: that
 // one also matches a reply that asks "Would you like me to push?", and a
 // message must still get through there.
 func ClaudeMenuOpen(screen string) bool {
+	if _, open := DetectClaudeAccountDialog(screen); open {
+		return true
+	}
 	rows := strings.Split(StripANSI(screen), "\n")
 	marked := lastRow(rows, claudeMarkedRowRe)
 	if marked < 0 {
@@ -73,9 +87,7 @@ func ClaudeMenuOpen(screen string) bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(below, func(row string) bool {
-		return claudeOptionRowRe.MatchString(row) || containsAny(row, claudeMenuHints)
-	})
+	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) || claudeMenuHintRe.MatchString(strings.Join(below, "\n"))
 }
 
 // lastRow returns the index of the last row that re matches, or -1.

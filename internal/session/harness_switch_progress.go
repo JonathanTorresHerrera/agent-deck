@@ -28,23 +28,33 @@ type HarnessSwitchStep struct {
 }
 
 type HarnessSwitchProgress struct {
-	AttemptID      string              `json:"attempt_id"`
-	OperationID    string              `json:"operation_id"`
-	InstanceID     string              `json:"instance_id"`
-	Title          string              `json:"title"`
-	TargetAccount  string              `json:"target_account"`
-	FinalAccount   string              `json:"final_account"`
-	Status         string              `json:"status"`
-	Steps          []HarnessSwitchStep `json:"steps"`
-	FailedStep     string              `json:"failed_step,omitempty"`
-	Reason         string              `json:"reason,omitempty"`
-	Sequence       uint64              `json:"seq"`
-	LatestLogEntry string              `json:"latest_log_entry"`
-	LogPath        string              `json:"log_path"`
-	JournalPath    string              `json:"journal_path"`
-	ProgressPath   string              `json:"progress_path"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	Warnings       []string            `json:"warnings,omitempty"`
+	AttemptID     string              `json:"attempt_id"`
+	OperationID   string              `json:"operation_id"`
+	InstanceID    string              `json:"instance_id"`
+	Title         string              `json:"title"`
+	TargetAccount string              `json:"target_account"`
+	FinalAccount  string              `json:"final_account"`
+	Status        string              `json:"status"`
+	Steps         []HarnessSwitchStep `json:"steps"`
+	FailedStep    string              `json:"failed_step,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
+	// ReasonCode is a stable name for why the switch failed, for the failures
+	// that have one: a SwitchReason constant. Reason is text for a person.
+	ReasonCode string `json:"reason_code,omitempty"`
+	// TargetScreen says what the switch saw on the screen of the target it
+	// started, or of the session it had nothing to start for: one of the
+	// SwitchTarget constants, or nothing if it didn't look.
+	TargetScreen string `json:"target_screen,omitempty"`
+	// Rollback says what happened to the session after its target did not come
+	// up: one of the SwitchRollback constants.
+	Rollback       string    `json:"rollback,omitempty"`
+	Sequence       uint64    `json:"seq"`
+	LatestLogEntry string    `json:"latest_log_entry"`
+	LogPath        string    `json:"log_path"`
+	JournalPath    string    `json:"journal_path"`
+	ProgressPath   string    `json:"progress_path"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	Warnings       []string  `json:"warnings,omitempty"`
 	// AccountCommitted, RecordOnly and TranscriptInstalled copy the result's
 	// fields of the same names, so a receipt says which step really happened:
 	// whether storage holds the new account, whether only the record was
@@ -163,6 +173,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// What this attempt did is its own, even on a receipt it shares with an
 	// earlier attempt of the same operation.
 	p.AccountCommitted, p.RecordOnly, p.TranscriptInstalled = false, false, false
+	p.ReasonCode, p.TargetScreen, p.Rollback = "", "", ""
 	opts.progress = p
 	activeHarnessSwitchProgress.Store(inst.ID, func(step string) { setSwitchStep(opts, step) })
 	defer activeHarnessSwitchProgress.Delete(inst.ID)
@@ -171,15 +182,26 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 		if err == nil && result != nil && result.Committed && opts.Storage != nil {
 			err = opts.Storage.CommitNativeHarnessSwitch(inst, result)
 		}
+		if err == nil {
+			// After the commit, so that a refusal leaves no unfinished journal.
+			err = checkRepeatedSwitch(inst, opts, result)
+		}
 		p.FinalAccount = inst.Account
 		if result != nil {
 			// The executor marks an install on the progress as it happens, so
 			// a failure after it still says the conversation was installed.
 			p.AccountCommitted, p.RecordOnly = result.AccountCommitted, result.RecordOnly
 			p.TranscriptInstalled = p.TranscriptInstalled || result.TranscriptInstalled
+			p.TargetScreen, p.Rollback = result.TargetScreen, result.Rollback
 		}
 		if err != nil {
 			p.Status, p.Reason = "failed", err.Error()
+			switch {
+			case errors.Is(err, ErrSwitchAccountDialog):
+				p.ReasonCode = SwitchReasonAccountDialog
+			case errors.Is(err, ErrSwitchTargetGone):
+				p.ReasonCode = SwitchReasonTargetGone
+			}
 			for i := range p.Steps {
 				if p.Steps[i].Status == "running" {
 					p.Steps[i].Status = "failed"
@@ -210,7 +232,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 				p.Steps[i].Status = "completed"
 				p.Steps[i].CompletedAt = &now
 			}
-			if opts.NoStart && (p.Steps[i].ID == "resuming" || p.Steps[i].ID == "verifying") {
+			if opts.NoStart && p.Steps[i].Status != "failed" && (p.Steps[i].ID == "resuming" || p.Steps[i].ID == "verifying") {
 				p.Steps[i].Status = "skipped"
 				p.Steps[i].CompletedAt = &now
 			}

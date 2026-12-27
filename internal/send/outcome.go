@@ -51,7 +51,8 @@ const (
 )
 
 // AgentPaneUnconfirmed is the reason code, and the stopped_by value, for a
-// send refused because the session's Claude pane could not be confirmed.
+// send refused because the session's Claude pane could not be confirmed, or its
+// screen could not be read (tmux.StoppedAtUnconfirmedPane).
 const AgentPaneUnconfirmed = "agent_pane_unconfirmed"
 
 // ClaudeMenu is the reason code, and the stopped_by value, for a send that one

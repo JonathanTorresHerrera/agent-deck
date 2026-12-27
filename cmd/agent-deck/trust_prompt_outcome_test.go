@@ -27,6 +27,9 @@ func TestSplitTrustPromptStop(t *testing.T) {
 		"nothing typed":       {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPrompt), true, deliveryDialogBlocked, reasonTrustPrompt},
 		"maybe typed":         {fmt.Errorf("send: %w", tmux.ErrClaudeTrustPromptAfterText), true, deliverySendFailed, reasonTrustPrompt},
 		"pane unconfirmed":    {fmt.Errorf("%w: no live first pane", tmux.ErrAgentPaneUnconfirmed), true, deliveryComposerBlocked, reasonAgentPaneUnconfirmed},
+		"pane unread":         {fmt.Errorf("send: %w", tmux.ErrClaudeScreenUnreadAfterText), true, deliverySendFailed, reasonAgentPaneUnconfirmed},
+		"pane gone":           {fmt.Errorf("send: %w: %w", tmux.ErrClaudeScreenUnread, tmux.ErrCaptureGone), false, "", ""},
+		"pane gone, typed":    {fmt.Errorf("send: %w: %w", tmux.ErrClaudeScreenUnreadAfterText, tmux.ErrCaptureGone), false, "", ""},
 		"another error":       {other, false, "", ""},
 		"the message is sent": {nil, false, "", ""},
 	} {

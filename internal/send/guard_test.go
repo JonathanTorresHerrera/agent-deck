@@ -2,6 +2,7 @@ package send
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,35 @@ func TestGuardComposerDraft_NonIntrospectablePaneWithForeignMarkerNeverClears(t 
 	}
 	if res.DraftCleared || res.SavedDraft != "" {
 		t.Fatalf("nothing to save or clear on a non-introspectable pane, got %+v", res)
+	}
+}
+
+// The account dialog and its second question have no input box, and their ">"
+// row reads as none at all. Nobody clears them while the guard holds, so it
+// refuses at once and says menu.
+func TestGuardComposerDraft_RefusesAtClaudeAccountDialog(t *testing.T) {
+	for file, marked := range map[string]string{
+		"claude_account_dialog.txt":        "> Exit",
+		"claude_account_copy_question.txt": "> Go Back",
+	} {
+		data, err := os.ReadFile("../tmux/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		screen, draft := string(data), renderComposer("operator draft")
+		for name, tc := range map[string]struct {
+			panes []string
+			hold  time.Duration
+		}{
+			"> marker":         {[]string{screen}, 10 * time.Second},
+			"❯ marker":         {[]string{strings.Replace(screen, marked, strings.Replace(marked, ">", "❯", 1), 1)}, 10 * time.Second},
+			"after the draft":  {[]string{draft, screen}, 10 * time.Second},
+			"at the last look": {[]string{draft, screen}, 0},
+		} {
+			res := GuardComposerDraft(&fakeGuardTarget{captures: tc.panes}, ComposerGuardOptions{HoldWait: tc.hold, PollInterval: time.Millisecond})
+			if !res.Refused || !res.Menu || res.ComposerPasteMarkerFree || (tc.hold > 0 && res.Held >= tc.hold) {
+				t.Errorf("%s, %s: guard = %+v, want a refusal at once that says menu", file, name, res)
+			}
+		}
 	}
 }

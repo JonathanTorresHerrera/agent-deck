@@ -9,7 +9,8 @@ import (
 
 // ErrAgentPaneUnconfirmed refuses a send to a Claude-compatible session when
 // tmux can't confirm the pane Claude runs in: the first pane of the session's
-// first window, still alive. Nothing was typed, so the send is safe to repeat.
+// first window, still alive. Or it can't read that pane's screen, which may show
+// a dialog. Nothing was typed, so the send is safe to repeat.
 // The error returned wraps it with the reason. Its text doesn't say that the
 // message was not sent, because every caller already says so.
 var ErrAgentPaneUnconfirmed = errors.New("can't confirm the session's Claude pane")
@@ -183,24 +184,23 @@ func (p *PinnedPane) SendKeysChunked(content string) error {
 // Claude's folder-trust prompt it presses nothing at all, not even the Escape
 // that puts a vim-mode composer in insert mode, and returns
 // ErrClaudeTrustPrompt: either key would answer the prompt. At one of Claude's
-// menus it returns ErrClaudeMenuAfterText.
+// menus it returns ErrClaudeMenuAfterText, and if the screen can't be read,
+// ErrClaudeScreenUnreadAfterText.
 func (p *PinnedPane) SendEnter() error {
 	return p.pressEnter(false)
 }
 
 // AnswerMenuWithEnter is SendEnter for a menu whose selected option the caller
-// has read and wants.
+// has read and wants. It is refused at the account dialog, as AnswerMenu is.
 func (p *PinnedPane) AnswerMenuWithEnter() error {
 	return p.pressEnter(true)
 }
 
 func (p *PinnedPane) pressEnter(answersMenu bool) error {
-	switch err := p.refuseAtClaudeDialog(p.target, answersMenu); err {
-	case nil:
-	case ErrClaudeMenu:
-		return ErrClaudeMenuAfterText
-	default:
+	if err := p.refuseAtClaudeDialog(p.target, answersMenu, true); errors.Is(err, ErrClaudeTrustPrompt) {
 		return err
+	} else if err != nil {
+		return afterText(err)
 	}
 	p.ensureInsertModeOnTarget(p.target)
 	return p.sendEnterRawToTarget(p.target)

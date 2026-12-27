@@ -2,7 +2,9 @@ package statedb
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -67,6 +69,41 @@ func TestCommitNativeHarnessSwitchWithToolData_MovesExtrasInTheSameCAS(t *testin
 	require.Equal(t, "acct-b", stored.Account)
 	require.JSONEq(t, `"`+moved+`"`, string(toolDataKeys(t, stored)["claude_transcript_path"]), "a commit with no extras keeps the path")
 	require.JSONEq(t, `"kept"`, string(toolDataKeys(t, stored)["unrelated"]))
+}
+
+// A target that changed, or was deleted, is told apart from a row that can't be
+// read. A database that is busy for a moment is neither: it is asked again.
+func TestConfirmNativeHarnessSwitchTarget_AConflictIsTyped(t *testing.T) {
+	const sid = "11111111-2222-3333-4444-555555555555"
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	db, err := Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, db.Migrate())
+	row := supersessionRow("sess-1", "claude", "acct-a", "claude", sid, false)
+	require.NoError(t, db.SaveInstance(row))
+	target := supersessionIdentity(row)
+
+	released := briefWriteLock(t, dbPath, 200*time.Millisecond)
+	_, err = db.ConfirmNativeHarnessSwitchTarget(target)
+	require.NoError(t, err, "a database that is busy for a moment")
+	<-released
+
+	other := target
+	other.Account = "acct-b"
+	_, err = db.ConfirmNativeHarnessSwitchTarget(other)
+	require.ErrorIs(t, err, ErrNativeSwitchTargetConflict)
+	require.ErrorContains(t, err, "target identity conflict for instance sess-1")
+
+	require.NoError(t, db.DeleteInstance("sess-1"))
+	_, err = db.ConfirmNativeHarnessSwitchTarget(target)
+	require.ErrorIs(t, err, ErrNativeSwitchTargetConflict)
+	require.ErrorContains(t, err, "its row was deleted")
+
+	require.NoError(t, db.Close())
+	_, err = db.ConfirmNativeHarnessSwitchTarget(target)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNativeSwitchTargetConflict, "nobody could read the row")
 }
 
 // A source that changed, or was deleted, after the switch read it is refused

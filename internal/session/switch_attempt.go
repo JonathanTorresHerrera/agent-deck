@@ -43,6 +43,11 @@ type SwitchAttempt struct {
 	AccountCommitted    bool   `json:"account_committed"`
 	TranscriptInstalled bool   `json:"transcript_installed"`
 	Reason              string `json:"reason,omitempty"`
+	// ReasonCode, TargetScreen and Rollback are the progress fields of the same
+	// names.
+	ReasonCode   string `json:"reason_code,omitempty"`
+	TargetScreen string `json:"target_screen,omitempty"`
+	Rollback     string `json:"rollback,omitempty"`
 	// FinishedAt is when the receipt was written; Timestamp is when the
 	// attempt started.
 	FinishedAt time.Time `json:"finished_at"`
@@ -96,7 +101,7 @@ func (a *SwitchAttempt) recordProgress(p *HarnessSwitchProgress) {
 		a.Journal = filepath.Base(p.JournalPath)
 	}
 	a.RecordOnly, a.AccountCommitted, a.TranscriptInstalled = p.RecordOnly, p.AccountCommitted, p.TranscriptInstalled
-	a.Reason = p.Reason
+	a.Reason, a.ReasonCode, a.TargetScreen, a.Rollback = p.Reason, p.ReasonCode, p.TargetScreen, p.Rollback
 }
 
 func (a *SwitchAttempt) Finish(outcome, step string, cause error) error {

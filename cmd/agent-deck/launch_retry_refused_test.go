@@ -129,29 +129,93 @@ func TestLaunchRetryRefused_ByAnUnconfirmedPane(t *testing.T) {
 }
 
 // Any other error from the retry is left as it was: the check looks at the
-// pane again and goes by what it shows.
+// pane again and goes by what it shows. That includes a retry refused because the
+// screen couldn't be read, before or after its text. The launch must not say that
+// the message was not sent then: it was typed once, and someone would send it
+// twice.
 func TestLaunchRetryRefused_OtherErrorsAreLeftToThePoll(t *testing.T) {
 	const msg = "explain this code"
-	for name, tc := range map[string]struct{ after, warning string }{
-		"taken after all": {paneConsumed, ""},
-		"still unsent":    {paneUnsent(msg), "may not have been consumed"},
+	boom, unread := errors.New("tmux: boom"), fmt.Errorf("%w: busy", tmux.ErrClaudeScreenUnread)
+	typed := tmux.ErrClaudeScreenUnreadAfterText
+	for name, tc := range map[string]struct {
+		refusal        error
+		after, warning string
+		bareEnter      bool // the message is behind Claude's paste marker, so the retry is one Enter
+	}{
+		"taken after all":                       {refusal: boom, after: paneConsumed},
+		"still unsent":                          {refusal: boom, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"screen unread, but taken":              {refusal: unread, after: paneConsumed},
+		"screen unread, still unsent":           {refusal: unread, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"unread before Enter, but taken":        {refusal: typed, after: paneConsumed},
+		"unread before Enter, still unsent":     {refusal: typed, after: paneUnsent(msg), warning: "may not have been consumed"},
+		"unread before a bare Enter, but taken": {refusal: typed, after: paneFullMarker, bareEnter: true},
+		"unread before a bare Enter, not taken": {refusal: typed, after: paneThreeLineMarkerComposer, bareEnter: true, warning: "may not have been consumed"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			message, before := msg, paneUnsent(msg)
+			if tc.bareEnter {
+				message, before = threeLineMessage, paneThreeLineMarkerComposer
+			}
 			pane := &refusedRetryPane{
 				mockSendRetryTarget: &mockSendRetryTarget{},
-				before:              paneUnsent(msg),
+				before:              before,
 				after:               tc.after,
-				retryErr:            errors.New("tmux: boom"),
+				enterRetry:          tc.bareEnter,
+				retryErr:            tc.refusal,
 			}
 			var warn bytes.Buffer
-			if err := verifyPromptConsumedAfterLaunchAttributed(pane, msg, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
+			if err := verifyPromptConsumedAfterLaunchAttributed(pane, message, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
 				t.Errorf("err = %v, want none", err)
+			}
+			if !pane.retried.Load() {
+				t.Error("the message was not retried")
 			}
 			if pane.looksAfter.Load() == 0 {
 				t.Error("the check did not look at the pane after the failed retry")
 			}
 			if got := warn.String(); (tc.warning == "") != (got == "") || !strings.Contains(got, tc.warning) {
 				t.Errorf("warning %q, want %q", got, tc.warning)
+			}
+		})
+	}
+}
+
+// A retry that finds Claude's pane gone ends the check with a warning that says
+// so, and not one about a welcome screen that isn't there. An error would undo a
+// launch with --startup-query, and remove its new worktree with whatever Claude
+// has written there.
+func TestLaunchRetryRefused_ByAPaneThatIsGone(t *testing.T) {
+	const msg = "explain this code"
+	unread, typed := fmt.Errorf("%w: can't find pane: %%1: %w", tmux.ErrClaudeScreenUnread, tmux.ErrCaptureGone),
+		fmt.Errorf("%w: %w", tmux.ErrClaudeScreenUnreadAfterText, tmux.ErrCaptureGone)
+	for name, tc := range map[string]struct {
+		message, before string
+		bareEnter       bool
+		refusal         error
+	}{
+		"before the text":     {msg, paneUnsent(msg), false, unread},
+		"before its Enter":    {msg, paneUnsent(msg), false, typed},
+		"before a bare Enter": {threeLineMessage, paneThreeLineMarkerComposer, true, typed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pane := &refusedRetryPane{
+				mockSendRetryTarget: &mockSendRetryTarget{},
+				before:              tc.before,
+				enterRetry:          tc.bareEnter,
+				retryErr:            tc.refusal,
+			}
+			var warn bytes.Buffer
+			if err := verifyPromptConsumedAfterLaunchAttributed(pane, tc.message, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
+				t.Errorf("err = %v, want none", err)
+			}
+			if sent := pane.sends.Load() + pane.enters.Load(); !pane.retried.Load() || sent != 1 {
+				t.Errorf("retried %v with %d send(s), want one refused retry", pane.retried.Load(), sent)
+			}
+			if looks := pane.looksAfter.Load(); looks != 0 {
+				t.Errorf("%d look(s) after the retry, want none", looks)
+			}
+			if got := warn.String(); !strings.Contains(got, "Claude has ended") || strings.Count(got, "\n") != 1 {
+				t.Errorf("warning %q, want one line that says that Claude has ended", got)
 			}
 		})
 	}

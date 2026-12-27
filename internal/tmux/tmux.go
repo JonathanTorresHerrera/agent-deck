@@ -6403,7 +6403,8 @@ func (s *Session) SendKeysAndEnter(keys string) error {
 }
 
 // AnswerMenu is SendKeysAndEnter for keys that answer an open menu on purpose.
-// It is the one send to the session that Claude's menus don't stop.
+// It is the one send to the session that Claude's menus don't stop, except for
+// the account dialog (see ClaudeAccountDialog).
 func (s *Session) AnswerMenu(keys string) error {
 	target, err := s.sendTarget()
 	if err != nil {
@@ -6487,7 +6488,7 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		target = s.pinPane(target)
 	}
 	// Before the insert-mode Escape below, which would also answer the prompt.
-	if err := s.refuseAtClaudeDialog(target, answersMenu); err != nil {
+	if err := s.refuseAtClaudeDialog(target, answersMenu, false); err != nil {
 		return err
 	}
 	// Guarantee the composer is in insert mode BEFORE the paste so a vim
@@ -6518,11 +6519,8 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		}
 	}
 	// A dialog can also come up while the text is being typed.
-	switch s.refuseAtClaudeDialog(target, answersMenu) {
-	case ErrClaudeTrustPrompt:
-		return ErrClaudeTrustPromptAfterText
-	case ErrClaudeMenu:
-		return ErrClaudeMenuAfterText
+	if err := afterText(s.refuseAtClaudeDialog(target, answersMenu, true)); err != nil {
+		return err
 	}
 	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
 	// the paste keeps us in insert; re-escaping here would drop back to normal
@@ -6553,7 +6551,7 @@ func (s *Session) sendTextOnlyToTarget(target, content string) error {
 	if s.claudeTrustGuard.Load() && !strings.HasPrefix(target, "%") {
 		return fmt.Errorf("%w: %q is not a pane ID", ErrAgentPaneUnconfirmed, target)
 	}
-	if err := s.refuseAtClaudeDialog(target, false); err != nil {
+	if err := s.refuseAtClaudeDialog(target, false, false); err != nil {
 		return err
 	}
 	return s.sendKeysChunkedToTarget(target, content)

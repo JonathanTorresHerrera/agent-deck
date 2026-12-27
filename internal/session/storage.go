@@ -635,6 +635,20 @@ func (s *Storage) CommitNativeHarnessSwitch(inst *Instance, result *HarnessSwitc
 	return nil
 }
 
+// confirmNativeSwitchTarget checks that the stored record still is the target a
+// native switch committed. It writes nothing.
+func (s *Storage) confirmNativeSwitchTarget(target switchIdentity) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("storage database not initialized")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.db.ConfirmNativeHarnessSwitchTarget(nativeSwitchStorageIdentity(target)); err != nil {
+		return fmt.Errorf("confirm native harness switch target: %w", err)
+	}
+	return nil
+}
+
 // FinalizeCrossHarnessSupersession is the durable replacement boundary for a
 // ready fresh target. It updates only the exact source and target rows in one
 // SQLite transaction: source becomes archived with a reversible successor ID,

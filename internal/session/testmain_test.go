@@ -205,6 +205,9 @@ func paneGoneWithin(inst *Instance, window time.Duration) bool {
 // productionSwitchWaitIdle is the wait a switch really uses (see runTestMain).
 var productionSwitchWaitIdle func(*Instance) error
 
+// productionSwitchTargetPane is the pane a switch really watches (as above).
+var productionSwitchTargetPane func(*Instance) switchTargetPane
+
 func TestMain(m *testing.M) {
 	// #1873 race tests re-execute this binary as a second agent-deck process to
 	// exercise the receipt's cross-process compare-and-swap. Dispatch before
@@ -277,6 +280,11 @@ func runTestMain(m *testing.M) int {
 	// their own, or the real one.
 	productionSwitchWaitIdle = nativeSwitchWaitIdle
 	nativeSwitchWaitIdle = func(*Instance) error { return nil }
+
+	// Nor is there a target whose screen a switch could watch. The tests of
+	// that watch (switch_target_watch_test.go) use their own, or the real one.
+	productionSwitchTargetPane = nativeSwitchTargetPane
+	nativeSwitchTargetPane = func(*Instance) switchTargetPane { return nil }
 
 	// Force test profile to prevent production data corruption
 	// See CLAUDE.md: "2025-12-11 Incident: Tests with AGENTDECK_PROFILE=work overwrote ALL 36 production sessions"

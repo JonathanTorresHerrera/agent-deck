@@ -259,7 +259,7 @@ func sendEventDetail(res sendDeliveryResult, sendErr error, sentAt time.Time) ma
 		detail["stopped_by"] = reasonTrustPrompt
 	case tmux.StoppedAtClaudeMenu(sendErr):
 		detail["stopped_by"] = send.ClaudeMenu
-	case errors.Is(sendErr, tmux.ErrAgentPaneUnconfirmed):
+	case tmux.StoppedAtUnconfirmedPane(sendErr):
 		detail["stopped_by"] = reasonAgentPaneUnconfirmed
 	case errors.Is(sendErr, session.ErrProcessAccountMismatch):
 		detail["stopped_by"] = reasonProcessAccountMismatch

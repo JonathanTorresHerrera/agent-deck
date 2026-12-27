@@ -23,25 +23,69 @@ type scriptedSwitchPane struct {
 	gone       bool // what ProbeExists answers, with probeErr
 	probeErr   error
 	probes     int
+	pid        func() (int, error)           // what PanePID answers; 42 if nil
+	age        func() (time.Duration, error) // what PaneProcessAge answers; an hour if nil
+}
+
+// Frames of a scriptedSwitchPane that are no screen: the tmux session is gone,
+// it is still there with a pane whose process has ended, or its screen can't be
+// read this time.
+const (
+	paneGoneFrame   = "<gone>"
+	paneDeadFrame   = "<dead>"
+	paneUnreadFrame = "<unread>"
+)
+
+func (p *scriptedSwitchPane) frame(i int) string {
+	if len(p.frames) == 0 {
+		return ""
+	}
+	return p.frames[max(0, min(i, len(p.frames)-1))]
+}
+
+func (p *scriptedSwitchPane) ProbePaneDead() (bool, error) {
+	switch p.frame(p.reads) {
+	case paneGoneFrame:
+		return false, errors.New("can't find pane")
+	case paneDeadFrame:
+		return true, nil
+	}
+	return false, p.captureErr
 }
 
 func (p *scriptedSwitchPane) ProbeExists() (bool, error) {
 	p.probes++
-	return !p.gone, p.probeErr
+	return !p.gone && p.frame(p.reads-1) != paneGoneFrame, p.probeErr
 }
 
 func (p *scriptedSwitchPane) CapturePaneFresh() (string, error) {
 	if p.captureErr != nil {
 		return "", p.captureErr
 	}
-	i := p.reads
+	frame := p.frame(p.reads)
 	p.reads++
-	if i >= len(p.frames) {
-		i = len(p.frames) - 1
+	switch frame {
+	case paneGoneFrame:
+		return "", errors.New("can't find pane")
+	case paneUnreadFrame:
+		return "", errors.New("busy")
+	case paneDeadFrame:
+		return claudeSwitchFrame("") + "Pane is dead (status 1)\n", nil
 	}
-	return p.frames[i], nil
+	return frame, nil
 }
-func (p *scriptedSwitchPane) PanePID() (int, error) { return 42, nil }
+func (p *scriptedSwitchPane) PanePID() (int, error) {
+	if p.pid != nil {
+		return p.pid()
+	}
+	return 42, nil
+}
+func (p *scriptedSwitchPane) PaneProcessAge() (time.Duration, error) {
+	if p.age != nil {
+		return p.age()
+	}
+	return time.Hour, nil
+}
 func (p *scriptedSwitchPane) SendClaudeExitKeys() error {
 	p.exitKeys++
 	return nil

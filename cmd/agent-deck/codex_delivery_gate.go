@@ -36,7 +36,9 @@ const reasonTrustPrompt = send.CodexDialogTrust
 
 // reasonAgentPaneUnconfirmed is deliveryComposerBlocked's reason when a Claude
 // send can't confirm the session's Claude pane (the live first pane of its
-// first window). Nothing was typed, so a retry is safe.
+// first window), or can't read its screen. Nothing was typed, so a retry is
+// safe. With deliverySendFailed the screen became unreadable after the text:
+// Enter was not pressed, and the text may have been typed.
 const reasonAgentPaneUnconfirmed = send.AgentPaneUnconfirmed
 
 // reasonProcessAccountMismatch is deliveryComposerBlocked's reason when a
