@@ -59,6 +59,13 @@ type HarnessSwitchOptions struct {
 	// source lock too. A request for the account the session already has is
 	// refused the same way, so a caller answers that one itself.
 	RequireStopped bool
+	// LeaveAccountDialog keeps a native Claude switch from looking at its
+	// target's screen. If Claude asks there what to do with a conversation that
+	// another login started, the switch stays pending and the session waits at
+	// that dialog. The TUI sets it: it shows its user that Claude needs an
+	// account choice and helps to make it. Every other caller gets
+	// ErrSwitchAccountDialog, and the session goes back to its source account.
+	LeaveAccountDialog bool
 }
 
 // ErrSwitchSourceRunning is returned when HarnessSwitchOptions.RequireStopped
@@ -108,6 +115,9 @@ type HarnessSwitchResult struct {
 	// wrote: false for a no-op, for a run without storage until its caller
 	// commits, and after a failed start rolled the account back.
 	AccountCommitted bool
+	// Rollback says what happened to the session after its target did not come
+	// up: one of the SwitchRollback constants, or "" for any other switch.
+	Rollback string
 	// nativeSource/nativeTarget are the exact durable mutation for the
 	// post-lifecycle registry CAS. They remain private so callers cannot forge
 	// a switch commit without ExecuteHarnessSwitch's journal binding.
@@ -683,30 +693,26 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 	if !opts.NoStart && wasRunning {
 		setSwitchStep(opts, "resuming")
 		if err := startNativeSwitchInstance(inst); err != nil {
-			result.Committed = false
-			inst.Account = oldAccount
-			inst.ClaudeTranscriptPath = cleanJournalTranscript(j.SourcePath)
-			if restoreErr := revertNativeSwitchJournalStorage(opts.Storage, inst, storageAcknowledged, j); restoreErr != nil {
-				// Storage still names the target: so must memory.
-				keepCommittedSwitchTarget(inst, j)
-				j.Failure = fmt.Sprintf("target start failed: %v; persisted account restore failed: %v", err, restoreErr)
-			} else {
-				result.AccountCommitted = false
-				if restartErr := startNativeSwitchInstance(inst); restartErr != nil {
-					j.Failure = fmt.Sprintf("target start failed: %v; source rollback failed: %v", err, restartErr)
-				} else {
-					j.Failure = "target start failed; source account restored"
-				}
-			}
+			// The journal says how the way back went. The error is the start's.
+			_ = rollBackNativeClaudeSwitch(opts.Storage, inst, j, result, fmt.Sprintf("target start failed: %v", err))
 			j.State, j.UpdatedAt = switchFailed, time.Now()
 			_ = writeSwitchJournal(journalPath, j)
 			return result, fmt.Errorf("target Claude session failed to start: %w", err)
 		}
 		// Start only requests a tmux launch; it is not native readiness
-		// evidence. Native account switches have no observer wired into this
-		// transaction, so keep readiness explicitly pending rather than
-		// inferring it from mutable fields or Start success.
+		// evidence. An input box on the target's screen isn't either: it does
+		// not say whose conversation it belongs to. So keep readiness explicitly
+		// pending rather than inferring it from mutable fields or Start success.
+		// Only the account dialog is evidence: the switch did not work.
 		setSwitchStep(opts, "verifying")
+		if !opts.LeaveAccountDialog {
+			if pane := nativeSwitchTargetPane(inst); pane != nil && targetStoppedAtAccountDialog(pane) {
+				err := failSwitchAtAccountDialog(opts.Storage, inst, j, result)
+				j.State, j.UpdatedAt = switchFailed, time.Now()
+				_ = writeSwitchJournal(journalPath, j)
+				return result, err
+			}
+		}
 		result.Restarted = true
 		result.Conversation = "conversation migrated; target start requested; native destination readiness remains pending"
 	}

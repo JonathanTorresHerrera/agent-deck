@@ -116,3 +116,41 @@ func TestClaudeTrustPromptOpen_KeyHintInAnyCase(t *testing.T) {
 		}
 	}
 }
+
+// The login and the marked option are read from every way the dialog can look.
+func TestDetectClaudeAccountDialog(t *testing.T) {
+	for name, screen := range accountDialogScreens(t) {
+		want := 1
+		switch name {
+		case "second option selected":
+			want = 2
+		case "last option selected":
+			want = 3
+		}
+		dialog, open := DetectClaudeAccountDialog(screen)
+		if !open || dialog.LoggedInAs != "someone@example.com" || dialog.CopyTo != dialog.LoggedInAs || dialog.Selected != want {
+			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected", name, dialog, open, want)
+		}
+	}
+	for name, screen := range accountDialogQuotes(t) {
+		if _, open := DetectClaudeAccountDialog(screen); open {
+			t.Errorf("%s: taken for an open dialog", name)
+		}
+	}
+	shown := accountDialogScreen(t)
+	for name, screen := range map[string]string{
+		"no option marked":     strings.Replace(shown, "> Exit", "  Exit", 1),
+		"two options marked":   strings.Replace(shown, "  Change", "> Change", 1),
+		"an option is missing": strings.Replace(shown, "    Change login\n", "", 1),
+		"cut off at its top":   shown[strings.Index(shown, "Started as"):],
+		"empty":                "",
+	} {
+		if _, open := DetectClaudeAccountDialog(screen); open {
+			t.Errorf("%s: taken for an open dialog", name)
+		}
+	}
+	other := strings.Replace(shown, "Copy to someone@", "Copy to other@", 1)
+	if dialog, open := DetectClaudeAccountDialog(other); !open || dialog.CopyTo != "other@example.com" {
+		t.Errorf("another login to copy to: dialog = %+v, open = %v", dialog, open)
+	}
+}

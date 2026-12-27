@@ -108,14 +108,7 @@ func handleSessionSwitchAccount(profile string, args []string) {
 		if errors.Is(switchErr, session.ErrSwitchDestinationDivergent) {
 			message += "; re-run with --archive-destination to archive it and switch anyway"
 		}
-		data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
-		if progress := session.HarnessSwitchProgressFor(nil, switchErr); progress != nil {
-			data["operation_id"] = progress.OperationID
-			data["account_committed"] = progress.AccountCommitted
-			data["record_only"] = progress.RecordOnly
-			data["transcript_installed"] = progress.TranscriptInstalled
-		}
-		out.ErrorWithData(message, ErrCodeInvalidOperation, data)
+		out.ErrorWithData(message, ErrCodeInvalidOperation, switchAccountFailureFields(switchErr))
 		os.Exit(1)
 	}
 	for _, warning := range result.Warnings {
@@ -170,4 +163,26 @@ func handleSessionSwitchAccount(profile string, args []string) {
 			"transcript_installed": result.TranscriptInstalled,
 			"account_committed":    result.AccountCommitted,
 		})
+}
+
+// switchAccountFailureFields are the --json fields of a switch that did not
+// happen. reason_code is there only for a failure that has a stable name, and
+// rollback only if the target was started and did not come up.
+func switchAccountFailureFields(switchErr error) map[string]any {
+	data := map[string]any{"attempt_id": session.SwitchAttemptID(switchErr), "account_committed": false}
+	progress := session.HarnessSwitchProgressFor(nil, switchErr)
+	if progress == nil {
+		return data
+	}
+	data["operation_id"] = progress.OperationID
+	data["account_committed"] = progress.AccountCommitted
+	data["record_only"] = progress.RecordOnly
+	data["transcript_installed"] = progress.TranscriptInstalled
+	if progress.ReasonCode != "" {
+		data["reason_code"] = progress.ReasonCode
+	}
+	if progress.Rollback != "" {
+		data["rollback"] = progress.Rollback
+	}
+	return data
 }

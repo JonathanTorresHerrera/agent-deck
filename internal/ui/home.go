@@ -17950,7 +17950,7 @@ func (h *Home) switchSessionHarnessWithRecovery(sessionID, harness, account stri
 			})
 			return crossHarnessSwitchMessage(msg, preview, crossResult, err)
 		}
-		result, err := session.ExecuteHarnessSwitch(cfg, inst, session.HarnessSwitchOptions{Trigger: "tui", Target: target, Storage: h.storage, ArchiveDestination: archiveDestination})
+		result, err := session.ExecuteHarnessSwitch(cfg, inst, session.HarnessSwitchOptions{Trigger: "tui", Target: target, Storage: h.storage, ArchiveDestination: archiveDestination, LeaveAccountDialog: true})
 		return nativeHarnessSwitchMessage(msg, result, err)
 	}
 }

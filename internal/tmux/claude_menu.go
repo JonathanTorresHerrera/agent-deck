@@ -30,11 +30,12 @@ var (
 	claudeShellRowRe  = regexp.MustCompile(`^[\s│]*!(?:[\s\x{a0}]|$)`)
 	claudeRuleRowRe   = regexp.MustCompile(`^\s*[╭╰├]?[─━]{3}`)
 
-	// claudeMenuHints are the rows under the options that only a menu has.
+	// claudeMenuHints are the rows under the options that only a menu has, as
+	// squeezeScreen returns them.
 	claudeMenuHints = []string{
-		"Enter to select",
-		"Enter to confirm",
-		"No, and tell Claude what to do differently",
+		"entertoselect",
+		"entertoconfirm",
+		"no,andtellclaudewhattododifferently",
 	}
 )
 
@@ -42,12 +43,16 @@ var (
 // in the input box. Both mark a row with "❯" or ">". The box has a line right
 // above that row and one below the text, so what is in the box is never taken
 // for a menu. A menu has another option in the rows right above the marked row,
-// or an option or a key hint below it.
+// or an option or a key hint below it. The account dialog is a menu too (see
+// ClaudeAccountDialog).
 //
 // It is stricter than hasOpenInteractiveMenu, which only labels a session: that
 // one also matches a reply that asks "Would you like me to push?", and a
 // message must still get through there.
 func ClaudeMenuOpen(screen string) bool {
+	if _, open := DetectClaudeAccountDialog(screen); open {
+		return true
+	}
 	rows := strings.Split(StripANSI(screen), "\n")
 	marked := lastRow(rows, claudeMarkedRowRe)
 	if marked < 0 {
@@ -73,9 +78,8 @@ func ClaudeMenuOpen(screen string) bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(below, func(row string) bool {
-		return claudeOptionRowRe.MatchString(row) || containsAny(row, claudeMenuHints)
-	})
+	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) ||
+		containsAny(squeezeScreen(strings.Join(below, "\n")), claudeMenuHints)
 }
 
 // lastRow returns the index of the last row that re matches, or -1.

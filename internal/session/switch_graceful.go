@@ -288,7 +288,7 @@ func claudeBackgroundExitSelection(raw string) (int, bool) {
 	}
 	options := [...]string{"1. Exit and stop tasks", "2. Move to background and exit", "3. Stay"}
 	first := len(lines) - 1 - len(options)
-	if first < 1 || lines[len(lines)-1] != "Enter to confirm · Esc to cancel" {
+	if first < 1 || !isClaudeMenuFooter(lines[len(lines)-1]) {
 		return 0, false
 	}
 	selected := 0
@@ -313,6 +313,12 @@ func claudeBackgroundExitSelection(raw string) (int, bool) {
 	return selected, true
 }
 
+// isClaudeMenuFooter reports whether row is the key hint below the options of
+// one of Claude's menus. Claude writes it with capitals or without.
+func isClaudeMenuFooter(row string) bool {
+	return strings.EqualFold(row, "Enter to confirm · Esc to cancel")
+}
+
 // claudeWeeklyLimitMenu returns the screen's text, without blank lines, if it
 // ends with exactly the menu Claude shows at its weekly limit, or "". From the
 // bottom up, that is: its footer, its three options in order with one
@@ -329,7 +335,7 @@ func claudeWeeklyLimitMenu(raw string) string {
 	}
 	top := len(lines) - 5
 	if top < 2 || strings.Trim(lines[top-1], "▔") != "" || lines[top] != "What do you want to do?" ||
-		lines[top+4] != "Enter to confirm · Esc to cancel" {
+		!isClaudeMenuFooter(lines[top+4]) {
 		return ""
 	}
 	highlighted := 0

@@ -123,12 +123,13 @@ func StoppedAtClaudeTrustPrompt(err error) bool {
 //
 // When Claude drops a key or ignores text, a message covers the hint's last
 // row. If the hint has more rows, they stay above it (the first ".{0,30}"). If
-// the pane is too narrow for the message, its end is cut off with "…".
+// the pane is too narrow for the message, its end is cut off with "…". Claude
+// writes such hints with a capital or without one.
 const (
 	claudeTrustNo      = `(?:\d[.)])?No,(?:exit|continuewithoutthesepermissions)`
 	claudeTrustYes     = `(?:\d[.)])?Yes,Itrustthisfolder`
 	claudeTrustCovered = `.{0,30}Notanswered(?:yet·(?:waitasecond,thenpressagain|↓afterasecond)|.{0,30}…)`
-	claudeTrustHint    = `(?:Entertoconfirm·Esctocancel|Press.{1,16}againtoexit|` + claudeTrustCovered + `)$`
+	claudeTrustHint    = `(?i:Entertoconfirm·Esctocancel|Press.{1,16}againtoexit|` + claudeTrustCovered + `)$`
 )
 
 var claudeTrustPromptRE = regexp.MustCompile(`(?:` +
@@ -161,18 +162,22 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 
 // refuseAtClaudeDialog is the guard's check on target, the pane about to be
 // typed into. Claude's menus refuse a send too, with ErrClaudeMenu, unless it
-// answers one on purpose. A screen that cannot be read refuses nothing.
+// answers one on purpose. The account dialog refuses even that: an answer is a
+// "1" or an Enter meant for another menu, and there Enter ends the session. A
+// screen that cannot be read refuses nothing.
 func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	if !s.claudeTrustGuard.Load() {
 		return nil
 	}
-	screen, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
-	switch {
-	case err != nil:
+	out, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
+	if err != nil {
 		return nil
-	case ClaudeTrustPromptOpen(string(screen)):
+	}
+	screen := string(out)
+	if ClaudeTrustPromptOpen(screen) {
 		return ErrClaudeTrustPrompt
-	case !answersMenu && ClaudeMenuOpen(string(screen)):
+	}
+	if _, open := DetectClaudeAccountDialog(screen); open || (!answersMenu && ClaudeMenuOpen(screen)) {
 		return ErrClaudeMenu
 	}
 	return nil

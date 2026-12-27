@@ -6403,7 +6403,8 @@ func (s *Session) SendKeysAndEnter(keys string) error {
 }
 
 // AnswerMenu is SendKeysAndEnter for keys that answer an open menu on purpose.
-// It is the one send to the session that Claude's menus don't stop.
+// It is the one send to the session that Claude's menus don't stop, except for
+// the account dialog (see ClaudeAccountDialog).
 func (s *Session) AnswerMenu(keys string) error {
 	target, err := s.sendTarget()
 	if err != nil {

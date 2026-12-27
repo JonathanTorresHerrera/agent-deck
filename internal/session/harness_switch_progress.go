@@ -28,23 +28,29 @@ type HarnessSwitchStep struct {
 }
 
 type HarnessSwitchProgress struct {
-	AttemptID      string              `json:"attempt_id"`
-	OperationID    string              `json:"operation_id"`
-	InstanceID     string              `json:"instance_id"`
-	Title          string              `json:"title"`
-	TargetAccount  string              `json:"target_account"`
-	FinalAccount   string              `json:"final_account"`
-	Status         string              `json:"status"`
-	Steps          []HarnessSwitchStep `json:"steps"`
-	FailedStep     string              `json:"failed_step,omitempty"`
-	Reason         string              `json:"reason,omitempty"`
-	Sequence       uint64              `json:"seq"`
-	LatestLogEntry string              `json:"latest_log_entry"`
-	LogPath        string              `json:"log_path"`
-	JournalPath    string              `json:"journal_path"`
-	ProgressPath   string              `json:"progress_path"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	Warnings       []string            `json:"warnings,omitempty"`
+	AttemptID     string              `json:"attempt_id"`
+	OperationID   string              `json:"operation_id"`
+	InstanceID    string              `json:"instance_id"`
+	Title         string              `json:"title"`
+	TargetAccount string              `json:"target_account"`
+	FinalAccount  string              `json:"final_account"`
+	Status        string              `json:"status"`
+	Steps         []HarnessSwitchStep `json:"steps"`
+	FailedStep    string              `json:"failed_step,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
+	// ReasonCode is a stable name for why the switch failed, for the failures
+	// that have one: SwitchReasonAccountDialog. Reason is text for a person.
+	ReasonCode string `json:"reason_code,omitempty"`
+	// Rollback says what happened to the session after its target did not come
+	// up: one of the SwitchRollback constants.
+	Rollback       string    `json:"rollback,omitempty"`
+	Sequence       uint64    `json:"seq"`
+	LatestLogEntry string    `json:"latest_log_entry"`
+	LogPath        string    `json:"log_path"`
+	JournalPath    string    `json:"journal_path"`
+	ProgressPath   string    `json:"progress_path"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	Warnings       []string  `json:"warnings,omitempty"`
 	// AccountCommitted, RecordOnly and TranscriptInstalled copy the result's
 	// fields of the same names, so a receipt says which step really happened:
 	// whether storage holds the new account, whether only the record was
@@ -163,6 +169,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// What this attempt did is its own, even on a receipt it shares with an
 	// earlier attempt of the same operation.
 	p.AccountCommitted, p.RecordOnly, p.TranscriptInstalled = false, false, false
+	p.ReasonCode, p.Rollback = "", ""
 	opts.progress = p
 	activeHarnessSwitchProgress.Store(inst.ID, func(step string) { setSwitchStep(opts, step) })
 	defer activeHarnessSwitchProgress.Delete(inst.ID)
@@ -177,9 +184,13 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			// a failure after it still says the conversation was installed.
 			p.AccountCommitted, p.RecordOnly = result.AccountCommitted, result.RecordOnly
 			p.TranscriptInstalled = p.TranscriptInstalled || result.TranscriptInstalled
+			p.Rollback = result.Rollback
 		}
 		if err != nil {
 			p.Status, p.Reason = "failed", err.Error()
+			if errors.Is(err, ErrSwitchAccountDialog) {
+				p.ReasonCode = SwitchReasonAccountDialog
+			}
 			for i := range p.Steps {
 				if p.Steps[i].Status == "running" {
 					p.Steps[i].Status = "failed"

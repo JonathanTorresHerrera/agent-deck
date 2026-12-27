@@ -189,7 +189,7 @@ func (p *PinnedPane) SendEnter() error {
 }
 
 // AnswerMenuWithEnter is SendEnter for a menu whose selected option the caller
-// has read and wants.
+// has read and wants. It is refused at the account dialog, as AnswerMenu is.
 func (p *PinnedPane) AnswerMenuWithEnter() error {
 	return p.pressEnter(true)
 }

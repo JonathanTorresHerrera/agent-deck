@@ -508,7 +508,7 @@ Delivery verdict (`--json` also carries `delivery` and a machine-checkable `subm
 - `queued_socket` (exit 0, `submitted: false`, `acknowledged: false`): written to the target's Claude Code messaging socket (opt-in `send_transport = "auto"`) after identity verification; Claude's inbox sends no ack, so this means only "the bytes were written", not that the turn started.
 - `delivered` (exit 0, `submitted: false`, `confirmation: "unknown"`) — the message body reached the target and Enter was sent, but the tool exposes no submission signal (a shell, an unknown tool) or its signal didn't arrive in the window; this is the honest "delivered-unconfirmed" outcome, not a failure.
 - `unverified` (exit 0, `confirmation: "unknown"`): the payload was small enough to rule out the overflow failure mode, but neither a Claude-shaped submission signal nor a content-arrival check reached a verdict — genuinely unknown, not "probably failed".
-- `dialog_blocked` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a dialog was open in the target, so nothing was typed. `reason_code` names the dialog. `trust_prompt` is the folder-trust prompt: agent-deck never answers it for a send, so a person has to answer it before you send again. `claude_menu` is a permission prompt, a question or a plan prompt of Claude; a queued send tries again after it has been answered. If one of these comes up after the text was typed, the delivery is `send_failed` with the same `reason_code`: Enter was not pressed, and the text may be in the session.
+- `dialog_blocked` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a dialog was open in the target, so nothing was typed. `reason_code` names the dialog. `trust_prompt` is the folder-trust prompt: agent-deck never answers it for a send, so a person has to answer it before you send again. `claude_menu` is a permission prompt, a question, a plan prompt or the account dialog ("This session belongs to another account") of Claude; a queued send tries again after it has been answered. If one of these comes up after the text was typed, the delivery is `send_failed` with the same `reason_code`: Enter was not pressed, and the text may be in the session.
 - `composer_blocked` with `reason_code: agent_pane_unconfirmed` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a send to Claude goes only to Claude's own pane, the first pane of the session's first window, and tmux could not confirm that pane is alive, so nothing was typed and a retry is safe. A window or pane opened beside Claude never gets the message.
 - `not_ready` (exit 1, `submitted: false`, `confirmation: "failed"`): the readiness wait, or the wait for Claude to register slash commands, timed out before anything was typed, so a retry is safe. `reason_code` is `readiness_timeout` or `slash_not_registered`; the error code stays `INVALID_OPERATION`.
 - `line_too_long`, `menu_open`, `pane_gone`, `typed_not_submitted`, `no_evidence`, `send_failed`, `composer_blocked`, `socket_write_failed` (exit 1, `confirmation: "failed"`, `code: DELIVERY_FAILED`): not delivered on positive evidence (a gone pane, a composer still holding the body, an open menu) — see the error text for whether a retry is safe. (There is no `typed` verdict — that pre-#1793 catch-all was replaced by `delivered`/`unverified` above so the exit code follows the evidence instead of its absence.)
@@ -719,6 +719,24 @@ agent-deck session switch-account "My Project" work
 ```
 
 Accounts are the profiles named in `config.toml` (`[profiles.<name>.claude].config_dir`).
+
+After the restart of a running Claude session, the command looks at the session's screen for up to 15 seconds. Claude can't resume a conversation by itself if another login started it. It shows a dialog instead ("This session belongs to another account"), whose first option closes Claude. If that dialog is there, the switch has failed: the command exits 1, never answers the dialog, stops the target's Claude and puts the session back on its source account. `session switch` to another Claude account does the same.
+
+The `--json` error of a failed switch has `code: INVALID_OPERATION`, `attempt_id`, and once the switch has begun `operation_id`, `account_committed`, `record_only` and `transcript_installed`. Two more fields are there only when they apply:
+
+- `reason_code: "account_dialog"`: the target's Claude stopped at that dialog.
+- `rollback`: what happened to the session after its target was started and did not come up.
+
+| `rollback` | The session |
+|---|---|
+| `source_started` | Is back on its source account, and its Claude was started again. That it was started doesn't say that it is ready yet. |
+| `source_start_failed` | Is back on its source account, but stopped. Start it again. |
+| `target_stopped` | Is stopped, and its record could not be put back. Check the record's account before you start it. |
+| `target_kept` | Was left as it is, at the dialog, because its record had changed since or its Claude could not be stopped. |
+
+The same two fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. The copy of the conversation stays in the target account's config dir; a later switch updates it.
+
+If neither the dialog nor an input box shows up in time, the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice.
 
 ### session audit-accounts
 

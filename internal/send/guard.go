@@ -175,6 +175,10 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 			// no composer at all.
 			return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
 		}
+		if _, open := tmux.DetectClaudeAccountDialog(raw); open {
+			// The same goes for the account dialog and its "> Exit Claude Code".
+			return ComposerGuardResult{Held: time.Since(start), Refused: true, Menu: true}
+		}
 		if composerProvenanceFree(raw, strip) {
 			return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 		}
@@ -199,7 +203,8 @@ func GuardComposerDraft(t ComposerGuardTarget, opts ComposerGuardOptions) Compos
 		// composer at all.
 		return ComposerGuardResult{Held: time.Since(start), Refused: true, TrustPrompt: true}
 	}
-	if err == nil && composerProvenanceFree(raw, strip) {
+	_, dialog := tmux.DetectClaudeAccountDialog(raw)
+	if err == nil && !dialog && composerProvenanceFree(raw, strip) {
 		return ComposerGuardResult{Held: time.Since(start), ComposerPasteMarkerFree: true}
 	}
 	return ComposerGuardResult{Held: time.Since(start), Refused: true, Menu: err == nil && tmux.ClaudeMenuOpen(raw)}
