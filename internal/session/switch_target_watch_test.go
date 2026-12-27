@@ -158,6 +158,21 @@ func TestSwitchAccountDialog_SaysWhatHappenedToTheSession(t *testing.T) {
 			},
 			rollback: SwitchRollbackTargetKept, kills: 1, starts: []string{"personal"}, stored: "personal", inMemory: "personal", committed: true,
 		},
+		"the stop reports an error, but the target is gone": {
+			setUp: func(t *testing.T, s *dialogSwitch) {
+				s.onKill = func() error { s.pane.gone = true; return errors.New("death unverified") }
+			},
+			rollback: SwitchRollbackSourceStarted, kills: 1, starts: []string{"personal", "work"}, stored: "work", inMemory: "work",
+		},
+		"the target can't be stopped, and nobody can say if it is gone": {
+			setUp: func(t *testing.T, s *dialogSwitch) {
+				s.onKill = func() error {
+					s.pane.gone, s.pane.probeErr = true, errors.New("tmux is busy")
+					return errors.New("tmux is busy")
+				}
+			},
+			rollback: SwitchRollbackTargetKept, kills: 1, starts: []string{"personal"}, stored: "personal", inMemory: "personal", committed: true,
+		},
 		"the record changed before the stop": {
 			setUp: func(t *testing.T, s *dialogSwitch) {
 				nativeSwitchTargetPane = func(*Instance) switchTargetPane {

@@ -734,9 +734,9 @@ The `--json` error of a failed switch has `code: INVALID_OPERATION`, `attempt_id
 | `target_stopped` | Is stopped, and its record could not be put back. Check the record's account before you start it. |
 | `target_kept` | Was left as it is, at the dialog, because its record had changed since or its Claude could not be stopped. |
 
-The same two fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. The copy of the conversation stays in the target account's config dir; a later switch updates it.
+The same two fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. With `target_stopped` and `target_kept`, `account_committed` is `true` because the switch had written the target account, but the record can have changed since: read it again before you act on it. The copy of the conversation stays in the target account's config dir.
 
-If neither the dialog nor an input box shows up in time, the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice.
+If neither the dialog nor an input box shows up in time, the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice. With `--no-restart`, or for a session that is stopped, nothing is started, so nothing is looked at: the dialog can come up at the next start.
 
 ### session audit-accounts
 

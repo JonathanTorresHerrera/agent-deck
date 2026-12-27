@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,12 +50,20 @@ func TestSwitchAccountDialog_FailsAndGoesBackToTheSource(t *testing.T) {
 	var starts []string
 	var target *Instance
 	var keys func() string
+	sourceRuns := false
 	nativeSwitchStart = func(i *Instance) error { // the fixture restores it
 		starts = append(starts, i.Account)
 		if i.Account == "personal" {
 			target, keys = startKeyLogPane(t, "claude", accountDialogScreen(t))
 			i.tmuxSession = target.tmuxSession
+			tmux.RefreshSessionCache() // as in a long-running process: the target is known to exist
+			return nil
 		}
+		// The record keeps its tmux name, so the source must come back under it.
+		name := i.tmuxSession.Name
+		require.NoError(t, i.tmuxSession.Start("sleep 60"))
+		require.Equal(t, name, i.tmuxSession.Name)
+		sourceRuns = true
 		return nil
 	}
 
@@ -65,10 +74,11 @@ func TestSwitchAccountDialog_FailsAndGoesBackToTheSource(t *testing.T) {
 	require.NotContains(t, err.Error(), accountDialogAddress)
 	require.False(t, result != nil && result.Committed)
 
-	exists, probeErr := target.tmuxSession.ProbeExists()
-	require.NoError(t, probeErr)
-	require.False(t, exists, "the target's Claude must not be left at the dialog")
 	require.Equal(t, []string{"personal", "work"}, starts)
+	require.True(t, sourceRuns)
+	screen, captureErr := inst.tmuxSession.CapturePaneFresh()
+	require.NoError(t, captureErr)
+	require.NotContains(t, screen, "belongs to another account", "the target's Claude must not be left at the dialog")
 	require.Equal(t, "work", inst.Account)
 	require.Equal(t, "work", recordOnlyStoredRow(t, storage, inst.ID).Account)
 

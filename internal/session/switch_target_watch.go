@@ -31,11 +31,12 @@ const (
 	// SwitchRollbackSourceStartFailed: the record is back on the source
 	// account, but the session is stopped.
 	SwitchRollbackSourceStartFailed = "source_start_failed"
-	// SwitchRollbackTargetStopped: the record still names the target account,
-	// because it could not be put back, and the session is stopped.
+	// SwitchRollbackTargetStopped: the session is stopped, and its record could
+	// not be put back. It names the target account, or whatever has been
+	// written to it since.
 	SwitchRollbackTargetStopped = "target_stopped"
-	// SwitchRollbackTargetKept: nothing was touched. The target's Claude still
-	// shows its dialog, and the record still names the target account.
+	// SwitchRollbackTargetKept: the target's Claude still shows its dialog, and
+	// the record was not put back. As above, it can have changed since.
 	SwitchRollbackTargetKept = "target_kept"
 )
 
@@ -62,7 +63,16 @@ var (
 		}
 		return nil
 	}
-	nativeSwitchKillTarget = func(inst *Instance) error { return inst.KillAndWait() }
+	nativeSwitchKillTarget = func(inst *Instance) error {
+		err := inst.KillAndWait()
+		// The target's start has just noted its tmux session as existing. A start
+		// that still believes that takes another tmux name, which the session's
+		// record doesn't have.
+		if pane := inst.GetTmuxSession(); pane != nil {
+			pane.ForgetCachedExistence()
+		}
+		return err
+	}
 )
 
 // targetStoppedAtAccountDialog looks at the target's pane until it shows the
@@ -105,14 +115,19 @@ func targetStoppedAtAccountDialog(pane switchTargetPane) bool {
 // its source account. If the session's record has changed since the switch
 // wrote it, or if that Claude can't be stopped, giving it back isn't safe, and
 // the session is left as it is. It returns what the caller's error says.
-func failSwitchAtAccountDialog(storage *Storage, inst *Instance, j *switchJournal, result *HarnessSwitchResult) error {
+func failSwitchAtAccountDialog(storage *Storage, inst *Instance, pane switchTargetPane, j *switchJournal, result *HarnessSwitchResult) error {
 	// This look comes before the stop. A stopped target whose record can't be
 	// put back is worse than one that waits for a person.
 	if err := confirmSwitchTargetRecorded(storage, result, j); err != nil {
 		return keepSwitchTarget(j, result, fmt.Errorf("the session was left as it is, because its record changed during the switch: %w", err))
 	}
 	if err := nativeSwitchKillTarget(inst); err != nil {
-		return keepSwitchTarget(j, result, fmt.Errorf("the session was left as it is, because that Claude could not be stopped: %w", err))
+		// If the pane is gone all the same, the session is no longer at the
+		// dialog, and only the way back is left. Should a process of the target
+		// have survived, the source's start refuses by itself.
+		if exists, probeErr := pane.ProbeExists(); probeErr != nil || exists {
+			return keepSwitchTarget(j, result, fmt.Errorf("the session was left as it is, because that Claude could not be stopped: %w", err))
+		}
 	}
 	if err := rollBackNativeClaudeSwitch(storage, inst, j, result, "target stopped at Claude's account dialog"); err != nil {
 		return fmt.Errorf("%w; %w", ErrSwitchAccountDialog, err)

@@ -707,7 +707,7 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		setSwitchStep(opts, "verifying")
 		if !opts.LeaveAccountDialog {
 			if pane := nativeSwitchTargetPane(inst); pane != nil && targetStoppedAtAccountDialog(pane) {
-				err := failSwitchAtAccountDialog(opts.Storage, inst, j, result)
+				err := failSwitchAtAccountDialog(opts.Storage, inst, pane, j, result)
 				j.State, j.UpdatedAt = switchFailed, time.Now()
 				_ = writeSwitchJournal(journalPath, j)
 				return result, err
