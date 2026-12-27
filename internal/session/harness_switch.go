@@ -729,9 +729,10 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		result.Restarted = true
 		result.Conversation = "conversation migrated; target start requested; native destination readiness remains pending"
 	}
-	// The lifecycle journal remains committed until the caller's scoped storage
-	// CAS succeeds and completeNativeHarnessSwitchJournal durably acknowledges
-	// that success. Start is never acknowledgement evidence.
+	// Unless the watch above has completed it, the lifecycle journal remains
+	// committed until the caller's scoped storage CAS succeeds and
+	// completeNativeHarnessSwitchJournal durably acknowledges that success. Start
+	// is never acknowledgement evidence.
 	return result, nil
 }
 

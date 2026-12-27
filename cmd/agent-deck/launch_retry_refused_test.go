@@ -129,19 +129,27 @@ func TestLaunchRetryRefused_ByAnUnconfirmedPane(t *testing.T) {
 }
 
 // Any other error from the retry is left as it was: the check looks at the
-// pane again and goes by what it shows.
+// pane again and goes by what it shows. That includes a retry refused because the
+// screen couldn't be read. The launch must not say that the message was not sent
+// then: it was typed once, and someone would send it twice.
 func TestLaunchRetryRefused_OtherErrorsAreLeftToThePoll(t *testing.T) {
 	const msg = "explain this code"
-	for name, tc := range map[string]struct{ after, warning string }{
-		"taken after all": {paneConsumed, ""},
-		"still unsent":    {paneUnsent(msg), "may not have been consumed"},
+	boom, unread := errors.New("tmux: boom"), fmt.Errorf("%w: busy", tmux.ErrClaudeScreenUnread)
+	for name, tc := range map[string]struct {
+		refusal        error
+		after, warning string
+	}{
+		"taken after all":             {boom, paneConsumed, ""},
+		"still unsent":                {boom, paneUnsent(msg), "may not have been consumed"},
+		"screen unread, but taken":    {unread, paneConsumed, ""},
+		"screen unread, still unsent": {unread, paneUnsent(msg), "may not have been consumed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pane := &refusedRetryPane{
 				mockSendRetryTarget: &mockSendRetryTarget{},
 				before:              paneUnsent(msg),
 				after:               tc.after,
-				retryErr:            errors.New("tmux: boom"),
+				retryErr:            tc.refusal,
 			}
 			var warn bytes.Buffer
 			if err := verifyPromptConsumedAfterLaunchAttributed(pane, msg, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {

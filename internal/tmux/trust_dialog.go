@@ -167,9 +167,8 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 // "1" or an Enter meant for another menu, and there Enter ends the session.
 //
 // Any dialog can be behind a screen that can't be read. So a second failed read
-// refuses too, with an error that wraps ErrAgentPaneUnconfirmed: the send types
-// nothing and is safe to repeat. After the text, afterText turns that error into
-// one that isn't.
+// refuses too, with ErrClaudeScreenUnread. After the text, afterText turns that
+// into an error that doesn't say the send is safe to repeat.
 func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	if !s.claudeTrustGuard.Load() {
 		return nil
@@ -182,7 +181,7 @@ func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%w: its screen could not be read: %s", ErrAgentPaneUnconfirmed, tmuxErrorText(err))
+		return fmt.Errorf("%w: %s", ErrClaudeScreenUnread, tmuxErrorText(err))
 	}
 	screen := string(out)
 	if ClaudeTrustPromptOpen(screen) {
@@ -193,6 +192,10 @@ func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	}
 	return nil
 }
+
+// ErrClaudeScreenUnread refuses a send because Claude's screen can't be read. As
+// ErrAgentPaneUnconfirmed, which it wraps, it says that this send typed nothing.
+var ErrClaudeScreenUnread = fmt.Errorf("%w: its screen could not be read", ErrAgentPaneUnconfirmed)
 
 // ErrClaudeScreenUnreadAfterText is for a send whose text was typed before
 // Claude's screen could no longer be read. The text is there, so the send must

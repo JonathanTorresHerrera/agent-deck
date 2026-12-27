@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -142,8 +143,10 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		return nil
 	}
 	// A refused retry submitted nothing, whatever the pane shows next. Any
-	// other send error is left to the poll.
-	if core.MessageStopped(retryErr) {
+	// other send error is left to the poll. So is a screen that couldn't be read
+	// before the retry: the launch has typed the message once already, so only
+	// the pane can say whether Claude took it.
+	if core.MessageStopped(retryErr) && !errors.Is(retryErr, tmux.ErrClaudeScreenUnread) {
 		if tmux.StoppedAtClaudeTrustPrompt(retryErr) {
 			warnTrustPrompt(warn)
 			return tmux.ErrClaudeTrustPromptAfterText

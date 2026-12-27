@@ -38,7 +38,7 @@ func TestExecuteSend_UnreadableScreen(t *testing.T) {
 		delivery string
 		queued   childOutcome
 	}{
-		"before the text": {fmt.Errorf("%w: its screen could not be read: busy", tmux.ErrAgentPaneUnconfirmed), deliveryComposerBlocked, childNotSent},
+		"before the text": {fmt.Errorf("%w: busy", tmux.ErrClaudeScreenUnread), deliveryComposerBlocked, childNotSent},
 		"after the text":  {tmux.ErrClaudeScreenUnreadAfterText, deliverySendFailed, childUnknown},
 	} {
 		t.Run(name, func(t *testing.T) {
