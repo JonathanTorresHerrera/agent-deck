@@ -60,10 +60,11 @@ const (
 //
 // This is best-effort verification layered on top of the existing --no-wait
 // contract, so it returns an error only for a message that was stopped
-// (core.MessageStopped): Claude's folder-trust prompt, on the pane or refusing
-// the retry (tmux.ErrClaudeTrustPromptAfterText), or a retry refused because
-// the session's Claude pane can't be confirmed. Every other outcome is a
-// warning.
+// (core.MessageStopped), and for a retry that finds Claude's pane gone
+// (tmux.ErrCaptureGone). What stops a message here is Claude's folder-trust
+// prompt, on the pane or refusing the retry (tmux.ErrClaudeTrustPromptAfterText),
+// or a retry refused because the session's Claude pane can't be confirmed. Every
+// other outcome is a warning.
 func verifyPromptConsumedAfterLaunch(
 	target sendRetryTarget,
 	message string,
@@ -141,6 +142,10 @@ func verifyPromptConsumedAfterLaunchAttributed(
 	if tmux.StoppedAtClaudeMenu(retryErr) {
 		warnClaudeMenu(warn)
 		return nil
+	}
+	if errors.Is(retryErr, tmux.ErrCaptureGone) {
+		// Claude has ended. There is nothing left to poll.
+		return retryErr
 	}
 	// A refused retry submitted nothing, whatever the pane shows next. Any
 	// other send error is left to the poll. So is a screen that couldn't be read

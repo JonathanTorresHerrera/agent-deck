@@ -58,13 +58,16 @@ func splitLaunchSendStop(err error, paneGone bool) (messageErr, startErr error) 
 // trustPromptStopNow returns err, or an error that names the prompt if it is on
 // screen now. It can come up after the text was typed, and then nothing else
 // says that the message didn't get through. An error that already says what
-// stopped the message is returned as it is.
+// stopped the message is returned as it is. If nothing went wrong so far but
+// the pane is gone, Claude has ended, and that is the error.
 func trustPromptStopNow(target sendRetryTarget, err error) error {
 	if core.MessageStopped(err) {
 		return err
 	}
 	screen, captureErr := target.CapturePaneFresh()
 	switch {
+	case err == nil && send.PaneGone(captureErr):
+		return fmt.Errorf("the session's Claude has ended: %w", captureErr)
 	case captureErr != nil || !tmux.ClaudeTrustPromptOpen(screen):
 		return err
 	case err == nil:

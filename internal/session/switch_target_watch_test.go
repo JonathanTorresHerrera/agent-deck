@@ -750,21 +750,28 @@ func TestSwitchRollback_Interrupted(t *testing.T) {
 	}
 	// Nor does it stand in for a switch that worked while the session is still at
 	// the dialog. Refusing it must not leave its journal unfinished.
-	for name, setUp := range map[string]func(s *dialogSwitch){
-		"during the start, asked again for the target": func(*dialogSwitch) {
+	for name, tc := range map[string]struct {
+		setUp func(s *dialogSwitch)
+		// confirms: the killed switch was still unfinished, so the repeat
+		// confirms the account that it had saved.
+		confirms bool
+	}{
+		"during the start, asked again for the target": {func(*dialogSwitch) {
 			nativeSwitchStart = func(*Instance) error { panic(killed) }
-		},
-		"during the watch, asked again for the target": func(s *dialogSwitch) {
+		}, true},
+		"during the watch, asked again for the target": {func(s *dialogSwitch) {
 			s.pane.pid = func() (int, error) { panic(killed) }
-		},
+		}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := interrupted(t, "again", setUp)
+			s := interrupted(t, "again", tc.setUp)
 			require.Equal(t, "personal", s.inst.Account)
 			s.running, s.pane.pid = true, nil
 			result, err := switchTo(s, "personal")
 			require.ErrorIs(t, err, ErrSwitchAccountDialog)
 			require.False(t, result.Committed)
+			require.Equal(t, tc.confirms, result.AccountCommitted)
+			require.Equal(t, tc.confirms, lastSwitchReceipt(t, s.home)["account_committed"])
 			require.Empty(t, *s.starts)
 			require.Zero(t, s.kills)
 			require.Equal(t, switchCompleted, s.journal(t)["state"])

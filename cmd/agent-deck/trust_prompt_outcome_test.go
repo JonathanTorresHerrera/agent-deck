@@ -107,19 +107,27 @@ func TestSplitLaunchSendStop(t *testing.T) {
 func TestTrustPromptStopNow(t *testing.T) {
 	prompt := trustPromptScreen(" > No, exit\n   Yes, I trust this folder\n")
 	other := errors.New("no evidence of delivery")
+	gone := fmt.Errorf("failed to capture pane: %w", tmux.ErrCaptureGone)
 	for name, tc := range map[string]struct {
-		screen string
-		err    error
-		want   []error
+		screen     string
+		err        error
+		want       []error
+		captureErr error
 	}{
-		"prompt, no error":       {prompt, nil, []error{tmux.ErrClaudeTrustPromptAfterText}},
-		"prompt, another error":  {prompt, other, []error{tmux.ErrClaudeTrustPromptAfterText}},
-		"prompt, already named":  {prompt, tmux.ErrClaudeTrustPrompt, []error{tmux.ErrClaudeTrustPrompt}},
-		"no prompt, no error":    {claudeComposer(""), nil, nil},
-		"no prompt, other error": {claudeComposer(""), other, []error{other}},
+		"prompt, no error":       {prompt, nil, []error{tmux.ErrClaudeTrustPromptAfterText}, nil},
+		"prompt, another error":  {prompt, other, []error{tmux.ErrClaudeTrustPromptAfterText}, nil},
+		"prompt, already named":  {prompt, tmux.ErrClaudeTrustPrompt, []error{tmux.ErrClaudeTrustPrompt}, nil},
+		"no prompt, no error":    {claudeComposer(""), nil, nil, nil},
+		"no prompt, other error": {claudeComposer(""), other, []error{other}, nil},
+
+		// Claude has ended: the start failed. A screen that can't be read says
+		// nothing.
+		"pane gone, no error":      {want: []error{tmux.ErrCaptureGone}, captureErr: gone},
+		"pane gone, another error": {err: other, want: []error{other}, captureErr: gone},
+		"unreadable, no error":     {captureErr: errors.New("failed to capture pane: busy")},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := trustPromptStopNow(&mockSendRetryTarget{panes: []string{tc.screen}}, tc.err)
+			err := trustPromptStopNow(&mockSendRetryTarget{panes: []string{tc.screen}, paneErrs: []error{tc.captureErr}}, tc.err)
 			if len(tc.want) == 0 && err != nil {
 				t.Errorf("err = %v, want none", err)
 			}
