@@ -23,7 +23,8 @@ type scriptedSwitchPane struct {
 	gone       bool // what ProbeExists answers, with probeErr
 	probeErr   error
 	probes     int
-	pid        func() (int, error) // what PanePID answers; 42 if nil
+	pid        func() (int, error)           // what PanePID answers; 42 if nil
+	age        func() (time.Duration, error) // what PaneProcessAge answers; an hour if nil
 }
 
 // Frames of a scriptedSwitchPane that are no screen: the tmux session is gone,
@@ -78,6 +79,12 @@ func (p *scriptedSwitchPane) PanePID() (int, error) {
 		return p.pid()
 	}
 	return 42, nil
+}
+func (p *scriptedSwitchPane) PaneProcessAge() (time.Duration, error) {
+	if p.age != nil {
+		return p.age()
+	}
+	return time.Hour, nil
 }
 func (p *scriptedSwitchPane) SendClaudeExitKeys() error {
 	p.exitKeys++

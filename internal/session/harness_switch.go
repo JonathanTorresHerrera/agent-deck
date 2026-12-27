@@ -65,8 +65,8 @@ type HarnessSwitchOptions struct {
 	// sets it: it shows its user that Claude needs an account choice and helps
 	// to make it, or that the session has stopped. Every other caller gets
 	// ErrSwitchAccountDialog or ErrSwitchTargetGone, and the session goes back
-	// to its source account. A switch that had nothing to start only gets the
-	// first of them, and leaves its session alone (checkRepeatedSwitch).
+	// to its source account. A switch that had nothing to start gets them too,
+	// but leaves its session alone (checkRepeatedSwitch).
 	LeaveAccountDialog bool
 }
 

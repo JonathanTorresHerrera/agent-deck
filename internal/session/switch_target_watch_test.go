@@ -35,6 +35,10 @@ func TestSwitchTargetScreen(t *testing.T) {
 	second := copyQuestionScreen(t)
 	copied := "  Copied to " + accountDialogAddress + ". The original stays with the account that started it.\n\n" + box
 	unruled := unruledAccountDialog(t)
+	markLogin := strings.NewReplacer("> Exit", "  Exit", "  Change login", "> Change login").Replace(shown)
+	markCopy := strings.NewReplacer("> Exit", "  Exit", "  Copy to", "> Copy to").Replace(shown)
+	require.NotEqual(t, markLogin, markCopy)
+	otherMenu := "  Start with a new plan?\n  The old one is kept.\n" + second[strings.Index(second, "    Continue\n"):]
 	quoted := "● Claude shows this:\n\n  " + strings.ReplaceAll(strings.TrimSpace(shown), "\n", "\n  ") + "\n"
 	for name, tc := range map[string]struct {
 		pane    scriptedSwitchPane
@@ -65,7 +69,7 @@ func TestSwitchTargetScreen(t *testing.T) {
 		"box, late repaint, dialog":         {pane: scriptedSwitchPane{frames: slices.Concat(looks(50, blank), looks(11, box), looks(1, blank), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
 		"box, late unread, dialog":          {pane: scriptedSwitchPane{frames: slices.Concat(looks(50, blank), looks(11, box), looks(1, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 16.75, reason: dialog},
 		"dialog, nothing on the last look":  {pane: scriptedSwitchPane{frames: slices.Concat(looks(60, blank), looks(19, box), looks(5, shown), looks(1, blank))}, want: dialog, seconds: 21, reason: dialog, kept: true},
-		"dialog, nothing on the last two":   {pane: scriptedSwitchPane{frames: slices.Concat(looks(60, blank), looks(19, box), looks(4, shown), looks(1, blank))}, want: nothing, seconds: 21},
+		"dialog, nothing on the last two":   {pane: scriptedSwitchPane{frames: slices.Concat(looks(60, blank), looks(19, box), looks(4, shown), looks(1, blank))}, want: dialog, seconds: 21, reason: dialog, kept: true},
 		"second question, last look unread": {pane: scriptedSwitchPane{frames: append(looks(84, second), paneUnreadFrame)}, want: dialog, seconds: 21, reason: dialog, kept: true},
 
 		// Claude asks the second question only after somebody chose to copy the
@@ -79,12 +83,31 @@ func TestSwitchTargetScreen(t *testing.T) {
 		"second question, unreadable, dialog":     {pane: scriptedSwitchPane{frames: slices.Concat(looks(2, second), looks(3, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
 		"second question, late repaint, dialog":   {pane: scriptedSwitchPane{frames: slices.Concat(looks(62, second), looks(1, blank), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
 		"second question, late unread, dialog":    {pane: scriptedSwitchPane{frames: slices.Concat(looks(62, second), looks(1, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
-		"second question, then nothing":           {pane: scriptedSwitchPane{frames: append(looks(8, second), blank)}, want: nothing, seconds: 21},
+		"second question, then nothing":           {pane: scriptedSwitchPane{frames: append(looks(8, second), blank)}, want: dialog, seconds: 21, reason: dialog, kept: true},
 		"second question, answered":               {pane: scriptedSwitchPane{frames: append(looks(8, second), copied)}, want: inputBox, seconds: 6.75},
 		"both questions, answered":                {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(4, second), looks(4, shown), looks(4, second), looks(1, copied))}, want: inputBox, seconds: 8.5},
 		"second question, answered late":          {pane: scriptedSwitchPane{frames: append(looks(70, second), copied)}, want: nothing, seconds: 21},
 		"second question, then gone":              {pane: scriptedSwitchPane{frames: append(looks(4, second), paneGoneFrame)}, want: gone, seconds: 1.25, reason: "target_gone"},
+		"second question, cut off in its text":    {pane: scriptedSwitchPane{frames: looks(1, second[strings.Index(second, "shares its history"):])}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"another menu with the same options":      {pane: scriptedSwitchPane{frames: looks(1, otherMenu)}, want: nothing, seconds: 15},
 		"second question quoted above the box":    {pane: scriptedSwitchPane{frames: looks(1, "● Claude shows this:\n"+second+strings.Repeat("  more of the reply\n", 10)+box)}, want: inputBox, seconds: 4.75},
+
+		// Claude starts on the first option. If another one is marked on any look,
+		// somebody has pressed a key, so that session is never stopped either.
+		"another option marked":                  {pane: scriptedSwitchPane{frames: looks(1, markLogin)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"the marker moves, and stays there":      {pane: scriptedSwitchPane{frames: append(looks(3, shown), markCopy)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"the marker moves, and back":             {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(1, markLogin), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"the marker moves on the sixth look":     {pane: scriptedSwitchPane{frames: slices.Concat(looks(5, shown), looks(1, markLogin), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"the marker moves on the look at a stop": {pane: scriptedSwitchPane{frames: slices.Concat(looks(6, shown), looks(1, markLogin), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"the marker moves, then answered":        {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(2, markCopy), looks(1, copied))}, want: inputBox, seconds: 6},
+
+		// "Change login" leads to a screen that a switch doesn't know. Nothing has
+		// been settled there, however long it stays.
+		"another login is chosen":              {pane: scriptedSwitchPane{frames: slices.Concat(looks(2, shown), looks(2, markLogin), looks(1, "  Select login method:\n"))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"dialog, then a screen nobody knows":   {pane: scriptedSwitchPane{frames: append(looks(3, shown), blank)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"dialog, then unreadable":              {pane: scriptedSwitchPane{frames: append(looks(3, shown), paneUnreadFrame)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"such a screen on the look at a stop":  {pane: scriptedSwitchPane{frames: append(looks(6, shown), blank)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"dialog, box for a moment, then blank": {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(3, box), looks(1, blank))}, want: nothing, seconds: 21},
 
 		"input box":                 {pane: scriptedSwitchPane{frames: looks(1, box)}, want: inputBox, seconds: 4.75},
 		"input box that comes late": {pane: scriptedSwitchPane{frames: append(looks(58, blank), box)}, want: inputBox, seconds: 19.25},
@@ -412,29 +435,55 @@ func TestSwitchAccountDialog_ALaterSwitchWorks(t *testing.T) {
 
 // A switch that is refused at the dialog can leave the session there, and its
 // record then names the new account. The same switch again has nothing to start.
-// It must look at the session, or it reports that it worked.
+// It must look at the session, or it reports that it worked. A Claude that has
+// just been started, by a switch that was killed for example, gets the whole
+// watch: its input box can come before the dialog.
 func TestSwitchAccountDialog_ARepeatIsRefusedToo(t *testing.T) {
 	const blank = "Resuming the conversation\n"
 	shown, box := accountDialogScreen(t), claudeSwitchFrame("")
+	age := func(age time.Duration, err error) func() (time.Duration, error) {
+		return func() (time.Duration, error) { return age, err }
+	}
+	young := age(5*time.Second, nil)
+	quote := "● Claude shows this:\n\n" + unruledAccountDialog(t)
+	atWork := quote + "\n✻ Skedaddling… (6s · ↓ 1.2k tokens)\n\n" + box
 	for name, tc := range map[string]struct {
-		frames  []string // what the session shows by then
-		ended   bool     // it isn't running anymore
+		frames  []string                      // what the session shows by then
+		age     func() (time.Duration, error) // of its process; an hour if nil
+		ended   bool                          // it isn't running anymore
 		opts    HarnessSwitchOptions
 		want    any // target_screen
 		seconds float64
 		refused bool
 	}{
-		"still at the dialog":      {frames: looks(1, unruledAccountDialog(t)), want: "account_dialog", refused: true},
-		"the whole dialog":         {frames: looks(1, shown), want: "account_dialog", refused: true},
-		"at the second question":   {frames: looks(1, copyQuestionScreen(t)), want: "account_dialog", refused: true},
-		"repainted, dialog":        {frames: []string{blank, blank, shown}, want: "account_dialog", seconds: 0.5, refused: true},
-		"unreadable, dialog":       {frames: []string{paneUnreadFrame, shown}, want: "account_dialog", seconds: 0.25, refused: true},
+		"still at the dialog":      {frames: looks(1, unruledAccountDialog(t)), want: "account_dialog", seconds: 1.25, refused: true},
+		"the whole dialog":         {frames: looks(1, shown), want: "account_dialog", seconds: 1.25, refused: true},
+		"at the second question":   {frames: looks(1, copyQuestionScreen(t)), want: "account_dialog", seconds: 1.25, refused: true},
+		"both questions in turns":  {frames: slices.Concat(looks(3, shown), looks(3, copyQuestionScreen(t))), want: "account_dialog", seconds: 1.25, refused: true},
+		"repainted, dialog":        {frames: []string{blank, blank, shown}, want: "account_dialog", seconds: 1.75, refused: true},
+		"unreadable, dialog":       {frames: []string{paneUnreadFrame, shown}, want: "account_dialog", seconds: 1.5, refused: true},
+		"dialog on the last look":  {frames: append(looks(7, blank), shown), want: "account_dialog", seconds: 3, refused: true},
+		"dialog, unread, dialog":   {frames: slices.Concat(looks(4, blank), looks(4, shown), looks(1, paneUnreadFrame), looks(1, shown)), want: "account_dialog", seconds: 3.5, refused: true},
+		"dialog for a moment":      {frames: append(looks(5, shown), box), want: "input_box", seconds: 1.25},
+		"dialog, something else":   {frames: append(looks(5, shown), blank), want: "nothing_in_time", seconds: 3.75},
+		"quoted by a running turn": {frames: append(looks(3, quote), atWork), want: "nothing_in_time", seconds: 3.75},
 		"answered":                 {frames: looks(1, box), want: "input_box"},
 		"something else":           {frames: looks(1, blank), want: "nothing_in_time", seconds: 1.75},
-		"its process has ended":    {frames: looks(1, paneDeadFrame), want: "gone"},
+		"its process has ended":    {frames: looks(1, paneDeadFrame), want: "gone", seconds: 0.25, refused: true},
+		"its tmux session is gone": {frames: looks(1, paneGoneFrame), want: "gone", seconds: 0.25, refused: true},
+		"gone for one look only":   {frames: []string{paneGoneFrame, box}, want: "input_box", seconds: 0.25},
 		"stopped":                  {frames: looks(1, shown), ended: true},
 		"the TUI, which helps":     {frames: looks(1, shown), opts: HarnessSwitchOptions{Trigger: "tui", LeaveAccountDialog: true}},
-		"without a restart either": {frames: looks(1, shown), opts: HarnessSwitchOptions{NoStart: true}, want: "account_dialog", refused: true},
+		"without a restart either": {frames: looks(1, shown), opts: HarnessSwitchOptions{NoStart: true}, want: "account_dialog", seconds: 1.25, refused: true},
+
+		"just started, box, dialog":      {frames: append(looks(12, box), shown), age: young, want: "account_dialog", seconds: 4.25, refused: true},
+		"just started, box, second":      {frames: append(looks(12, box), copyQuestionScreen(t)), age: young, want: "account_dialog", seconds: 21, refused: true},
+		"just started, at its input box": {frames: looks(1, box), age: young, want: "input_box", seconds: 4.75},
+		"just started, nothing yet":      {frames: looks(1, blank), age: young, want: "nothing_in_time", seconds: 15},
+		"just started, and ended":        {frames: append(looks(3, box), paneDeadFrame), age: young, want: "gone", seconds: 1, refused: true},
+		"nobody knows when, box, dialog": {frames: append(looks(12, box), shown), age: age(0, errors.New("busy")), want: "account_dialog", seconds: 4.25, refused: true},
+		"started 20 s ago, box, dialog":  {frames: append(looks(12, box), shown), age: age(20*time.Second, nil), want: "account_dialog", seconds: 4.25, refused: true},
+		"started 21 s ago, at its box":   {frames: append(looks(12, box), shown), age: age(21*time.Second, nil), want: "input_box"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newDialogSwitch(t, "repeat", unruledAccountDialog(t))
@@ -445,7 +494,7 @@ func TestSwitchAccountDialog_ARepeatIsRefusedToo(t *testing.T) {
 
 			s.inst = recordOnlyStoredRow(t, s.storage, s.inst.ID) // as the next command loads it
 			require.Equal(t, "personal", s.inst.Account)
-			s.pane, s.running = &scriptedSwitchPane{frames: tc.frames}, !tc.ended
+			s.pane, s.running = &scriptedSwitchPane{frames: tc.frames, age: tc.age}, !tc.ended
 			started := switchExitNow()
 			result, progress, err := s.run(t, tc.opts)
 
@@ -473,22 +522,27 @@ func TestSwitchAccountDialog_ARepeatIsRefusedToo(t *testing.T) {
 				require.NotContains(t, progress, "rollback")
 				return
 			}
-			require.ErrorIs(t, err, ErrSwitchAccountDialog)
+			cause, reason, rollback := ErrSwitchAccountDialog, "account_dialog", "target_kept"
+			if tc.want == "gone" {
+				cause, reason, rollback = ErrSwitchTargetGone, "target_gone", "target_stopped"
+			}
+			require.ErrorIs(t, err, cause)
 			require.NotContains(t, err.Error(), accountDialogAddress)
 			require.Equal(t, "failed", progress["status"])
 			require.Equal(t, "failed", receipt["outcome"])
 			require.Equal(t, "verifying", progress["failed_step"])
 			require.Equal(t, "verifying", receipt["step"])
 			for _, fields := range []map[string]any{progress, receipt} {
-				require.Equal(t, "account_dialog", fields["reason_code"])
-				require.Equal(t, "target_kept", fields["rollback"])
+				require.Equal(t, reason, fields["reason_code"])
+				require.Equal(t, rollback, fields["rollback"])
 			}
 
 			// The same through the adapter of `session switch-account`.
+			s.pane = &scriptedSwitchPane{frames: tc.frames, age: tc.age}
 			account, err := SwitchAccount(s.cfg, s.inst, "personal", AccountSwitchOptions{Storage: s.storage, NoRestart: tc.opts.NoStart})
 			require.Nil(t, account)
-			require.ErrorIs(t, err, ErrSwitchAccountDialog)
-			require.Equal(t, "account_dialog", HarnessSwitchProgressFor(nil, err).ReasonCode)
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, reason, HarnessSwitchProgressFor(nil, err).ReasonCode)
 		})
 	}
 }

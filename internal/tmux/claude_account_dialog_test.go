@@ -372,7 +372,7 @@ func TestDetectClaudeAccountDialog_CopyQuestion(t *testing.T) {
 			want = 1
 		}
 		dialog, open := DetectClaudeAccountDialog(screen)
-		if want := (ClaudeAccountDialog{CopyQuestion: true, Selected: want}); !open || dialog != want {
+		if want := (ClaudeAccountDialog{CopyQuestion: true, CopyTitled: true, Selected: want}); !open || dialog != want {
 			t.Errorf("%s: dialog = %+v, open = %v, want %+v", name, dialog, open, want)
 		}
 	}
@@ -381,7 +381,20 @@ func TestDetectClaudeAccountDialog_CopyQuestion(t *testing.T) {
 			t.Errorf("%s: taken for an open dialog", name)
 		}
 	}
+	// Another menu with the same options keeps keys away, too, but it is not that
+	// question.
 	shown := copyQuestionScreen(t)
+	options := shown[strings.Index(shown, "    Continue\n"):]
+	for name, above := range map[string]string{
+		"another title":             "  Start with a new plan?\n  The old one is kept.\n",
+		"its text in another text":  "  Continuing this conversation in a new account shares its history.\n",
+		"more below its whole text": strings.TrimSuffix(shown, options) + "  Are you sure?\n",
+	} {
+		dialog, open := DetectClaudeAccountDialog(above + options)
+		if want := name == "more below its whole text"; !open || !dialog.CopyQuestion || dialog.CopyTitled != want {
+			t.Errorf("%s: dialog = %+v, open = %v, want it open and CopyTitled = %v", name, dialog, open, want)
+		}
+	}
 	for name, screen := range map[string]string{
 		"no option marked":     strings.Replace(shown, "> Go", "  Go", 1),
 		"two options marked":   strings.Replace(shown, "    Continue\n", "  > Continue\n", 1),

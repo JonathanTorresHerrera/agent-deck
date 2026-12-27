@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,22 +166,46 @@ func TestClaudeKeyHints_LowerCaseFootersAreRecognized(t *testing.T) {
 // failCaptures puts a tmux on PATH whose next capture-pane calls go as the plan
 // says, one letter each: "o" works, "x" fails, "X" fails from then on, and "g"
 // says that the pane is gone. It works again once the plan is used up.
-// Everything else goes to the real tmux.
-func failCaptures(t *testing.T) (plan func(string)) {
+// Everything else goes to the real tmux. pauses are the times between the end of
+// a failed call and the start of the next call, since the last plan.
+func failCaptures(t *testing.T) (plan func(string), pauses func() []time.Duration) {
 	t.Helper()
 	realTmux, err := exec.LookPath("tmux")
 	require.NoError(t, err)
 	dir := t.TempDir()
-	planFile := filepath.Join(dir, "plan")
-	plan = func(steps string) { require.NoError(t, os.WriteFile(planFile, []byte(steps), 0o600)) }
+	planFile, clock := filepath.Join(dir, "plan"), filepath.Join(dir, "clock")
+	plan = func(steps string) {
+		require.NoError(t, os.WriteFile(planFile, []byte(steps), 0o600))
+		require.NoError(t, os.WriteFile(clock, nil, 0o600))
+	}
 	plan("")
+	pauses = func() (all []time.Duration) {
+		data, err := os.ReadFile(clock)
+		require.NoError(t, err)
+		failed := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var what string
+			var at int
+			_, err := fmt.Sscan(line, &what, &at)
+			require.NoError(t, err, "%q", line)
+			if what == "start" && failed != 0 {
+				all = append(all, time.Duration(at-failed))
+			}
+			failed = 0
+			if what == "failed" {
+				failed = at
+			}
+		}
+		return all
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 for a in "$@"; do
   if [ "$a" = capture-pane ]; then
+    date +"start %%s%%N" >> %[3]q
     plan=$(cat %[1]q)
     case "$plan" in
       X*) echo busy >&2; exit 1 ;;
-      x*) printf %%s "${plan#x}" > %[1]q; echo busy >&2; exit 1 ;;
+      x*) printf %%s "${plan#x}" > %[1]q; echo busy >&2; date +"failed %%s%%N" >> %[3]q; exit 1 ;;
       g*) printf %%s "${plan#g}" > %[1]q; echo "can't find pane: %%1" >&2; exit 1 ;;
       o*) printf %%s "${plan#o}" > %[1]q ;;
     esac
@@ -188,10 +213,10 @@ for a in "$@"; do
   fi
 done
 exec %[2]q "$@"
-`, planFile, realTmux)
+`, planFile, realTmux, clock)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return plan
+	return plan, pauses
 }
 
 // A dialog can be behind a screen that can't be read. So nothing is typed
@@ -202,7 +227,7 @@ func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
 	pane := inst.tmuxSession
 	pinned, err := pane.PinForSend()
 	require.NoError(t, err)
-	plan := failCaptures(t)
+	plan, pauses := failCaptures(t)
 	for name, tc := range map[string]struct {
 		send func() error
 		keys string // what a send that gets through types
@@ -236,13 +261,14 @@ func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 			require.Empty(t, keys()[before:], "sent to a pane that is gone")
 
-			plan("x")
+			failed := 1
 			if tc.typed {
-				plan("xxxx") // the text waits for this Enter, so more is tried
+				failed = 4 // the text waits for this Enter, so more is tried
 			}
-			started := time.Now()
+			plan(strings.Repeat("x", failed))
 			require.NoError(t, tc.send(), "a failed read is tried again")
-			require.GreaterOrEqual(t, time.Since(started), 150*time.Millisecond, "but not at once: what made it fail can still be there")
+			require.Len(t, pauses(), failed)
+			require.GreaterOrEqual(t, slices.Min(pauses()), 150*time.Millisecond, "but not at once: what made it fail can still be there")
 			require.Eventually(t, func() bool { return keys()[before:] == tc.keys }, 5*time.Second, 50*time.Millisecond, "the pane was not sent %q", tc.keys)
 		})
 	}
