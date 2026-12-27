@@ -27,10 +27,12 @@ type scriptedSwitchPane struct {
 }
 
 // Frames of a scriptedSwitchPane that are no screen: the tmux session is gone,
-// or it is still there with a pane whose process has ended.
+// it is still there with a pane whose process has ended, or its screen can't be
+// read this time.
 const (
-	paneGoneFrame = "<gone>"
-	paneDeadFrame = "<dead>"
+	paneGoneFrame   = "<gone>"
+	paneDeadFrame   = "<dead>"
+	paneUnreadFrame = "<unread>"
 )
 
 func (p *scriptedSwitchPane) frame(i int) string {
@@ -64,6 +66,8 @@ func (p *scriptedSwitchPane) CapturePaneFresh() (string, error) {
 	switch frame {
 	case paneGoneFrame:
 		return "", errors.New("can't find pane")
+	case paneUnreadFrame:
+		return "", errors.New("busy")
 	case paneDeadFrame:
 		return claudeSwitchFrame("") + "Pane is dead (status 1)\n", nil
 	}

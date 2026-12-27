@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -569,6 +570,39 @@ func TestSwitchIndicatorClaudeOwnership(t *testing.T) {
 	h.observeSwitchPreview("sid", "normal prompt")
 	if !h.canRetrySwitch(p) || strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
 		t.Fatal("menu observation survived new preview")
+	}
+}
+
+// Claude's second question, and the dialog that is back after "Go Back", are
+// still the person's to answer. The notice stays until neither is there.
+func TestSwitchIndicatorClaudeOwnership_SecondQuestion(t *testing.T) {
+	read := func(file string) string {
+		screen, err := os.ReadFile("../tmux/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(screen)
+	}
+	first, second := read("claude_account_dialog.txt"), read("claude_account_copy_question.txt")
+	h := &Home{width: 160, confirmDialog: NewConfirmDialog(), instanceByID: map[string]*session.Instance{"sid": {Tool: "claude", Account: "old"}}}
+	p := switchIndicatorFixture("sid", "Task", "target")
+	p.Status = "failed"
+	h.presentHarnessSwitchProgress(p)
+	for i, screen := range []string{first, second, first, second} {
+		h.observeSwitchPreview("sid", screen)
+		if !strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
+			t.Errorf("screen %d: the notice is gone while a person has to answer", i+1)
+		}
+		if h.canRetrySwitch(p) {
+			t.Errorf("screen %d: offered a retry while a person has to answer", i+1)
+		}
+		if details := h.switchDetailsText(); !strings.Contains(details, "Go Back") || strings.Contains(details, "someone@example.com") {
+			t.Errorf("screen %d: the details are %q, want the second question explained without a login", i+1, details)
+		}
+	}
+	h.observeSwitchPreview("sid", "  Copied to someone@example.com. The original stays with the account that started it.\n\n────\n❯ \n────\n")
+	if strings.Contains(h.renderSwitchStrip(), "Claude needs account choice") {
+		t.Error("the notice stayed after the conversation was copied")
 	}
 }
 

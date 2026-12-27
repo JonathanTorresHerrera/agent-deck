@@ -34,6 +34,7 @@ func (p ownershipTestPane) MoveOwnershipDown() error {
 
 func TestHighlightClaudeCopy(t *testing.T) {
 	const exit = "This session belongs to another account\nStarted as other\nLogged in as example-user\n> Exit Claude Code\n  Change login\n  Copy to example-user and continue\nEnter to confirm · Esc to exit"
+	const copyQuestion = "Copy this session to example-user?\nContinuing shares its history with that account.\n  Continue\n> Go Back\nEnter to confirm · Esc to cancel"
 	change := strings.NewReplacer("> Exit", "  Exit", "  Change", "> Change").Replace(exit)
 	copyChoice := strings.NewReplacer("> Exit", "  Exit", "  Copy", "> Copy").Replace(exit)
 	for name, tc := range map[string]struct {
@@ -48,6 +49,9 @@ func TestHighlightClaudeCopy(t *testing.T) {
 		"different login":                {[]string{exit, strings.ReplaceAll(change, "example-user", "other-user")}, 1},
 		"destination mismatch":           {[]string{strings.Replace(exit, "Copy to example-user", "Copy to other-user", 1)}, 0},
 		"quoted dialog":                  {[]string{exit + "\nnow typing"}, 0},
+		"second question":                {[]string{copyQuestion}, 0},
+		"second question, Continue":      {[]string{strings.NewReplacer("> Go", "  Go", "  Continue\n", "> Continue\n").Replace(copyQuestion)}, 0},
+		"second question comes up":       {[]string{exit, copyQuestion}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := ownershipTestPane{&scriptedSwitchPane{frames: tc.frames}}

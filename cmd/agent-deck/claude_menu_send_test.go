@@ -34,20 +34,29 @@ func TestExecuteSend_NamesTheOpenClaudeMenu(t *testing.T) {
 
 // The dialog Claude shows when it resumes a conversation that another login
 // started. "Exit Claude Code" is selected, so the send's Enter used to end the
-// session. With a real pane, because a ">" marker is no input box to the checks
+// session. Its second question leads back there. With a real pane, because a ">" marker is no input box to the checks
 // above the pane's own.
 func TestExecuteSend_RefusesAtClaudeAccountDialog(t *testing.T) {
-	data, err := os.ReadFile("../../internal/tmux/testdata/claude_account_dialog.txt")
-	if err != nil {
-		t.Fatal(err)
+	read := func(file string) string {
+		data, err := os.ReadFile("../../internal/tmux/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
 	}
-	shown := string(data)
+	shown, second := read("claude_account_dialog.txt"), read("claude_account_copy_question.txt")
 	for name, screen := range map[string]string{
 		"real screen":      shown,
 		"❯ marker":         strings.Replace(shown, "> Exit", "❯ Exit", 1),
 		"narrow pane":      strings.NewReplacer("belongs to another", "belongs to\n  another", "enter to confirm", "enter to\n  confirm").Replace(shown),
 		"title off screen": shown[strings.Index(shown, "Started as"):],
 		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
+
+		"second question":                   second,
+		"second question, ❯ marker":         strings.Replace(second, "> Go", "❯ Go", 1),
+		"second question, narrow pane":      strings.NewReplacer("in a new account", "in\n  a new account", "enter to confirm", "enter to\n  confirm").Replace(second),
+		"second question, title off screen": second[strings.Index(second, "    Continue\n"):],
+		"second question, covered key hint": strings.Replace(second, "enter to confirm · esc to cancel", "Not answered yet · ↓ after a second", 1),
 	} {
 		inst, keys := startToolKeyLogPane(t, "claude", screen)
 		for _, noWait := range []bool{false, true} {

@@ -19,6 +19,24 @@ func accountDialogScreen(t *testing.T) string {
 	return string(screen)
 }
 
+// copyQuestionScreen is the second question, which Claude asks once "Copy to …
+// and continue" was chosen at that dialog. "Go Back" is selected and leads back
+// to the dialog, where a second Enter ends the session. The address was
+// replaced here too.
+func copyQuestionScreen(t *testing.T) string {
+	t.Helper()
+	screen, err := os.ReadFile("testdata/claude_account_copy_question.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(screen)
+}
+
+// selectCopyContinue moves the marker from "Go Back" to "Continue".
+func selectCopyContinue(screen string) string {
+	return strings.NewReplacer("  > Go Back", "    Go Back", "    Continue\n", "  > Continue\n").Replace(screen)
+}
+
 // selectAccountOption moves the marker from "Exit Claude Code" to option.
 func selectAccountOption(screen, option string) string {
 	return strings.Replace(strings.Replace(screen, "> Exit", "  Exit", 1), "  "+option, "> "+option, 1)
@@ -41,6 +59,7 @@ func accountDialogScreens(t *testing.T) map[string]string {
 		"exit key pressed once":   strings.Replace(shown, "enter to confirm · esc to exit", "Press Ctrl-C again to exit", 1),
 		"below an old input box":  strings.Repeat("─", 40) + "\n❯ \n" + strings.Repeat("─", 40) + "\n" + shown,
 		"below the quoted dialog": "● Claude shows this:\n" + shown + "\n● Done.\n\n" + shown,
+		"after Go Back":           copyQuestionScreen(t) + shown,
 		"wrapped at 24 columns": "  This session belongs\n  to another account\n  Started as    another\n  account\n" +
 			"  Logged in as\n  someone@example.com\n  > Exit Claude Code\n    Change login\n    Copy to\n" +
 			"    someone@example.com\n    and continue\n  enter to confirm · esc\n  to exit\n",
@@ -78,6 +97,79 @@ func accountDialogTops(t *testing.T) map[string]string {
 	}
 }
 
+// copyQuestionScreens are screens on which the second question waits for an
+// answer. Its options and its key hint are always there, its title isn't.
+func copyQuestionScreens(t *testing.T) map[string]string {
+	shown := copyQuestionScreen(t)
+	rows := strings.Split(strings.TrimSuffix(shown, "\n"), "\n")
+	options := shown[strings.Index(shown, "    Continue\n"):]
+	const hint = "enter to confirm · esc to cancel"
+	screens := map[string]string{
+		"real screen":                shown,
+		"❯ marker":                   strings.Replace(shown, "> Go", "❯ Go", 1),
+		"marker, no-break space":     strings.Replace(shown, "> Go", "❯\u00a0Go", 1),
+		"blank rows between":         strings.Join(rows, "\n\n") + "\n\n\n",
+		"Continue selected":          selectCopyContinue(shown),
+		"upper-case hint":            strings.Replace(shown, hint, "Enter to confirm · Esc to cancel", 1),
+		"coloured":                   strings.Replace(shown, "> Go Back", "\x1b[36m> \x1b[1mGo\x1b[22m Back\x1b[39m", 1),
+		"exit key pressed once":      strings.Replace(shown, hint, "Press Ctrl-C again to exit", 1),
+		"below an old input box":     strings.Repeat("─", 40) + "\n❯ \n" + strings.Repeat("─", 40) + "\n" + shown,
+		"below the quoted question":  "● Claude shows this:\n" + shown + "\n● Done.\n\n" + shown,
+		"below the account dialog":   accountDialogScreen(t) + shown,
+		"title off screen":           shown[strings.Index(shown, "Continuing this"):],
+		"only the options":           options,
+		"only the options, ❯":        strings.Replace(options, ">", "❯", 1),
+		"only the options, Continue": selectCopyContinue(options),
+		"wrapped at 24 columns": "  Copy this session to\n  someone@example.com?\n  Continuing this\n  conversation in a new\n" +
+			"  account shares its\n  history, including the\n  files that Claude\n  read, with that\n  account.\n" +
+			"    Continue\n  > Go Back\n  enter to confirm · esc\n  to cancel\n",
+		"wrapped at 12 columns": "  Copy this\n  session to\n  someone@ex\nample.com?\n  Continuing\n  this\n  conversati\non in a new\n" +
+			"  account\n  shares its\n  history,\n  including\n  the files\n  that\n  Claude\n  read, with\n  that\n  account.\n" +
+			"    Continu\ne\n  > Go\n    Back\n  enter to\n  confirm ·\n  esc to\n  cancel\n",
+	}
+	for _, covered := range []string{
+		"Not answered yet · wait a second, then press again",
+		"Not answered yet · ↓ after a second",
+		"Not answered…",
+		"enter to confirm ·\n  Not answered yet · ↓ after a second",
+		"enter to confirm · esc to cance…",
+		"enter to confirm · es…",
+		"Enter to conf…",
+		"Press Ctrl-C ag…",
+	} {
+		screens["key hint "+covered] = strings.Replace(shown, hint, covered, 1)
+	}
+	return screens
+}
+
+// copyQuestionQuotes are screens after that question, or with its words only. A
+// message to such a session must get through.
+func copyQuestionQuotes(t *testing.T) map[string]string {
+	shown := copyQuestionScreen(t)
+	options := shown[strings.Index(shown, "    Continue\n"):]
+	const copied = "  Copied to someone@example.com. The original stays with the account that started it.\n"
+	rule := strings.Repeat("─", 40) + "\n"
+	footer := "  ? for shortcuts\n"
+	box, oldBox := rule+"❯ \n"+rule+footer, rule+"> \n"+rule+footer
+	return map[string]string{
+		"copied":                           copied + "\n" + box,
+		"copied, > box":                    copied + "\n" + oldBox,
+		"copied, before the box is there":  copied,
+		"copied, below the question":       shown + "\n" + copied + "\n" + box,
+		"copied, below both questions":     accountDialogScreen(t) + shown + "\n" + copied + "\n" + oldBox,
+		"copied, narrow pane":              "  Copied to\n  someone@example.com.\n  The original stays with\n  the account that started\n  it.\n\n" + box,
+		"quoted in a reply":                "● Claude shows this:\n" + shown + "\n" + box,
+		"quoted in a reply, > box":         "● Claude shows this:\n" + shown + "\n" + oldBox,
+		"quoted in a reply, shell mode":    "● Claude shows this:\n" + shown + "\n" + rule + "!\u00a0ls\n" + rule + "  ! for shell mode\n",
+		"options quoted in a reply":        "● It offers this:\n" + options + "\n" + box,
+		"options quoted in a reply, > box": "● It offers this:\n" + options + "\n" + oldBox,
+		"covered hint quoted in a reply":   "● Claude shows this:\n" + strings.Replace(shown, "enter to confirm · esc to cancel", "Not answered yet · ↓ after a second", 1) + "\n" + box,
+		"named in a reply":                 "● Choose Continue or Go Back.\n\n" + box,
+		"typed in the input box":           "● Done.\n\n" + rule + "❯ " + strings.ReplaceAll(strings.TrimSpace(shown), "\n", "\n  ") + "\n" + rule + footer,
+		"typed in the input box, > box":    "● Done.\n\n" + rule + "> " + strings.ReplaceAll(strings.TrimSpace(shown), "\n", "\n  ") + "\n" + rule + footer,
+	}
+}
+
 // accountDialogQuotes are screens that only contain the dialog's words. A
 // message to such a session must get through.
 func accountDialogQuotes(t *testing.T) map[string]string {
@@ -104,16 +196,18 @@ func accountDialogQuotes(t *testing.T) map[string]string {
 }
 
 func TestClaudeMenuOpen_AccountDialog(t *testing.T) {
-	for _, screens := range []map[string]string{accountDialogScreens(t), accountDialogTops(t)} {
+	for _, screens := range []map[string]string{accountDialogScreens(t), accountDialogTops(t), copyQuestionScreens(t)} {
 		for name, screen := range screens {
 			if !ClaudeMenuOpen(screen) {
 				t.Errorf("%s: not reported as an open menu:\n%s", name, screen)
 			}
 		}
 	}
-	for name, screen := range accountDialogQuotes(t) {
-		if ClaudeMenuOpen(screen) {
-			t.Errorf("%s: reported as an open menu:\n%s", name, screen)
+	for _, screens := range []map[string]string{accountDialogQuotes(t), copyQuestionQuotes(t)} {
+		for name, screen := range screens {
+			if ClaudeMenuOpen(screen) {
+				t.Errorf("%s: reported as an open menu:\n%s", name, screen)
+			}
 		}
 	}
 }
@@ -222,5 +316,35 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 	other := strings.Replace(shown, "Copy to someone@", "Copy to other@", 1)
 	if dialog, open := DetectClaudeAccountDialog(other); !open || dialog.CopyTo != "other@example.com" {
 		t.Errorf("another login to copy to: dialog = %+v, open = %v", dialog, open)
+	}
+}
+
+// The second question is part of the dialog. No login is read from it, so
+// nobody can act on it as on the first one.
+func TestDetectClaudeAccountDialog_CopyQuestion(t *testing.T) {
+	for name, screen := range copyQuestionScreens(t) {
+		want := 2
+		if name == "Continue selected" || name == "only the options, Continue" {
+			want = 1
+		}
+		dialog, open := DetectClaudeAccountDialog(screen)
+		if !open || dialog.LoggedInAs != "" || dialog.CopyTo != "" || dialog.Selected != want {
+			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected and no login", name, dialog, open, want)
+		}
+	}
+	for name, screen := range copyQuestionQuotes(t) {
+		if _, open := DetectClaudeAccountDialog(screen); open {
+			t.Errorf("%s: taken for an open dialog", name)
+		}
+	}
+	shown := copyQuestionScreen(t)
+	for name, screen := range map[string]string{
+		"no option marked":     strings.Replace(shown, "> Go", "  Go", 1),
+		"two options marked":   strings.Replace(shown, "    Continue\n", "  > Continue\n", 1),
+		"an option is missing": strings.Replace(shown, "    Continue\n", "", 1),
+	} {
+		if _, open := DetectClaudeAccountDialog(screen); open {
+			t.Errorf("%s: taken for an open dialog", name)
+		}
 	}
 }

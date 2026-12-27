@@ -81,19 +81,28 @@ func TestSendQuickApprove_AnswersTheMenu(t *testing.T) {
 
 // Claude's account dialog has nothing to approve. Its options have no numbers,
 // and Enter chooses "Exit Claude Code", so quick approve would end the session.
+// At its second question, Enter goes back to that.
 func TestSendQuickApprove_NeverAnswersTheAccountDialog(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux is not installed")
 	}
-	screen, err := os.ReadFile("../tmux/testdata/claude_account_dialog.txt")
-	if err != nil {
-		t.Fatal(err)
+	read := func(file string) string {
+		screen, err := os.ReadFile("../tmux/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(screen)
 	}
-	shown := string(screen)
+	shown, second := read("claude_account_dialog.txt"), read("claude_account_copy_question.txt")
 	for name, screen := range map[string]string{
 		"real screen":      shown,
 		"title off screen": shown[strings.Index(shown, "Started as"):],
 		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
+
+		"second question":                    second,
+		"second question, Continue selected": strings.NewReplacer("  > Go", "    Go", "    Continue\n", "  > Continue\n").Replace(second),
+		"second question, title off screen":  second[strings.Index(second, "    Continue\n"):],
+		"second question, covered key hint":  strings.Replace(second, "enter to confirm · esc to cancel", "Not answered yet · ↓ after a second", 1),
 	} {
 		for _, row := range []string{"session", "window"} {
 			t.Run(name+", "+row, func(t *testing.T) {

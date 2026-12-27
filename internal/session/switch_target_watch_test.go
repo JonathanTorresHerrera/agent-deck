@@ -30,6 +30,8 @@ func TestSwitchTargetScreen(t *testing.T) {
 	shown, box := accountDialogScreen(t), claudeSwitchFrame("")
 	top := shown[strings.Index(shown, "Started as"):]
 	flicker := slices.Repeat([]string{box, shown}, 50)
+	second := copyQuestionScreen(t)
+	copied := "  Copied to " + accountDialogAddress + ". The original stays with the account that started it.\n\n" + box
 	for name, tc := range map[string]struct {
 		pane    scriptedSwitchPane
 		want    string
@@ -49,6 +51,21 @@ func TestSwitchTargetScreen(t *testing.T) {
 		"dialog without its title":        {pane: scriptedSwitchPane{frames: looks(1, top)}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
 		"dialog of an ever new process":   {pane: scriptedSwitchPane{frames: looks(1, shown), pid: countingPID()}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
 		"dialog of a process nobody sees": {pane: scriptedSwitchPane{frames: looks(1, shown), pid: func() (int, error) { return 0, errors.New("busy") }}, want: dialog, seconds: 2.75, reason: dialog, kept: true},
+
+		// Claude asks the second question only after somebody chose to copy the
+		// conversation. So its session is never stopped, also if the dialog is
+		// back after "Go Back", however long that shows.
+		"second question":                         {pane: scriptedSwitchPane{frames: looks(1, second)}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"second question without its title":       {pane: scriptedSwitchPane{frames: looks(1, second[strings.Index(second, "    Continue\n"):])}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"dialog, second question, dialog":         {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(4, second), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"second question on the look at the stop": {pane: scriptedSwitchPane{frames: slices.Concat(looks(6, shown), looks(1, second), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"second question, repainted, dialog":      {pane: scriptedSwitchPane{frames: slices.Concat(looks(2, second), looks(3, blank), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"second question, unreadable, dialog":     {pane: scriptedSwitchPane{frames: slices.Concat(looks(2, second), looks(3, paneUnreadFrame), looks(1, shown))}, want: dialog, seconds: 21, reason: dialog, kept: true},
+		"second question, answered":               {pane: scriptedSwitchPane{frames: append(looks(8, second), copied)}, want: inputBox, seconds: 6.75},
+		"both questions, answered":                {pane: scriptedSwitchPane{frames: slices.Concat(looks(3, shown), looks(4, second), looks(4, shown), looks(4, second), looks(1, copied))}, want: inputBox, seconds: 8.5},
+		"second question, answered late":          {pane: scriptedSwitchPane{frames: append(looks(70, second), copied)}, want: nothing, seconds: 21},
+		"second question, then gone":              {pane: scriptedSwitchPane{frames: append(looks(4, second), paneGoneFrame)}, want: gone, seconds: 1.25, reason: "target_gone"},
+		"second question quoted above the box":    {pane: scriptedSwitchPane{frames: looks(1, "● Claude shows this:\n"+second+"\n"+box)}, want: inputBox, seconds: 4.75},
 
 		"input box":                 {pane: scriptedSwitchPane{frames: looks(1, box)}, want: inputBox, seconds: 4.75},
 		"input box that comes late": {pane: scriptedSwitchPane{frames: append(looks(58, blank), box)}, want: inputBox, seconds: 19.25},
@@ -388,6 +405,14 @@ func TestSwitchAccountDialog_AnsweredBeforeTheStop(t *testing.T) {
 		require.NotContains(t, fields, "failure", name)
 	}
 
+	// Or the person has gone on to the second question by then.
+	s = newDialogSwitch(t, "going-on", slices.Concat(looks(6, shown), looks(3, copyQuestionScreen(t)), looks(1, box))...)
+	_, progress, err = s.run(t, HarnessSwitchOptions{})
+	require.NoError(t, err)
+	require.Zero(t, s.kills, "the session of whoever is answering was stopped")
+	require.Equal(t, "input_box", progress["target_screen"])
+	require.Equal(t, "personal", s.storedAccount(t))
+
 	// The same dialog, but of another process: it gets its own six looks.
 	s = newDialogSwitch(t, "restarted", shown)
 	pids := 0
@@ -402,6 +427,45 @@ func TestSwitchAccountDialog_AnsweredBeforeTheStop(t *testing.T) {
 	require.ErrorIs(t, err, ErrSwitchAccountDialog)
 	require.Equal(t, 1, s.kills)
 	require.InDelta(t, 2.75, switchExitNow().Sub(started).Seconds(), 0.001)
+}
+
+// With real panes: a target at the second question gets no key and isn't
+// stopped, because a person is answering. The switch still fails, and nothing it
+// says or saves names the login.
+func TestSwitchAccountDialog_LeavesTheSecondQuestionToThePerson(t *testing.T) {
+	skipIfNoTmuxBinary(t)
+	s := newDialogSwitch(t, "second-question")
+	nativeSwitchTargetPane = productionSwitchTargetPane
+	var target *Instance
+	var keys func() string
+	record := nativeSwitchStart
+	nativeSwitchStart = func(inst *Instance) error {
+		target, keys = startKeyLogPane(t, "claude", copyQuestionScreen(t))
+		inst.tmuxSession = target.tmuxSession
+		return record(inst)
+	}
+	result, progress, err := s.run(t, HarnessSwitchOptions{})
+	require.NotNil(t, target, "the target was never started")
+	require.ErrorIs(t, err, ErrSwitchAccountDialog)
+	require.ErrorContains(t, err, "a person is answering")
+	require.NotContains(t, err.Error(), accountDialogAddress)
+	require.False(t, result.Committed)
+	require.Zero(t, s.kills)
+	require.Empty(t, keys())
+	screen, captureErr := target.tmuxSession.CapturePaneFresh()
+	require.NoError(t, captureErr)
+	require.Contains(t, screen, "> Go Back")
+	require.Equal(t, []string{"personal"}, *s.starts)
+	require.Equal(t, "personal", s.storedAccount(t))
+	for _, fields := range []map[string]any{progress, lastSwitchReceipt(t, s.home)} {
+		require.Equal(t, "account_dialog", fields["reason_code"])
+		require.Equal(t, "account_dialog", fields["target_screen"])
+		require.Equal(t, "target_kept", fields["rollback"])
+		require.Equal(t, true, fields["account_committed"])
+	}
+	journal, err := json.Marshal(s.journal(t))
+	require.NoError(t, err)
+	require.NotContains(t, string(journal), accountDialogAddress)
 }
 
 // The journal can't be put back after such an answer. The session is left

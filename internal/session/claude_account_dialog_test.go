@@ -28,17 +28,42 @@ func accountDialogScreen(t *testing.T) string {
 	return string(screen)
 }
 
-// Nothing an agent sends may reach this dialog: not a message, not an Enter
-// pressed again, and not the keys that answer Claude's other menus on purpose.
-// "1" and Enter approve a permission, but here that Enter ends the session.
+// copyQuestionScreen is the real screen of the second question. Claude asks it
+// once "Copy to … and continue" was chosen at the dialog. "Go Back" is selected
+// and leads back to the dialog, so two Enters end the session.
+func copyQuestionScreen(t *testing.T) string {
+	t.Helper()
+	screen, err := os.ReadFile("../tmux/testdata/claude_account_copy_question.txt")
+	require.NoError(t, err)
+	return string(screen)
+}
+
+// copyQuestionScreens are ways that question can look.
+func copyQuestionScreens(t *testing.T) map[string]string {
+	shown := copyQuestionScreen(t)
+	return map[string]string{
+		"second question":                    shown,
+		"second question, ❯":                 strings.Replace(shown, "> Go", "❯ Go", 1),
+		"second question, Continue selected": strings.NewReplacer("  > Go", "    Go", "    Continue\n", "  > Continue\n").Replace(shown),
+		"second question, title off screen":  shown[strings.Index(shown, "with that account"):],
+		"second question, covered key hint":  strings.Replace(shown, "enter to confirm · esc to cancel", "Not answered yet · ↓ after a second", 1),
+		"second question, narrow pane": strings.NewReplacer("this session to", "this session\n  to", "in a new account", "in\n  a new account",
+			"including the files", "including\n  the files", "enter to confirm", "enter to\n  confirm").Replace(shown),
+	}
+}
+
+// Nothing an agent sends may reach this dialog or its second question: not a
+// message, not an Enter pressed again, and not the keys that answer Claude's
+// other menus on purpose. "1" and Enter approve a permission, but here that
+// Enter ends the session, or leads to where the next one does.
 func TestClaudeAccountDialog_NoKeyReachesIt(t *testing.T) {
 	shown := accountDialogScreen(t)
-	for marker, screen := range map[string]string{
-		">":                shown,
-		"❯":                strings.Replace(shown, "> Exit", "❯ Exit", 1),
-		"title off screen": shown[strings.Index(shown, "Started as"):],
-		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
-	} {
+	screens := copyQuestionScreens(t)
+	screens[">"] = shown
+	screens["❯"] = strings.Replace(shown, "> Exit", "❯ Exit", 1)
+	screens["title off screen"] = shown[strings.Index(shown, "Started as"):]
+	screens["covered key hint"] = strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1)
+	for marker, screen := range screens {
 		inst, keys := startKeyLogPane(t, "claude", screen)
 		pane := inst.tmuxSession
 		pinned, err := pane.PinForSend()
@@ -68,6 +93,9 @@ func TestClaudeAccountDialog_NoKeyReachesIt(t *testing.T) {
 
 func TestClaudeAccountDialog_NoEnterIfItComesUpDuringTyping(t *testing.T) {
 	assertNoEnterIfItComesUp(t, accountDialogScreen(t), "enter to confirm", "Claude menu")
+	for name, screen := range copyQuestionScreens(t) {
+		t.Run(name, func(t *testing.T) { assertNoEnterIfItComesUp(t, screen, "Go Back", "Claude menu") })
+	}
 }
 
 // The dialog as Claude really writes it was not recognized before, only a
@@ -89,6 +117,33 @@ func TestClaudeOwnershipDialog_RealScreen(t *testing.T) {
 	pane := ownershipTestPane{&scriptedSwitchPane{frames: []string{shown, moved}}}
 	HighlightClaudeCopy(pane)
 	require.Equal(t, []string{"Down", "Down"}, pane.keys, "the option to copy the conversation is highlighted, and not confirmed")
+}
+
+// The second question is part of the dialog for whoever waits for a person. The
+// helper that highlights the option to copy has nothing to do there, whichever
+// option is selected, and also if the question comes up between its two keys.
+func TestClaudeOwnershipDialog_SecondQuestion(t *testing.T) {
+	for name, screen := range copyQuestionScreens(t) {
+		require.True(t, ClaudeOwnershipDialog(screen), name)
+		require.False(t, ClaudeOwnershipDialog(screen+claudeSwitchFrame("")), "%s, quoted above the input box", name)
+		pane := ownershipTestPane{&scriptedSwitchPane{frames: []string{screen}}}
+		HighlightClaudeCopy(pane)
+		require.Empty(t, pane.keys, name)
+		pane = ownershipTestPane{&scriptedSwitchPane{frames: []string{accountDialogScreen(t), screen}}}
+		HighlightClaudeCopy(pane)
+		require.Equal(t, []string{"Down"}, pane.keys, "%s, after the first key", name)
+
+		// A switch that finds its source there leaves it alone, and says why.
+		source := &scriptedSwitchPane{frames: []string{screen}}
+		err := realWait(t, source, "claude")
+		require.ErrorContains(t, err, "Claude account choice required", name)
+		require.NotContains(t, err.Error(), accountDialogAddress, name)
+		require.Equal(t, 1, source.reads, name)
+		require.Empty(t, source.keys, name)
+		require.Empty(t, source.typed, name)
+		require.Zero(t, source.exitKeys, name)
+	}
+	require.False(t, ClaudeOwnershipDialog("  Copied to "+accountDialogAddress+". The original stays with the account that started it.\n"+claudeSwitchFrame("")))
 }
 
 // The screens a switch or a start answers by itself end in the same key hint,
@@ -173,6 +228,33 @@ func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
 			require.NoError(t, tc.send(), "one failed read is tried again")
 			require.Eventually(t, func() bool { return keys()[before:] == tc.keys }, 5*time.Second, 50*time.Millisecond, "the pane was not sent %q", tc.keys)
 		})
+	}
+
+	// The same with the dialog and its second question behind it: one failed read
+	// must not hide them.
+	for name, screen := range map[string]string{"dialog": accountDialogScreen(t), "second question": copyQuestionScreen(t)} {
+		inst, keys := startKeyLogPane(t, "claude", screen)
+		pane := inst.tmuxSession
+		pinned, err := pane.PinForSend()
+		require.NoError(t, err)
+		for send, run := range map[string]func() error{
+			"message":           func() error { return pane.SendKeysAndEnter("run the tests") },
+			"second Enter":      pinned.SendEnter,
+			"menu answer":       func() error { return pane.AnswerMenu("1") },
+			"menu answer Enter": pinned.AnswerMenuWithEnter,
+		} {
+			t.Run(name+", "+send, func(t *testing.T) {
+				before := len(keys())
+				plan("x")
+				require.ErrorContains(t, run(), "Claude menu", "one failed read")
+				plan("X")
+				err := run()
+				plan("")
+				require.ErrorContains(t, err, "could not be read")
+				time.Sleep(300 * time.Millisecond)
+				require.Empty(t, keys()[before:])
+			})
+		}
 	}
 
 	t.Run("after the text", func(t *testing.T) {

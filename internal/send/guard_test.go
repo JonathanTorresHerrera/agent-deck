@@ -250,27 +250,32 @@ func TestGuardComposerDraft_NonIntrospectablePaneWithForeignMarkerNeverClears(t 
 	}
 }
 
-// The account dialog has no input box, and its ">" row reads as none at all.
-// Nobody clears it while the guard holds, so it refuses at once and says menu.
+// The account dialog and its second question have no input box, and their ">"
+// row reads as none at all. Nobody clears them while the guard holds, so it
+// refuses at once and says menu.
 func TestGuardComposerDraft_RefusesAtClaudeAccountDialog(t *testing.T) {
-	screen, err := os.ReadFile("../tmux/testdata/claude_account_dialog.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, panes := range map[string][]string{
-		"> marker":         {string(screen)},
-		"❯ marker":         {strings.Replace(string(screen), "> Exit", "❯ Exit", 1)},
-		"after the draft":  {renderComposer("operator draft"), string(screen)},
-		"at the last look": {renderComposer("operator draft"), renderComposer("operator draft"), string(screen)},
+	for file, marked := range map[string]string{
+		"claude_account_dialog.txt":        "> Exit",
+		"claude_account_copy_question.txt": "> Go Back",
 	} {
-		hold := time.Minute
-		if name == "at the last look" {
-			hold = 0
-			panes = panes[1:]
+		data, err := os.ReadFile("../tmux/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
 		}
-		res := GuardComposerDraft(&fakeGuardTarget{captures: panes}, ComposerGuardOptions{HoldWait: hold, PollInterval: time.Millisecond})
-		if !res.Refused || !res.Menu || res.ComposerPasteMarkerFree {
-			t.Errorf("%s: guard = %+v, want a refusal that says menu", name, res)
+		screen, draft := string(data), renderComposer("operator draft")
+		for name, tc := range map[string]struct {
+			panes []string
+			hold  time.Duration
+		}{
+			"> marker":         {[]string{screen}, 10 * time.Second},
+			"❯ marker":         {[]string{strings.Replace(screen, marked, strings.Replace(marked, ">", "❯", 1), 1)}, 10 * time.Second},
+			"after the draft":  {[]string{draft, screen}, 10 * time.Second},
+			"at the last look": {[]string{draft, screen}, 0},
+		} {
+			res := GuardComposerDraft(&fakeGuardTarget{captures: tc.panes}, ComposerGuardOptions{HoldWait: tc.hold, PollInterval: time.Millisecond})
+			if !res.Refused || !res.Menu || res.ComposerPasteMarkerFree || (tc.hold > 0 && res.Held >= tc.hold) {
+				t.Errorf("%s, %s: guard = %+v, want a refusal at once that says menu", file, name, res)
+			}
 		}
 	}
 }
