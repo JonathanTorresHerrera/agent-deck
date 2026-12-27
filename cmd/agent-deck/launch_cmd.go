@@ -84,9 +84,7 @@ func launchMessageStopped(storage *session.Storage, id, launchKey string) {
 // sendLaunchMessage sends a --no-wait launch's message to the session's pane
 // and checks that the agent took it. A message that Claude's folder-trust
 // prompt, an unconfirmed Claude pane or a look at the Codex pane stopped returns
-// an error that says so (core.MessageStopped). If Claude has ended when the check
-// types the message again, the error is tmux.ErrCaptureGone, which is a failed
-// start.
+// an error that says so (core.MessageStopped).
 func sendLaunchMessage(pane sendRetryTarget, tool, message string) error {
 	if session.IsCodexCompatible(tool) {
 		return sendCodexLaunchMessage(pane, message)

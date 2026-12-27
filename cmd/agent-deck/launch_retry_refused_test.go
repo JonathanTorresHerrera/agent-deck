@@ -180,9 +180,10 @@ func TestLaunchRetryRefused_OtherErrorsAreLeftToThePoll(t *testing.T) {
 	}
 }
 
-// A retry that finds Claude's pane gone is no stopped message: Claude has ended,
-// so the launch failed. The check doesn't look at the pane again, and doesn't
-// warn about a welcome screen that isn't there.
+// A retry that finds Claude's pane gone ends the check with a warning that says
+// so, and not one about a welcome screen that isn't there. An error would undo a
+// launch with --startup-query, and remove its new worktree with whatever Claude
+// has written there.
 func TestLaunchRetryRefused_ByAPaneThatIsGone(t *testing.T) {
 	const msg = "explain this code"
 	unread, typed := fmt.Errorf("%w: can't find pane: %%1: %w", tmux.ErrClaudeScreenUnread, tmux.ErrCaptureGone),
@@ -204,27 +205,19 @@ func TestLaunchRetryRefused_ByAPaneThatIsGone(t *testing.T) {
 				retryErr:            tc.refusal,
 			}
 			var warn bytes.Buffer
-			err := verifyPromptConsumedAfterLaunchAttributed(pane, tc.message, true, 20*time.Millisecond, time.Millisecond, &warn)
-			if !errors.Is(err, tmux.ErrCaptureGone) {
-				t.Fatalf("err = %v, want the pane that is gone", err)
+			if err := verifyPromptConsumedAfterLaunchAttributed(pane, tc.message, true, 20*time.Millisecond, time.Millisecond, &warn); err != nil {
+				t.Errorf("err = %v, want none", err)
 			}
 			if sent := pane.sends.Load() + pane.enters.Load(); !pane.retried.Load() || sent != 1 {
 				t.Errorf("retried %v with %d send(s), want one refused retry", pane.retried.Load(), sent)
 			}
-			if looks := pane.looksAfter.Load(); looks != 0 || warn.Len() != 0 {
-				t.Errorf("%d look(s) after the retry and warning %q, want neither", looks, warn.String())
+			if looks := pane.looksAfter.Load(); looks != 0 {
+				t.Errorf("%d look(s) after the retry, want none", looks)
 			}
-			assertFailedStart(t, err)
+			if got := warn.String(); !strings.Contains(got, "Claude has ended") || strings.Count(got, "\n") != 1 {
+				t.Errorf("warning %q, want one line that says that Claude has ended", got)
+			}
 		})
-	}
-}
-
-// assertFailedStart checks that a launch whose Claude pane is gone fails with
-// err, and doesn't report a session that started without its message.
-func assertFailedStart(t *testing.T, err error) {
-	t.Helper()
-	if messageErr, startErr := splitLaunchSendStop(err, true); messageErr != nil || startErr != err {
-		t.Errorf("message error %v, start error %v; want only a start error", messageErr, startErr)
 	}
 }
 

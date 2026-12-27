@@ -60,11 +60,10 @@ const (
 //
 // This is best-effort verification layered on top of the existing --no-wait
 // contract, so it returns an error only for a message that was stopped
-// (core.MessageStopped), and for a retry that finds Claude's pane gone
-// (tmux.ErrCaptureGone). What stops a message here is Claude's folder-trust
-// prompt, on the pane or refusing the retry (tmux.ErrClaudeTrustPromptAfterText),
-// or a retry refused because the session's Claude pane can't be confirmed. Every
-// other outcome is a warning.
+// (core.MessageStopped): Claude's folder-trust prompt, on the pane or refusing
+// the retry (tmux.ErrClaudeTrustPromptAfterText), or a retry refused because
+// the session's Claude pane can't be confirmed. Every other outcome is a
+// warning, also that Claude has ended.
 func verifyPromptConsumedAfterLaunch(
 	target sendRetryTarget,
 	message string,
@@ -144,8 +143,11 @@ func verifyPromptConsumedAfterLaunchAttributed(
 		return nil
 	}
 	if errors.Is(retryErr, tmux.ErrCaptureGone) {
-		// Claude has ended. There is nothing left to poll.
-		return retryErr
+		// There is nothing left to poll. This is no error, because that would undo
+		// a launch with --startup-query, and remove its new worktree with whatever
+		// Claude has written there by now.
+		warnClaudeEnded(warn)
+		return nil
 	}
 	// A refused retry submitted nothing, whatever the pane shows next. Any
 	// other send error is left to the poll. So is a screen that couldn't be read
@@ -203,6 +205,14 @@ func warnUnknown(warn io.Writer) {
 func warnClaudeMenu(warn io.Writer) {
 	if warn != nil {
 		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: a Claude menu opened before it could be confirmed; answer the menu, then check the session before you send the prompt again")
+	}
+}
+
+// warnClaudeEnded reports that Claude's pane is gone. Enter was pressed once
+// already, so Claude can have had the prompt before it ended.
+func warnClaudeEnded(warn io.Writer) {
+	if warn != nil {
+		fmt.Fprintln(warn, "warning: launch prompt delivery unknown: the session's Claude has ended")
 	}
 }
 
