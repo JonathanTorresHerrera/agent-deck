@@ -1,0 +1,118 @@
+package tmux
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// accountDialogScreen is a real screen: Claude resumed a conversation that
+// another login started. "Exit Claude Code" is selected, so any Enter ends the
+// session. Its options have no numbers and its key hint is in lower case. The
+// blank rows were taken out, and so was the address.
+func accountDialogScreen(t *testing.T) string {
+	t.Helper()
+	screen, err := os.ReadFile("testdata/claude_account_dialog.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(screen)
+}
+
+// selectAccountOption moves the marker from "Exit Claude Code" to option.
+func selectAccountOption(screen, option string) string {
+	return strings.Replace(strings.Replace(screen, "> Exit", "  Exit", 1), "  "+option, "> "+option, 1)
+}
+
+// accountDialogScreens are screens on which that dialog waits for an answer.
+func accountDialogScreens(t *testing.T) map[string]string {
+	shown := accountDialogScreen(t)
+	rows := strings.Split(strings.TrimSuffix(shown, "\n"), "\n")
+	return map[string]string{
+		"real screen":             shown,
+		"❯ marker":                strings.Replace(shown, "> Exit", "❯ Exit", 1),
+		"marker, no-break space":  strings.Replace(shown, "> Exit", "❯\u00a0Exit", 1),
+		"blank rows between":      strings.Join(rows, "\n\n") + "\n\n\n",
+		"second option selected":  selectAccountOption(shown, "Change login"),
+		"last option selected":    selectAccountOption(shown, "Copy to"),
+		"upper-case hint":         strings.Replace(shown, "enter to confirm · esc to exit", "Enter to confirm · Esc to exit", 1),
+		"coloured":                strings.Replace(shown, "> Exit Claude Code", "\x1b[36m> \x1b[1mExit Claude\x1b[22m Code\x1b[39m", 1),
+		"exit key pressed once":   strings.Replace(shown, "enter to confirm · esc to exit", "Press Ctrl-C again to exit", 1),
+		"below an old input box":  strings.Repeat("─", 40) + "\n❯ \n" + strings.Repeat("─", 40) + "\n" + shown,
+		"below the quoted dialog": "● Claude shows this:\n" + shown + "\n● Done.\n\n" + shown,
+		"wrapped at 24 columns": "  This session belongs\n  to another account\n  Started as    another\n  account\n" +
+			"  Logged in as\n  someone@example.com\n  > Exit Claude Code\n    Change login\n    Copy to\n" +
+			"    someone@example.com\n    and continue\n  enter to confirm · esc\n  to exit\n",
+		"wrapped at 14 columns": "  This session\n  belongs to\n  another\n  account\n  Started as\n  another\n  account\n" +
+			"  Logged in as\n  someone@exam\nple.com\n  > Exit Claude\n    Code\n    Change\n    login\n    Copy to\n    someone@ex\nample.com\n" +
+			"    and\n    continue\n  enter to\n  confirm ·\n  esc to exit\n",
+	}
+}
+
+// accountDialogQuotes are screens that only contain the dialog's words. A
+// message to such a session must get through.
+func accountDialogQuotes(t *testing.T) map[string]string {
+	shown := accountDialogScreen(t)
+	rule := strings.Repeat("─", 40) + "\n"
+	footer := "  ? for shortcuts\n"
+	typed := strings.TrimSpace(shown[strings.Index(shown, "This session"):])
+	return map[string]string{
+		"quoted in a reply":                  "● Claude shows this:\n" + shown + "\n" + rule + "❯ \n" + rule + footer,
+		"quoted in a reply, > box":           "● Claude shows this:\n" + shown + "\n" + rule + "> \n" + rule + footer,
+		"quoted in a reply, shell mode":      "● Claude shows this:\n" + shown + "\n" + rule + "!\u00a0ls\n" + rule + "  ! for shell mode\n",
+		"title quoted in a reply":            "● It says \"This session belongs to another account\".\n\n" + rule + "❯ \n" + rule + footer,
+		"hint quoted in a reply":             "❯ what does it say?\n\n● It ends with \"enter to confirm · esc to exit\".\n\n" + rule + "❯ \n" + rule + footer,
+		"hint as the reply's last words":     "● Press enter to confirm\n" + rule + "❯ yes\n" + rule + footer,
+		"typed in the input box":             "● Done.\n\n" + rule + "❯ " + strings.ReplaceAll(typed, "\n", "\n  ") + "\n" + rule + footer,
+		"typed in the input box, > box":      "● Done.\n\n" + rule + "> " + strings.ReplaceAll(typed, "\n", "\n  ") + "\n" + rule + footer,
+		"hint typed in the input box":        "● Done.\n\n" + rule + "❯ press enter to confirm\n" + rule + footer,
+		"hint typed on the box's second row": "● Done.\n\n" + rule + "❯ It says:\n  > enter to confirm · esc to exit\n  What now?\n" + rule + footer,
+	}
+}
+
+func TestClaudeMenuOpen_AccountDialog(t *testing.T) {
+	for name, screen := range accountDialogScreens(t) {
+		if !ClaudeMenuOpen(screen) {
+			t.Errorf("%s: not reported as an open menu:\n%s", name, screen)
+		}
+	}
+	for name, screen := range accountDialogQuotes(t) {
+		if ClaudeMenuOpen(screen) {
+			t.Errorf("%s: reported as an open menu:\n%s", name, screen)
+		}
+	}
+}
+
+// Claude has written its key hints with a capital and without one. Both mean
+// the same menu.
+func TestClaudeMenuOpen_KeyHintsInAnyCase(t *testing.T) {
+	const options = " Which one?\n ❯ First\n   Second\n\n"
+	for _, hint := range []string{
+		" Enter to select · Esc to cancel\n",
+		" enter to select · esc to cancel\n",
+		" Enter to confirm · Esc to cancel\n",
+		" enter to confirm · esc to cancel\n",
+		" enter to\n confirm · esc\n to cancel\n",
+		" no, and tell Claude what to do differently\n",
+	} {
+		if !ClaudeMenuOpen(options + hint) {
+			t.Errorf("not reported as an open menu with the hint %q", hint)
+		}
+	}
+	if ClaudeMenuOpen(options) {
+		t.Error("two rows without a key hint or numbers were reported as a menu")
+	}
+}
+
+func TestClaudeTrustPromptOpen_KeyHintInAnyCase(t *testing.T) {
+	const options = " > No, exit\n   Yes, I trust this folder\n\n"
+	border := strings.Repeat("─", 40)
+	for _, hint := range []string{" enter to confirm · esc to cancel\n", " enter to confirm ·\n esc to cancel\n", " press ctrl-c again to exit\n"} {
+		if !ClaudeTrustPromptOpen(options + hint) {
+			t.Errorf("the prompt was missed with the hint %q", hint)
+		}
+		if ClaudeTrustPromptOpen(options + hint + border + "\n❯ \n" + border + "\n") {
+			t.Errorf("a prompt quoted above the input box was taken for an open one, with the hint %q", hint)
+		}
+	}
+}
