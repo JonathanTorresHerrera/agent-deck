@@ -3,6 +3,10 @@ package session
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
@@ -11,15 +15,41 @@ import (
 // A switch starts the target account's Claude and then looks at its screen for
 // a while. Claude can't resume the conversation by itself if another login
 // started it. It shows a dialog instead (tmux.ClaudeAccountDialog), and the
-// session is not at work on the new account, whatever its record says.
+// session is not at work on the new account, whatever its record says. Nor is
+// it if that Claude ends right away.
 
-// SwitchReasonAccountDialog is the reason_code of a switch that failed because
-// the target's Claude stopped at its account dialog.
-const SwitchReasonAccountDialog = "account_dialog"
+// The reason_code of a switch whose target was started and is not at work.
+const (
+	// SwitchReasonAccountDialog: it stopped at Claude's account dialog.
+	SwitchReasonAccountDialog = "account_dialog"
+	// SwitchReasonTargetGone: it ended.
+	SwitchReasonTargetGone = "target_gone"
+)
 
-// ErrSwitchAccountDialog is wrapped by the error of such a switch. The dialog
-// is never answered, and its text, which names a login, is never repeated.
-var ErrSwitchAccountDialog = errors.New("the target account's Claude did not resume the conversation: it asks a person what to do with a conversation that belongs to another account, and nothing was answered")
+// ErrSwitchAccountDialog and ErrSwitchTargetGone are wrapped by the errors of
+// such switches. The dialog is never answered, and its text, which names a
+// login, is never repeated.
+var (
+	ErrSwitchAccountDialog = errors.New("the target account's Claude did not resume the conversation: it asks a person what to do with a conversation that belongs to another account, and nothing was answered")
+	ErrSwitchTargetGone    = errors.New("the target account's Claude ended right after it was started")
+)
+
+// What a switch saw on its target's screen: the receipts' "target_screen". It
+// is empty if the switch did not look.
+const (
+	// SwitchTargetInputBox: an input box that stayed. It doesn't say whose
+	// conversation it belongs to.
+	SwitchTargetInputBox = "input_box"
+	// SwitchTargetNothing: neither an input box nor the dialog came up in time,
+	// or the screen could not be read. Claude may still be starting, or ask
+	// something else.
+	SwitchTargetNothing = "nothing_in_time"
+	// SwitchTargetGone: the target's tmux session, or the process in its pane,
+	// has ended.
+	SwitchTargetGone = "gone"
+	// SwitchTargetAccountDialog: Claude's account dialog.
+	SwitchTargetAccountDialog = "account_dialog"
+)
 
 // What a switch did with the session after its target failed to come up. This
 // is the receipts' "rollback".
@@ -31,27 +61,50 @@ const (
 	// SwitchRollbackSourceStartFailed: the record is back on the source
 	// account, but the session is stopped.
 	SwitchRollbackSourceStartFailed = "source_start_failed"
-	// SwitchRollbackTargetStopped: the session is stopped, and its record could
-	// not be put back. It names the target account, or whatever has been
-	// written to it since.
+	// SwitchRollbackTargetStopped: the target's tmux session is gone, the record
+	// was not put back, and nothing was started. Either the record could not be
+	// put back, or a process of the target may still run. The record names the
+	// target account, or whatever has been written to it since.
 	SwitchRollbackTargetStopped = "target_stopped"
-	// SwitchRollbackTargetKept: the target's Claude still shows its dialog, and
-	// the record was not put back. As above, it can have changed since.
+	// SwitchRollbackTargetKept: the target's Claude was left as it is, and the
+	// record was not put back. As above, it can have changed since.
 	SwitchRollbackTargetKept = "target_kept"
 )
 
+// What only a switch's journal says about its way back. They are written before
+// the step they stand for can go wrong, so a command that is killed on its way
+// leaves one of them, and otherwise a SwitchRollback constant follows.
 const (
-	switchTargetWait = 15 * time.Second
-	// The target's screen is drawn piece by piece: a restored conversation can
-	// show an input box right before the dialog. So the box must stay for a
-	// while, and the dialog must be there on two looks in a row.
-	switchTargetReadyLooks  = 6
-	switchTargetDialogLooks = 2
+	// switchRollbackBegun: the target is about to be stopped, or has ended. The
+	// record still names it.
+	switchRollbackBegun = "started"
+	// switchRollbackRecordRestored: the record names the source again, and the
+	// source is about to be started.
+	switchRollbackRecordRestored = "record_restored"
+)
+
+const (
+	// How long a switch waits for an input box or the dialog to come up, and how
+	// much longer at most until what came up has stayed for its looks.
+	switchTargetWait   = 15 * time.Second
+	switchTargetSettle = 6 * time.Second
+
+	// How many looks in a row, one every switchPoll, make sure of what is on
+	// screen. Claude draws a restored conversation piece by piece, and an input
+	// box can be there seconds before the dialog. The dialog stops a session, so
+	// one that is only quoted there for a moment must not count. A dialog that
+	// never shows all of itself, or whose process can't be told, is reported
+	// after twice its looks, but its session isn't stopped.
+	switchTargetReadyLooks  = 20
+	switchTargetDialogLooks = 6
+	switchTargetGoneLooks   = 2
 )
 
 type switchTargetPane interface {
 	CapturePaneFresh() (string, error)
 	ProbeExists() (bool, error)
+	ProbePaneDead() (bool, error)
+	PanePID() (int, error)
 }
 
 // Seams, as in harness_switch.go. nativeSwitchTargetPane is nil for a target
@@ -75,71 +128,177 @@ var (
 	}
 )
 
-// targetStoppedAtAccountDialog looks at the target's pane until it shows the
-// account dialog or an input box, or is gone, but no longer than
-// switchTargetWait. It only looks. Anything but the dialog leaves the switch
-// as it was before: its readiness is pending.
-func targetStoppedAtAccountDialog(pane switchTargetPane) bool {
-	deadline := switchExitNow().Add(switchTargetWait)
-	ready, dialog := 0, 0
+// switchTargetLook is one look at the target's pane. seen is a SwitchTarget
+// constant, but "" if there was neither an input box nor the dialog. pid is the
+// pane's process if the dialog is there from its title to its key hint, which is
+// what a stop needs, and 0 otherwise.
+type switchTargetLook struct {
+	seen string
+	pid  int
+}
+
+func lookAtSwitchTarget(pane switchTargetPane) switchTargetLook {
+	// A pane can outlive its process, with the last screen still on it.
+	if dead, err := pane.ProbePaneDead(); err == nil && dead {
+		return switchTargetLook{seen: SwitchTargetGone}
+	}
+	raw, err := pane.CapturePaneFresh()
+	if err != nil {
+		if exists, probeErr := pane.ProbeExists(); probeErr == nil && !exists {
+			return switchTargetLook{seen: SwitchTargetGone}
+		}
+		return switchTargetLook{}
+	}
+	if dialog, open := tmux.DetectClaudeAccountDialog(raw); open {
+		look := switchTargetLook{seen: SwitchTargetAccountDialog}
+		if pid, err := pane.PanePID(); err == nil && dialog.LoggedInAs != "" {
+			look.pid = pid
+		}
+		return look
+	}
+	if atBox, _ := switchComposerReady(raw, "claude"); atBox {
+		return switchTargetLook{seen: SwitchTargetInputBox}
+	}
+	return switchTargetLook{}
+}
+
+// watchSwitchTarget looks at the target's pane until one thing has been there
+// for its looks, or until waitUntil, if neither an input box nor the dialog is
+// there then. It only looks. The dialog comes with the pid of the process that
+// showed all of it on every one of its looks, or 0 if none did.
+func watchSwitchTarget(pane switchTargetPane, waitUntil time.Time) switchTargetLook {
+	var last switchTargetLook
+	same, whole := 0, 0 // looks in a row that saw the same, and the whole dialog of one process
 	for {
-		raw, err := pane.CapturePaneFresh()
-		if err != nil {
-			ready, dialog = 0, 0
-			if exists, probeErr := pane.ProbeExists(); probeErr == nil && !exists {
-				return false
+		look := lookAtSwitchTarget(pane)
+		if look.seen != last.seen {
+			same = 0
+		}
+		if look != last {
+			whole = 0
+		}
+		same++
+		if look.pid != 0 {
+			whole++
+		}
+		last = look
+		now := switchExitNow()
+		switch look.seen {
+		case SwitchTargetGone:
+			if same == switchTargetGoneLooks {
+				return look
 			}
-		} else if _, open := tmux.DetectClaudeAccountDialog(raw); open {
-			ready = 0
-			if dialog++; dialog == switchTargetDialogLooks {
-				return true
+		case SwitchTargetInputBox:
+			if same == switchTargetReadyLooks {
+				return look
 			}
-		} else {
-			dialog = 0
-			if atBox, _ := switchComposerReady(raw, "claude"); !atBox {
-				ready = 0
-			} else if ready++; ready == switchTargetReadyLooks {
-				return false
+		case SwitchTargetAccountDialog:
+			if whole == switchTargetDialogLooks {
+				return look
+			}
+			if same == 2*switchTargetDialogLooks || !now.Before(waitUntil.Add(switchTargetSettle)) {
+				return switchTargetLook{seen: look.seen}
+			}
+		default:
+			if !now.Before(waitUntil) {
+				return switchTargetLook{seen: SwitchTargetNothing}
 			}
 		}
-		// A dialog seen for the first time gets its second look.
-		if dialog == 0 && !switchExitNow().Before(deadline) {
-			return false
+		if !now.Before(waitUntil.Add(switchTargetSettle)) {
+			return switchTargetLook{seen: SwitchTargetNothing}
 		}
 		switchExitSleep(switchPoll)
 	}
 }
 
-// failSwitchAtAccountDialog ends a switch whose target stopped at the account
-// dialog. It stops that Claude, without a key, and gives the session back to
-// its source account. If the session's record has changed since the switch
-// wrote it, or if that Claude can't be stopped, giving it back isn't safe, and
-// the session is left as it is. It returns what the caller's error says.
-func failSwitchAtAccountDialog(storage *Storage, inst *Instance, pane switchTargetPane, j *switchJournal, result *HarnessSwitchResult) error {
-	// This look comes before the stop. A stopped target whose record can't be
-	// put back is worse than one that waits for a person.
-	if err := confirmSwitchTargetRecorded(storage, result, j); err != nil {
-		return keepSwitchTarget(j, result, fmt.Errorf("the session was left as it is, because its record changed during the switch: %w", err))
+// settleNativeClaudeTarget watches the target a switch has just started, and
+// ends the switch if that target stopped at the account dialog or is gone: it
+// stops what is left of it, without a key, and gives the session back to its
+// source account. It returns the switch's error, or nil for a switch that stays
+// pending.
+func settleNativeClaudeTarget(storage *Storage, inst *Instance, pane switchTargetPane, journalPath string, j *switchJournal, result *HarnessSwitchResult) error {
+	// The record already names the target, so the journal has nothing left to
+	// wait for. If it stayed committed and the command were killed during the
+	// watch, the session's next switch, to whichever account, would only confirm
+	// this one. A failed save is reported when the caller completes the switch.
+	if result.nativeStorageAcknowledgement && completeNativeHarnessSwitchJournal(result) == nil {
+		j.State = switchCompleted
 	}
-	if err := nativeSwitchKillTarget(inst); err != nil {
-		// If the pane is gone all the same, the session is no longer at the
-		// dialog, and only the way back is left. Should a process of the target
-		// have survived, the source's start refuses by itself.
-		if exists, probeErr := pane.ProbeExists(); probeErr != nil || exists {
-			return keepSwitchTarget(j, result, fmt.Errorf("the session was left as it is, because that Claude could not be stopped: %w", err))
+	waitUntil := switchExitNow().Add(switchTargetWait)
+	for {
+		look := watchSwitchTarget(pane, waitUntil)
+		result.TargetScreen = look.seen
+		if look.seen != SwitchTargetAccountDialog && look.seen != SwitchTargetGone {
+			return nil
 		}
+		changed, err := failSwitchAtTarget(storage, inst, pane, look, journalPath, j, result)
+		if !changed {
+			return err
+		}
+		switchExitSleep(switchPoll)
 	}
-	if err := rollBackNativeClaudeSwitch(storage, inst, j, result, "target stopped at Claude's account dialog"); err != nil {
-		return fmt.Errorf("%w; %w", ErrSwitchAccountDialog, err)
-	}
-	return fmt.Errorf("%w; the session was put back on its source account and started again", ErrSwitchAccountDialog)
 }
 
-func keepSwitchTarget(j *switchJournal, result *HarnessSwitchResult, why error) error {
-	result.Committed = false
-	result.Rollback = SwitchRollbackTargetKept
-	j.Failure = "target stopped at Claude's account dialog; " + why.Error()
-	return fmt.Errorf("%w; %w", ErrSwitchAccountDialog, why)
+// failSwitchAtTarget ends a switch whose target is at the account dialog or
+// gone, as look says. Giving the session back isn't safe if its record has
+// changed since the switch wrote it, or if its Claude can't be stopped. The
+// session is then left as it is. If the last look before the stop doesn't see
+// what look saw, nothing is done, and changed is true: a person has answered the
+// dialog, or started the session again.
+func failSwitchAtTarget(storage *Storage, inst *Instance, pane switchTargetPane, look switchTargetLook, journalPath string, j *switchJournal, result *HarnessSwitchResult) (changed bool, err error) {
+	cause, failed, left := ErrSwitchAccountDialog, "target stopped at Claude's account dialog", SwitchRollbackTargetKept
+	if look.seen == SwitchTargetGone {
+		cause, failed, left = ErrSwitchTargetGone, "target ended after its start", SwitchRollbackTargetStopped
+	}
+	leave := func(rollback string, why error) error {
+		result.Committed = false
+		result.Rollback = rollback
+		j.Failure = failed + "; " + why.Error()
+		return fmt.Errorf("%w; %w", cause, why)
+	}
+
+	// This check comes before the stop. A stopped target whose record can't be
+	// put back is worse than one that waits for a person.
+	if err := confirmSwitchTargetRecorded(storage, result, j); err != nil {
+		return false, leave(left, fmt.Errorf("the session was left as it is, because its record changed during the switch: %w", err))
+	}
+	if look.seen == SwitchTargetAccountDialog && look.pid == 0 {
+		return false, leave(left, errors.New("the session was left as it is, because the dialog was never on screen as a whole, or its process could not be told"))
+	}
+	// From here on, a command that is killed must not leave a journal that a
+	// later switch takes for a completed one.
+	before := *j
+	if err := noteSwitchRollback(journalPath, j, switchRollbackBegun, failed); err != nil {
+		*j = before
+		return false, leave(left, fmt.Errorf("the session was left as it is, because the switch's journal could not be saved: %w", err))
+	}
+	if lookAtSwitchTarget(pane) != look {
+		*j = before
+		if err := writeSwitchJournal(journalPath, j); err != nil {
+			return false, leave(SwitchRollbackTargetKept, fmt.Errorf("its screen changed before it was stopped, so the session was left as it is, but the switch's journal could not be saved: %w", err))
+		}
+		return true, nil
+	}
+	if err := nativeSwitchKillTarget(inst); err != nil {
+		// Whatever the pane shows, a process of the target may still run. Two
+		// Claudes must not have one conversation, so the source isn't started.
+		if exists, probeErr := pane.ProbeExists(); look.seen == SwitchTargetAccountDialog && (probeErr != nil || exists) {
+			return false, leave(SwitchRollbackTargetKept, fmt.Errorf("the session was left as it is, because that Claude could not be stopped: %w", err))
+		}
+		return false, leave(SwitchRollbackTargetStopped, fmt.Errorf("the session was not started again, because a process of that Claude may still run: %w", err))
+	}
+	if err := rollBackNativeClaudeSwitch(storage, inst, journalPath, j, result, failed); err != nil {
+		return false, fmt.Errorf("%w; %w", cause, err)
+	}
+	return false, fmt.Errorf("%w; the session was put back on its source account and started again", cause)
+}
+
+// noteSwitchRollback saves in the switch's journal that the switch failed and
+// how far its way back is. A failed journal never stands in for a switch, and
+// never blocks the session's next one.
+func noteSwitchRollback(journalPath string, j *switchJournal, step, failed string) error {
+	j.State, j.Rollback, j.Failure = switchFailed, step, failed
+	return writeSwitchJournal(journalPath, j)
 }
 
 // confirmSwitchTargetRecorded checks that storage still holds the target this
@@ -154,7 +313,7 @@ func confirmSwitchTargetRecorded(storage *Storage, result *HarnessSwitchResult, 
 // rollBackNativeClaudeSwitch gives a session whose target did not come up back
 // to its source account: first the record, then the source's Claude. The
 // target must not run anymore. failed starts the journal's failure text.
-func rollBackNativeClaudeSwitch(storage *Storage, inst *Instance, j *switchJournal, result *HarnessSwitchResult, failed string) error {
+func rollBackNativeClaudeSwitch(storage *Storage, inst *Instance, journalPath string, j *switchJournal, result *HarnessSwitchResult, failed string) error {
 	result.Committed = false
 	inst.Account = result.OldAccount
 	inst.ClaudeTranscriptPath = cleanJournalTranscript(j.SourcePath)
@@ -166,12 +325,54 @@ func rollBackNativeClaudeSwitch(storage *Storage, inst *Instance, j *switchJourn
 		return fmt.Errorf("the session is stopped, and its record could not be put back on its source account: %w", err)
 	}
 	result.AccountCommitted = false
+	// Only for a command that is killed now. The caller saves how it ended.
+	_ = noteSwitchRollback(journalPath, j, switchRollbackRecordRestored, failed+"; source account restored")
 	if err := startNativeSwitchInstance(inst); err != nil {
 		result.Rollback = SwitchRollbackSourceStartFailed
 		j.Failure = fmt.Sprintf("%s; source rollback failed: %v", failed, err)
 		return fmt.Errorf("the session was put back on its source account, but did not start again: %w", err)
 	}
 	result.Rollback = SwitchRollbackSourceStarted
-	j.Failure = failed + "; source account restored"
+	return nil
+}
+
+// checkNoSwitchLeftStopped refuses to call a stopped session switched because
+// its record names the account already, if the switch that wrote that record
+// failed and could not put it back, or was killed before it did. A session that
+// has been started since is later than that switch's journal.
+func checkNoSwitchLeftStopped(inst *Instance) error {
+	if nativeSwitchRunning(inst) {
+		return nil
+	}
+	root, err := runtimeDataPath("harness-switch")
+	if err != nil {
+		return err
+	}
+	names, err := fs.Glob(os.DirFS(root), switchOperationID(inst.ID)+"-*.json")
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if strings.Contains(name, ".superseded-") {
+			continue // history, see laterSwitchJournalPath
+		}
+		path := filepath.Join(root, name)
+		j, err := loadSwitchJournal(path)
+		if err != nil {
+			return err
+		}
+		if j == nil || j.State != switchFailed || (j.Rollback != switchRollbackBegun && j.Rollback != SwitchRollbackTargetStopped) ||
+			j.Target.Account != inst.Account || !j.UpdatedAt.After(inst.LastStartedAt) {
+			continue
+		}
+		if later, err := laterSwitchJournalPath(inst.ID, path, j); err != nil {
+			return err
+		} else if later != "" {
+			continue
+		}
+		source := displaySwitchAccount(j.Source.Account)
+		return fmt.Errorf("the session is stopped, and its record names %q only because an earlier switch from %q did not work and could not be undone: switch it to %q, or start it as it is",
+			displaySwitchAccount(j.Target.Account), source, source)
+	}
 	return nil
 }

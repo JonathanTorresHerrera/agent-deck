@@ -169,6 +169,8 @@ func (r *SSHRunner) SwitchPreview(ctx context.Context, sessionID, harness, accou
 // A pending result exits 0 and is returned as-is. A failed switch exits 1
 // with a JSON error body; that body is decoded and returned alongside the
 // error so callers can report recovery_required and the remote's message.
+//
+// Only ctx bounds it, so ctx needs a deadline.
 func (r *SSHRunner) SwitchSession(ctx context.Context, sessionID, harness, account string, confirmContextLoss bool) (*RemoteSwitchResult, error) {
 	if err := validateRemoteSwitchRequest(sessionID, harness, account); err != nil {
 		return nil, err
@@ -177,7 +179,9 @@ func (r *SSHRunner) SwitchSession(ctx context.Context, sessionID, harness, accou
 	if confirmContextLoss {
 		args = append(args, "--confirm-context-loss")
 	}
-	output, runErr := r.Run(ctx, append(args, "--json")...)
+	// Not Run: its timeout suits a quick command. A switch stops the session,
+	// starts it again and watches its screen, and must not be cut off halfway.
+	output, runErr := r.run(ctx, append(args, "--json")...)
 	var result RemoteSwitchResult
 	if err := decodeRemoteJSON(output, &result); err != nil {
 		if runErr != nil {

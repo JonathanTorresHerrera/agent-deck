@@ -18,12 +18,33 @@ func TestSwitchAccountFailureFields(t *testing.T) {
 	want := map[string]any{"attempt_id": "sw-1", "operation_id": "op-1", "account_committed": false, "record_only": false, "transcript_installed": true}
 	require.Equal(t, want, switchAccountFailureFields(failedSwitch(progress, errors.New("disk full"))))
 
-	progress.ReasonCode, progress.Rollback = session.SwitchReasonAccountDialog, session.SwitchRollbackSourceStarted
-	want["reason_code"], want["rollback"] = "account_dialog", "source_started"
-	failure := failedSwitch(progress, session.ErrSwitchAccountDialog)
-	require.Equal(t, want, switchAccountFailureFields(failure))
+	for _, tc := range []struct {
+		cause          error
+		reason, screen string
+	}{
+		{session.ErrSwitchAccountDialog, "account_dialog", "account_dialog"},
+		{session.ErrSwitchTargetGone, "target_gone", "gone"},
+	} {
+		progress.ReasonCode, progress.TargetScreen, progress.Rollback = tc.reason, tc.screen, session.SwitchRollbackSourceStarted
+		want["reason_code"], want["target_screen"], want["rollback"] = tc.reason, tc.screen, "source_started"
+		failure := failedSwitch(progress, tc.cause)
+		require.Equal(t, want, switchAccountFailureFields(failure))
 
-	fields := nativeSwitchProgressPayload(session.HarnessSwitchProgressFor(nil, failure))
-	require.Equal(t, "account_dialog", fields["reason_code"])
-	require.Equal(t, "source_started", fields["rollback"])
+		fields := nativeSwitchProgressPayload(session.HarnessSwitchProgressFor(nil, failure))
+		for _, name := range []string{"reason_code", "target_screen", "rollback"} {
+			require.Equal(t, want[name], fields[name])
+		}
+	}
+}
+
+// A switch that worked says what it saw on the target's screen, if it looked.
+func TestSwitchAccountSuccessFields(t *testing.T) {
+	inst := &session.Instance{ID: "s-1", Title: "work"}
+	fields := switchAccountSuccessFields(inst, &session.AccountSwitchResult{NewAccount: "personal"})
+	require.Equal(t, true, fields["success"])
+	require.Equal(t, "personal", fields["new_account"])
+	require.NotContains(t, fields, "target_screen")
+
+	fields = switchAccountSuccessFields(inst, &session.AccountSwitchResult{TargetScreen: session.SwitchTargetNothing})
+	require.Equal(t, "nothing_in_time", fields["target_screen"])
 }

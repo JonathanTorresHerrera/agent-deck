@@ -3711,11 +3711,10 @@ func handleSessionSend(profile string, args []string) {
 			out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
 		case deliverySendFailed:
 			var codexStop *send.CodexStop
-			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || tmux.StoppedAtClaudeMenu(sendErr) || errors.As(sendErr, &codexStop) {
+			if tmux.StoppedAtClaudeTrustPrompt(sendErr) || tmux.StoppedAtClaudeMenu(sendErr) || tmux.StoppedAtUnconfirmedPane(sendErr) || errors.As(sendErr, &codexStop) {
 				// Claude's folder-trust prompt, one of its menus or a Codex
-				// dialog came up after the text was typed, or the Codex pane
-				// could not be read before Enter: the message did not get
-				// through.
+				// dialog came up after the text was typed, or the pane could
+				// not be read before Enter: the message did not get through.
 				// The text may have been typed, so unlike the refusals below
 				// this is not safe to retry as it is.
 				out.ErrorWithData(fmt.Sprintf("message not delivered to '%s': %v", inst.Title, sendErr), ErrCodeDeliveryFailed, extra)
@@ -5119,8 +5118,9 @@ func executeSend(target sendRetryTarget, tool, message string, noWait bool, tun 
 		res.reasonCode = reasonTrustPrompt
 	case tmux.StoppedAtClaudeMenu(err):
 		res.reasonCode = send.ClaudeMenu
-	case errors.Is(err, tmux.ErrAgentPaneUnconfirmed):
-		// A guarded send refused before typing (composer_blocked).
+	case tmux.StoppedAtUnconfirmedPane(err):
+		// A guarded send refused before typing (composer_blocked), or before
+		// Enter (send_failed).
 		res.reasonCode = reasonAgentPaneUnconfirmed
 	}
 	if delivery == deliveryDelivered {

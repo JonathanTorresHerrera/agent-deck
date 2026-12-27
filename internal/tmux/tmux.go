@@ -6519,11 +6519,8 @@ func (s *Session) sendKeysAndEnterCheckedToTarget(target, keys string, capture f
 		}
 	}
 	// A dialog can also come up while the text is being typed.
-	switch s.refuseAtClaudeDialog(target, answersMenu) {
-	case ErrClaudeTrustPrompt:
-		return ErrClaudeTrustPromptAfterText
-	case ErrClaudeMenu:
-		return ErrClaudeMenuAfterText
+	if err := afterText(s.refuseAtClaudeDialog(target, answersMenu)); err != nil {
+		return err
 	}
 	// sendEnterRaw (not SendEnter): we already guaranteed insert mode above and
 	// the paste keeps us in insert; re-escaping here would drop back to normal

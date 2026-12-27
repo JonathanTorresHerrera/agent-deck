@@ -61,10 +61,11 @@ type HarnessSwitchOptions struct {
 	RequireStopped bool
 	// LeaveAccountDialog keeps a native Claude switch from looking at its
 	// target's screen. If Claude asks there what to do with a conversation that
-	// another login started, the switch stays pending and the session waits at
-	// that dialog. The TUI sets it: it shows its user that Claude needs an
-	// account choice and helps to make it. Every other caller gets
-	// ErrSwitchAccountDialog, and the session goes back to its source account.
+	// another login started, or has ended, the switch stays pending. The TUI
+	// sets it: it shows its user that Claude needs an account choice and helps
+	// to make it, or that the session has stopped. Every other caller gets
+	// ErrSwitchAccountDialog or ErrSwitchTargetGone, and the session goes back
+	// to its source account.
 	LeaveAccountDialog bool
 }
 
@@ -118,6 +119,9 @@ type HarnessSwitchResult struct {
 	// Rollback says what happened to the session after its target did not come
 	// up: one of the SwitchRollback constants, or "" for any other switch.
 	Rollback string
+	// TargetScreen says what this operation saw on the screen of the target it
+	// started: one of the SwitchTarget constants, or "" if it didn't look.
+	TargetScreen string
 	// nativeSource/nativeTarget are the exact durable mutation for the
 	// post-lifecycle registry CAS. They remain private so callers cannot forge
 	// a switch commit without ExecuteHarnessSwitch's journal binding.
@@ -201,6 +205,10 @@ type switchJournal struct {
 	// StageCreated marks a StageDir that a build with removeFailedSwitchStage
 	// made. Older builds never set it, and drop it when they save the journal.
 	StageCreated bool `json:"stage_created,omitempty"`
+	// Rollback says how far a failed switch is on its way back to its source:
+	// switchRollbackBegun, switchRollbackRecordRestored or, once it is there or
+	// can't get there, one of the SwitchRollback constants.
+	Rollback string `json:"rollback,omitempty"`
 }
 
 // ExecuteHarnessSwitch is the only mutating account/harness switch entry
@@ -450,6 +458,9 @@ func executeHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 
 func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchPreview, opts HarnessSwitchOptions, journalPath string, journal *switchJournal) (*HarnessSwitchResult, error) {
 	if preview.TargetAccount == inst.Account {
+		if err := checkNoSwitchLeftStopped(inst); err != nil {
+			return nil, err
+		}
 		return nativeHarnessSwitchResult(&HarnessSwitchResult{Preview: preview, OldTool: inst.Tool, NewTool: inst.Tool, OldAccount: inst.Account, NewAccount: inst.Account, Continuity: "native", Conversation: "no-op: requested account is already active; no restart or native readiness assertion was made", Committed: true, DestinationReady: false}, identityForInstance(inst), identityForInstance(inst)), nil
 	}
 	// WO-DECK-RESUME-STALE-01: refuse before anything is stopped or copied
@@ -694,23 +705,25 @@ func executeNativeClaudeSwitch(cfg *UserConfig, inst *Instance, preview *SwitchP
 		setSwitchStep(opts, "resuming")
 		if err := startNativeSwitchInstance(inst); err != nil {
 			// The journal says how the way back went. The error is the start's.
-			_ = rollBackNativeClaudeSwitch(opts.Storage, inst, j, result, fmt.Sprintf("target start failed: %v", err))
-			j.State, j.UpdatedAt = switchFailed, time.Now()
-			_ = writeSwitchJournal(journalPath, j)
+			failed := fmt.Sprintf("target start failed: %v", err)
+			_ = noteSwitchRollback(journalPath, j, switchRollbackBegun, failed)
+			_ = rollBackNativeClaudeSwitch(opts.Storage, inst, journalPath, j, result, failed)
+			_ = noteSwitchRollback(journalPath, j, result.Rollback, j.Failure)
 			return result, fmt.Errorf("target Claude session failed to start: %w", err)
 		}
 		// Start only requests a tmux launch; it is not native readiness
 		// evidence. An input box on the target's screen isn't either: it does
 		// not say whose conversation it belongs to. So keep readiness explicitly
 		// pending rather than inferring it from mutable fields or Start success.
-		// Only the account dialog is evidence: the switch did not work.
+		// Only the account dialog and a target that has ended are evidence: the
+		// switch did not work.
 		setSwitchStep(opts, "verifying")
 		if !opts.LeaveAccountDialog {
-			if pane := nativeSwitchTargetPane(inst); pane != nil && targetStoppedAtAccountDialog(pane) {
-				err := failSwitchAtAccountDialog(opts.Storage, inst, pane, j, result)
-				j.State, j.UpdatedAt = switchFailed, time.Now()
-				_ = writeSwitchJournal(journalPath, j)
-				return result, err
+			if pane := nativeSwitchTargetPane(inst); pane != nil {
+				if err := settleNativeClaudeTarget(opts.Storage, inst, pane, journalPath, j, result); err != nil {
+					_ = noteSwitchRollback(journalPath, j, result.Rollback, j.Failure)
+					return result, err
+				}
 			}
 		}
 		result.Restarted = true

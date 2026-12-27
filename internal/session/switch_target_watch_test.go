@@ -412,7 +412,7 @@ func TestSwitchAccountDialog_AnsweredButNotNoted(t *testing.T) {
 	onJournalSave(t, switchFailed, func() error { wayBack = true; return nil })
 	onOtherSave := fsyncFile
 	t.Cleanup(SetFsyncHookForTest(func(file *os.File) error {
-		if data, err := os.ReadFile(file.Name()); wayBack && err == nil && strings.Contains(string(data), `"state": "`+switchCommitted+`"`) {
+		if data, err := os.ReadFile(file.Name()); wayBack && err == nil && !strings.Contains(string(data), `"state": "`+switchFailed+`"`) {
 			return errors.New("disk full")
 		}
 		return onOtherSave(file)
@@ -478,8 +478,9 @@ func TestSwitchRollback_IsInTheJournalBeforeEachStep(t *testing.T) {
 	}
 }
 
-// The command is killed on its way back. What it leaves never counts as a
-// switch that worked, and never blocks the session's next one.
+// The command is killed while it watches, or on its way back. What it leaves
+// never stands in for the session's next switch, and never blocks it. After the
+// stop, it doesn't count as a switch that worked either.
 func TestSwitchRollback_Interrupted(t *testing.T) {
 	const killed = "the command was killed"
 	interrupted := func(t *testing.T, id string, setUp func(s *dialogSwitch)) *dialogSwitch {
@@ -508,6 +509,17 @@ func TestSwitchRollback_Interrupted(t *testing.T) {
 		}
 	}
 
+	for _, account := range []string{"work", "spare"} {
+		t.Run("during the watch, switched to "+account, func(t *testing.T) {
+			s := interrupted(t, "watch-"+account, func(s *dialogSwitch) {
+				s.pane.pid = func() (int, error) { panic(killed) }
+			})
+			require.Equal(t, "personal", s.inst.Account)
+			_, err := switchTo(s, account)
+			require.NoError(t, err)
+			require.Equal(t, account, s.storedAccount(t))
+		})
+	}
 	t.Run("after the stop, asked again for the target", func(t *testing.T) {
 		s := interrupted(t, "stopped-again", afterTheStop)
 		require.Equal(t, "personal", s.inst.Account, "the record was not put back yet")

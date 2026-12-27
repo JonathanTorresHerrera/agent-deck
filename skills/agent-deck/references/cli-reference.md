@@ -509,7 +509,7 @@ Delivery verdict (`--json` also carries `delivery` and a machine-checkable `subm
 - `delivered` (exit 0, `submitted: false`, `confirmation: "unknown"`) — the message body reached the target and Enter was sent, but the tool exposes no submission signal (a shell, an unknown tool) or its signal didn't arrive in the window; this is the honest "delivered-unconfirmed" outcome, not a failure.
 - `unverified` (exit 0, `confirmation: "unknown"`): the payload was small enough to rule out the overflow failure mode, but neither a Claude-shaped submission signal nor a content-arrival check reached a verdict — genuinely unknown, not "probably failed".
 - `dialog_blocked` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a dialog was open in the target, so nothing was typed. `reason_code` names the dialog. `trust_prompt` is the folder-trust prompt: agent-deck never answers it for a send, so a person has to answer it before you send again. `claude_menu` is a permission prompt, a question, a plan prompt or the account dialog ("This session belongs to another account") of Claude; a queued send tries again after it has been answered. If one of these comes up after the text was typed, the delivery is `send_failed` with the same `reason_code`: Enter was not pressed, and the text may be in the session.
-- `composer_blocked` with `reason_code: agent_pane_unconfirmed` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a send to Claude goes only to Claude's own pane, the first pane of the session's first window, and tmux could not confirm that pane is alive, so nothing was typed and a retry is safe. A window or pane opened beside Claude never gets the message.
+- `composer_blocked` with `reason_code: agent_pane_unconfirmed` (exit 1, `submitted: false`, `confirmation: "failed"`, `code: DELIVERY_FAILED`): a send to Claude goes only to Claude's own pane, the first pane of the session's first window, and tmux could not confirm that pane is alive or read its screen, so nothing was typed and a retry is safe. With `send_failed` and the same `reason_code`, the screen became unreadable after the text: Enter was not pressed, and the text may be in the session. A window or pane opened beside Claude never gets the message.
 - `not_ready` (exit 1, `submitted: false`, `confirmation: "failed"`): the readiness wait, or the wait for Claude to register slash commands, timed out before anything was typed, so a retry is safe. `reason_code` is `readiness_timeout` or `slash_not_registered`; the error code stays `INVALID_OPERATION`.
 - `line_too_long`, `menu_open`, `pane_gone`, `typed_not_submitted`, `no_evidence`, `send_failed`, `composer_blocked`, `socket_write_failed` (exit 1, `confirmation: "failed"`, `code: DELIVERY_FAILED`): not delivered on positive evidence (a gone pane, a composer still holding the body, an open menu) — see the error text for whether a retry is safe. (There is no `typed` verdict — that pre-#1793 catch-all was replaced by `delivered`/`unverified` above so the exit code follows the evidence instead of its absence.)
 
@@ -720,23 +720,35 @@ agent-deck session switch-account "My Project" work
 
 Accounts are the profiles named in `config.toml` (`[profiles.<name>.claude].config_dir`).
 
-After the restart of a running Claude session, the command looks at the session's screen for up to 15 seconds. Claude can't resume a conversation by itself if another login started it. It shows a dialog instead ("This session belongs to another account"), whose first option closes Claude. If that dialog is there, the switch has failed: the command exits 1, never answers the dialog, stops the target's Claude and puts the session back on its source account. `session switch` to another Claude account does the same.
+After the restart of a running Claude session, the command watches the session's screen. Claude can't resume a conversation by itself if another login started it. It shows a dialog instead ("This session belongs to another account"), whose first option closes Claude. If that dialog is there, the switch has failed: the command exits 1, never answers the dialog, stops the target's Claude and puts the session back on its source account. A target whose Claude has ended by then fails the switch the same way. `session switch` to another Claude account does the same.
 
-The `--json` error of a failed switch has `code: INVALID_OPERATION`, `attempt_id`, and once the switch has begun `operation_id`, `account_committed`, `record_only` and `transcript_installed`. Two more fields are there only when they apply:
+The dialog can come up seconds after an input box, so the command waits until the input box has been there for about 5 seconds. It gives up after 15 seconds, or 21 if something came up late. `target_screen` says what it saw. It is in the `--json` output of a switch that worked too, and missing if the command did not look:
 
-- `reason_code: "account_dialog"`: the target's Claude stopped at that dialog.
+| `target_screen` | The session's screen |
+|---|---|
+| `input_box` | Claude's input box, and no dialog. It doesn't say whose conversation it is. |
+| `nothing_in_time` | Neither. Claude is still starting, asks something else, or its screen could not be read. |
+| `gone` | None: the tmux session, or the process in its pane, has ended. |
+| `account_dialog` | The dialog. |
+
+The `--json` error of a failed switch has `code: INVALID_OPERATION`, `attempt_id`, and once the switch has begun `operation_id`, `account_committed`, `record_only` and `transcript_installed`. Three more fields are there only when they apply:
+
+- `reason_code`: `account_dialog` if the target's Claude stopped at that dialog, `target_gone` if it ended.
+- `target_screen`: `account_dialog` or `gone`, as above.
 - `rollback`: what happened to the session after its target was started and did not come up.
 
 | `rollback` | The session |
 |---|---|
 | `source_started` | Is back on its source account, and its Claude was started again. That it was started doesn't say that it is ready yet. |
 | `source_start_failed` | Is back on its source account, but stopped. Start it again. |
-| `target_stopped` | Is stopped, and its record could not be put back. Check the record's account before you start it. |
-| `target_kept` | Was left as it is, at the dialog, because its record had changed since or its Claude could not be stopped. |
+| `target_stopped` | Has no tmux session anymore, but was not put back: its record could not be, or a process of the target may still run. Check both before you start it. |
+| `target_kept` | Was left as it is, at the dialog, because its record had changed since, its Claude could not be stopped, the whole dialog was never on screen, or the switch's journal could not be saved. |
 
-The same two fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. With `target_stopped` and `target_kept`, `account_committed` is `true` because the switch had written the target account, but the record can have changed since: read it again before you act on it. The copy of the conversation stays in the target account's config dir.
+The same three fields are in the switch's line in `switch-attempts.jsonl`, with `outcome: "failed"` and `step: "verifying"`. With `target_stopped` and `target_kept`, `account_committed` is `true` because the switch had written the target account, but the record can have changed since: read it again before you act on it. The copy of the conversation stays in the target account's config dir.
 
-If neither the dialog nor an input box shows up in time, the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice. With `--no-restart`, or for a session that is stopped, nothing is started, so nothing is looked at: the dialog can come up at the next start.
+If the command is killed on its way back, the session can be left stopped with the target account in its record. Another switch to that account then fails and says so. Switch the session to its source account, or start it as it is.
+
+With `input_box` and `nothing_in_time` the switch ends as before: it exits 0, and the readiness of the target is pending. A switch in the TUI doesn't look for the dialog. It leaves the session there and says that Claude needs an account choice. With `--no-restart`, or for a session that is stopped, nothing is started, so nothing is looked at: the dialog can come up at the next start.
 
 ### session audit-accounts
 

@@ -27,6 +27,7 @@ func TestFailMessage_SaysWhatStoppedTheMessage(t *testing.T) {
 		"menu, nothing typed":         {fmt.Errorf("send: %w", tmux.ErrClaudeMenu), "dialog_blocked", send.ClaudeMenu},
 		"menu, maybe typed":           {fmt.Errorf("send: %w", tmux.ErrClaudeMenuAfterText), "send_failed", send.ClaudeMenu},
 		"pane unconfirmed":            {fmt.Errorf("%w: no live first pane", tmux.ErrAgentPaneUnconfirmed), "composer_blocked", send.AgentPaneUnconfirmed},
+		"pane unread, maybe typed":    {fmt.Errorf("send: %w", tmux.ErrClaudeScreenUnreadAfterText), "send_failed", send.AgentPaneUnconfirmed},
 		"Codex dialog, nothing typed": {fmt.Errorf("start: %w", &send.CodexStop{Delivery: "dialog_blocked", ReasonCode: send.CodexDialogUpdatePrompt, Err: errors.New("a dialog is open")}), "dialog_blocked", send.CodexDialogUpdatePrompt},
 		"Codex dialog, maybe typed":   {fmt.Errorf("start: %w", &send.CodexStop{Delivery: "send_failed", ReasonCode: send.CodexDialogTrust, Err: errors.New("a dialog opened")}), "send_failed", send.CodexDialogTrust},
 		"process on another account":  {&session.ProcessAccountMismatchError{SessionID: "s-1"}, "composer_blocked", send.ProcessAccountMismatch},

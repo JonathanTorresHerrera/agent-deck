@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -163,15 +164,25 @@ func (s *Session) SetClaudeTrustGuard(on bool) {
 // refuseAtClaudeDialog is the guard's check on target, the pane about to be
 // typed into. Claude's menus refuse a send too, with ErrClaudeMenu, unless it
 // answers one on purpose. The account dialog refuses even that: an answer is a
-// "1" or an Enter meant for another menu, and there Enter ends the session. A
-// screen that cannot be read refuses nothing.
+// "1" or an Enter meant for another menu, and there Enter ends the session.
+//
+// Any dialog can be behind a screen that can't be read. So a second failed read
+// refuses too, with an error that wraps ErrAgentPaneUnconfirmed: the send types
+// nothing and is safe to repeat. After the text, afterText turns that error into
+// one that isn't.
 func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	if !s.claudeTrustGuard.Load() {
 		return nil
 	}
-	out, err := s.runBoundedOutput("capture-pane", "-t", target, "-p")
+	var out []byte
+	var err error
+	for range 2 {
+		if out, err = s.runBoundedOutput("capture-pane", "-t", target, "-p"); err == nil {
+			break
+		}
+	}
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: its screen could not be read: %s", ErrAgentPaneUnconfirmed, tmuxErrorText(err))
 	}
 	screen := string(out)
 	if ClaudeTrustPromptOpen(screen) {
@@ -179,6 +190,32 @@ func (s *Session) refuseAtClaudeDialog(target string, answersMenu bool) error {
 	}
 	if _, open := DetectClaudeAccountDialog(screen); open || (!answersMenu && ClaudeMenuOpen(screen)) {
 		return ErrClaudeMenu
+	}
+	return nil
+}
+
+// ErrClaudeScreenUnreadAfterText is for a send whose text was typed before
+// Claude's screen could no longer be read. The text is there, so the send must
+// not be reported as safe to repeat.
+var ErrClaudeScreenUnreadAfterText = errors.New("the session's screen could not be read while the message was being sent: Enter was not pressed, and the text may be in the session")
+
+// StoppedAtUnconfirmedPane reports whether err is about a send that stopped
+// because the session's Claude pane could not be confirmed, or its screen could
+// not be read, before or after its text.
+func StoppedAtUnconfirmedPane(err error) bool {
+	return errors.Is(err, ErrAgentPaneUnconfirmed) || errors.Is(err, ErrClaudeScreenUnreadAfterText)
+}
+
+// afterText is refuseAtClaudeDialog's error for a send that had already begun
+// to type.
+func afterText(refused error) error {
+	switch {
+	case errors.Is(refused, ErrClaudeTrustPrompt):
+		return ErrClaudeTrustPromptAfterText
+	case errors.Is(refused, ErrClaudeMenu):
+		return ErrClaudeMenuAfterText
+	case refused != nil:
+		return ErrClaudeScreenUnreadAfterText
 	}
 	return nil
 }

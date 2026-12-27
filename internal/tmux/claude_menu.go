@@ -30,8 +30,8 @@ var (
 	claudeShellRowRe  = regexp.MustCompile(`^[\s│]*!(?:[\s\x{a0}]|$)`)
 	claudeRuleRowRe   = regexp.MustCompile(`^\s*[╭╰├]?[─━]{3}`)
 
-	// claudeMenuHints are the rows under the options that only a menu has, as
-	// squeezeScreen returns them.
+	// claudeMenuHints are what the rows under the options start with only in a
+	// menu, as squeezeScreen returns it (see claudeMenuHintIn).
 	claudeMenuHints = []string{
 		"entertoselect",
 		"entertoconfirm",
@@ -78,8 +78,46 @@ func ClaudeMenuOpen(screen string) bool {
 			return true
 		}
 	}
-	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) ||
-		containsAny(squeezeScreen(strings.Join(below, "\n")), claudeMenuHints)
+	return slices.ContainsFunc(below, claudeOptionRowRe.MatchString) || claudeMenuHintIn(below)
+}
+
+// claudeMenuHintIn reports whether one of claudeMenuHints is in rows. A hint
+// starts a row, or follows a "·" in it, and can have "Press" before it. Without
+// that, "each data center to select" would hold one. A narrow pane wraps a hint
+// anywhere, so the rows below are added for as long as they go on with it.
+func claudeMenuHintIn(rows []string) bool {
+	texts := make([]string, len(rows))
+	for i, row := range rows {
+		texts[i] = strings.Trim(squeezeScreen(row), "│")
+	}
+	for i, row := range texts {
+		parts := strings.Split(row, "·")
+		for _, part := range parts[:len(parts)-1] {
+			if startsClaudeMenuHint(part, nil) {
+				return true
+			}
+		}
+		if startsClaudeMenuHint(parts[len(parts)-1], texts[i+1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// startsClaudeMenuHint reports whether text starts with one of claudeMenuHints,
+// or does with the rows below it.
+func startsClaudeMenuHint(text string, below []string) bool {
+	text = strings.TrimPrefix(text, "press")
+	return slices.ContainsFunc(claudeMenuHints, func(hint string) bool {
+		joined := text
+		for _, row := range below {
+			if joined == "" || row == "" || !strings.HasPrefix(hint, joined) {
+				break
+			}
+			joined += row
+		}
+		return strings.HasPrefix(joined, hint)
+	})
 }
 
 // lastRow returns the index of the last row that re matches, or -1.

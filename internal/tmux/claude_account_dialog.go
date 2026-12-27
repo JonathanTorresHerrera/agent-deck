@@ -21,7 +21,10 @@ import (
 type ClaudeAccountDialog struct {
 	// LoggedInAs is the login the dialog names, and CopyTo the one in its last
 	// option. Both are in lower case and without spaces. They are for comparing
-	// only: a login never goes into a message, a log or a record.
+	// only: a login never goes into a message, a log or a record. LoggedInAs is
+	// "" if the top of the dialog, from its title to that login, isn't on
+	// screen. Without it, the options are enough to keep keys away, but not to
+	// act on what the dialog says.
 	LoggedInAs, CopyTo string
 	// Selected is the marked option, 1 to 3 from the top.
 	Selected int
@@ -30,36 +33,49 @@ type ClaudeAccountDialog struct {
 // maxAccountDialogTail bounds the work on a capture with the pane's history.
 const maxAccountDialogTail = 16 * 1024
 
-const claudeAccountTitle = "thissessionbelongstoanotheraccount"
+const (
+	claudeAccountTitle = "thissessionbelongstoanotheraccount"
+	claudeAccountExit  = "exitclaudecode" // the first option
+)
 
-// The dialog from its title to the end of the screen, as squeezeScreen returns
-// it, so that no wrapping, blank row or capital can hide it. The "$" tells an
-// open dialog from a quoted one, which has the input box, a status line or a
-// shell prompt below it. After Ctrl+C, a message covers the key hint.
-var claudeAccountDialogRE = regexp.MustCompile(`^` + claudeAccountTitle + `startedas.+?loggedinas(.+?)` +
-	`([❯>]?)(?:\d[.)])?exitclaudecode` +
-	`([❯>]?)(?:\d[.)])?changelogin` +
-	`([❯>]?)(?:\d[.)])?copyto(.+?)andcontinue` +
-	`(?:entertoconfirm·esctoexit|press.{1,16}againtoexit)$`)
+// The dialog as squeezeScreen returns it, so that no wrapping, blank row or
+// capital can hide it: what is above the first option, the marker on that
+// option, and the rest up to the end of the screen. The "$" tells an open
+// dialog from a quoted one, which has the input box, a status line or a shell
+// prompt below it.
+//
+// The key hint has other forms. After Ctrl+C or a key that Claude dropped, a
+// message covers it, as at the folder-trust prompt (claudeTrustCovered), and a
+// narrow pane cuts it off with "…".
+var (
+	claudeAccountTopRE    = regexp.MustCompile(`^` + claudeAccountTitle + `startedas.+?loggedinas(.+?)[❯>]?(?:\d[.)])?$`)
+	claudeAccountMarkerRE = regexp.MustCompile(`[❯>](?:\d[.)])?$`)
+	claudeAccountRestRE   = regexp.MustCompile(`^` + claudeAccountExit +
+		`([❯>]?)(?:\d[.)])?changelogin` +
+		`([❯>]?)(?:\d[.)])?copyto(.+?)andcontinue` +
+		`(?:entertoconfirm·esctoexit|press.{1,16}againtoexit|(?i:` + claudeTrustCovered + `)|(?:enter|press).{0,18}…)$`)
+)
 
 // DetectClaudeAccountDialog reads the dialog from a screen that ends in it,
-// with one of its options marked.
+// with one of its options marked. All three options must be on screen, but not
+// what is above them: a low pane doesn't show it.
 func DetectClaudeAccountDialog(screen string) (ClaudeAccountDialog, bool) {
 	if len(screen) > maxAccountDialogTail {
 		screen = screen[len(screen)-maxAccountDialogTail:]
 	}
 	text := squeezeScreen(screen)
-	title := strings.LastIndex(text, claudeAccountTitle)
-	if title < 0 {
+	options := strings.LastIndex(text, claudeAccountExit)
+	if options < 0 {
 		return ClaudeAccountDialog{}, false
 	}
-	m := claudeAccountDialogRE.FindStringSubmatch(text[title:])
-	if m == nil {
+	above := text[:options]
+	rest := claudeAccountRestRE.FindStringSubmatch(text[options:])
+	if rest == nil {
 		return ClaudeAccountDialog{}, false
 	}
-	d := ClaudeAccountDialog{LoggedInAs: m[1], CopyTo: m[5]}
-	for i, marker := range m[2:5] {
-		if marker == "" {
+	d := ClaudeAccountDialog{CopyTo: rest[3]}
+	for i, marked := range []bool{claudeAccountMarkerRE.MatchString(above), rest[1] != "", rest[2] != ""} {
+		if !marked {
 			continue
 		}
 		if d.Selected != 0 {
@@ -67,7 +83,17 @@ func DetectClaudeAccountDialog(screen string) (ClaudeAccountDialog, bool) {
 		}
 		d.Selected = i + 1
 	}
-	return d, d.Selected != 0
+	if d.Selected == 0 {
+		return ClaudeAccountDialog{}, false
+	}
+	// A title above another first option belongs to a dialog quoted before
+	// this one.
+	if title := strings.LastIndex(above, claudeAccountTitle); title > strings.LastIndex(above, claudeAccountExit) {
+		if top := claudeAccountTopRE.FindStringSubmatch(above[title:]); top != nil {
+			d.LoggedInAs = top[1]
+		}
+	}
+	return d, true
 }
 
 // squeezeScreen is a screen's text in lower case with all whitespace removed.

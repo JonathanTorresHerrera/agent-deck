@@ -39,8 +39,11 @@ type HarnessSwitchProgress struct {
 	FailedStep    string              `json:"failed_step,omitempty"`
 	Reason        string              `json:"reason,omitempty"`
 	// ReasonCode is a stable name for why the switch failed, for the failures
-	// that have one: SwitchReasonAccountDialog. Reason is text for a person.
+	// that have one: a SwitchReason constant. Reason is text for a person.
 	ReasonCode string `json:"reason_code,omitempty"`
+	// TargetScreen says what the switch saw on the screen of the target it
+	// started: one of the SwitchTarget constants, or nothing if it didn't look.
+	TargetScreen string `json:"target_screen,omitempty"`
 	// Rollback says what happened to the session after its target did not come
 	// up: one of the SwitchRollback constants.
 	Rollback       string    `json:"rollback,omitempty"`
@@ -169,7 +172,7 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 	// What this attempt did is its own, even on a receipt it shares with an
 	// earlier attempt of the same operation.
 	p.AccountCommitted, p.RecordOnly, p.TranscriptInstalled = false, false, false
-	p.ReasonCode, p.Rollback = "", ""
+	p.ReasonCode, p.TargetScreen, p.Rollback = "", "", ""
 	opts.progress = p
 	activeHarnessSwitchProgress.Store(inst.ID, func(step string) { setSwitchStep(opts, step) })
 	defer activeHarnessSwitchProgress.Delete(inst.ID)
@@ -184,12 +187,15 @@ func ExecuteHarnessSwitch(cfg *UserConfig, inst *Instance, opts HarnessSwitchOpt
 			// a failure after it still says the conversation was installed.
 			p.AccountCommitted, p.RecordOnly = result.AccountCommitted, result.RecordOnly
 			p.TranscriptInstalled = p.TranscriptInstalled || result.TranscriptInstalled
-			p.Rollback = result.Rollback
+			p.TargetScreen, p.Rollback = result.TargetScreen, result.Rollback
 		}
 		if err != nil {
 			p.Status, p.Reason = "failed", err.Error()
-			if errors.Is(err, ErrSwitchAccountDialog) {
+			switch {
+			case errors.Is(err, ErrSwitchAccountDialog):
 				p.ReasonCode = SwitchReasonAccountDialog
+			case errors.Is(err, ErrSwitchTargetGone):
+				p.ReasonCode = SwitchReasonTargetGone
 			}
 			for i := range p.Steps {
 				if p.Steps[i].Status == "running" {

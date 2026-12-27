@@ -52,6 +52,9 @@ type AccountSwitchResult struct {
 	// AccountCommitted is true while storage holds the new account this
 	// switch wrote. CommitAccountSwitch updates it.
 	AccountCommitted bool
+	// TargetScreen says what this switch saw on the screen of the session it
+	// restarted: one of the SwitchTarget constants, or "" if it didn't look.
+	TargetScreen string
 
 	// nativeResult is the executor-issued storage-CAS capability. It is kept
 	// private so compatibility callers cannot construct a result that commits
@@ -134,6 +137,7 @@ func SwitchAccount(cfg *UserConfig, inst *Instance, account string, opts Account
 		RecordOnly:          result.RecordOnly,
 		TranscriptInstalled: result.TranscriptInstalled,
 		AccountCommitted:    result.AccountCommitted,
+		TargetScreen:        result.TargetScreen,
 		nativeResult:        result,
 	}, err
 }
