@@ -104,8 +104,8 @@ const (
 	switchTargetGoneLooks   = 2
 
 	// How many looks a glance takes at a screen that shows nothing it knows. If
-	// it has seen the dialog, or that the target is gone, it takes twice as many
-	// at most.
+	// it has seen the dialog, or that the target is gone, it takes twice as many,
+	// and after that it only goes on while the dialog is there.
 	switchRepeatLooks = 8
 )
 
@@ -247,7 +247,8 @@ func (w *switchTargetWatch) run() switchTargetLook {
 				return switchTargetLook{seen: SwitchTargetNothing}
 			}
 		}
-		if !now.Before(w.until.Add(switchTargetSettle)) {
+		// A target that is gone on the last look gets its second one.
+		if look.seen != SwitchTargetGone && !now.Before(w.until.Add(switchTargetSettle)) {
 			if w.open {
 				// What came after it is no input box, so nothing says that it was
 				// answered. "Change login" leads to such a screen.
@@ -276,7 +277,8 @@ func (w *switchTargetWatch) glance() switchTargetLook {
 			(seen == SwitchTargetAccountDialog && same == switchTargetDialogLooks) {
 			return look
 		}
-		if (seen == "" && !w.open && n >= switchRepeatLooks) || n == 2*switchRepeatLooks {
+		if (seen == "" && !w.open && n >= switchRepeatLooks) ||
+			(seen != SwitchTargetAccountDialog && n >= 2*switchRepeatLooks) {
 			return switchTargetLook{seen: SwitchTargetNothing}
 		}
 		switchExitSleep(switchPoll)

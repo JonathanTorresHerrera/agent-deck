@@ -32,10 +32,11 @@ type ClaudeAccountDialog struct {
 	// CopyQuestion says that the second question is on screen. It is up only
 	// because somebody is answering the dialog. Its logins are not read.
 	CopyQuestion bool
-	// CopyTitled says that the second question is there with its title, or that
-	// all there is above its options is the end of its text, because the pane is
-	// too low for more. Another menu can have the same two options. Keys are kept
-	// away from that one too, but it says nothing about the conversation.
+	// CopyTitled says that the second question is there with its title or its
+	// whole text, or that all there is above its options is the end of its text,
+	// because the pane is too low for more. Another menu can have the same two
+	// options. Keys are kept away from that one too, but it says nothing about the
+	// conversation.
 	CopyTitled bool
 	// LoggedInAs is the login the dialog names, and CopyTo the one in its last
 	// option. Both are in lower case and without spaces. They are for comparing
@@ -103,7 +104,7 @@ func DetectClaudeAccountDialog(screen string) (ClaudeAccountDialog, bool) {
 			return ClaudeAccountDialog{}, false
 		}
 		d := ClaudeAccountDialog{CopyQuestion: true, Selected: 1,
-			CopyTitled: strings.Contains(above, claudeCopyTitle) || strings.HasSuffix(claudeCopyText, above)}
+			CopyTitled: strings.Contains(above, claudeCopyTitle) || strings.HasSuffix(above, claudeCopyText) || strings.HasSuffix(claudeCopyText, above)}
 		if second {
 			d.Selected = 2
 		}

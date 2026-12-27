@@ -117,6 +117,7 @@ func copyQuestionScreens(t *testing.T) map[string]string {
 		"below the quoted question":  "● Claude shows this:\n" + shown + "\n● Done.\n\n" + shown,
 		"below the account dialog":   accountDialogScreen(t) + shown,
 		"title off screen":           shown[strings.Index(shown, "Continuing this"):],
+		"title partly off screen":    shown[strings.Index(shown, "session to"):],
 		"only the options":           options,
 		"only the options, ❯":        strings.Replace(options, ">", "❯", 1),
 		"only the options, Continue": selectCopyContinue(options),
