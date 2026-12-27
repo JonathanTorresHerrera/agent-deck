@@ -131,6 +131,31 @@ func TestListBodyLinesKeepsRowBesidePreviewDivider(t *testing.T) {
 	}
 }
 
+// The committed 14-fork frames are the settled screen at each size. The same
+// frames with the name the preview shows before it knows the client's own are
+// not, whether that line is cut off or not.
+func TestForkSettledWaitsForTheForksName(t *testing.T) {
+	const name = "Name:    claude-waiting (fork)"
+	for width, file := range map[int]string{80: "80x24", 120: "120x40", 200: "200x50"} {
+		golden, err := os.ReadFile(filepath.Join("testdata", "golden", "14-fork_"+file+".golden"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pane := string(golden)
+		if !forkSettled(pane, width) {
+			t.Errorf("%s: the committed frame does not count as settled", file)
+		}
+		for _, early := range []string{
+			`Name:    auto petname — "claude-waiting (fork)" after restart`,
+			`Name:    auto petname — "claude-waiting (...`,
+		} {
+			if forkSettled(strings.Replace(pane, name, early, 1), width) {
+				t.Errorf("%s: settled while the preview shows %q", file, early)
+			}
+		}
+	}
+}
+
 func TestGalleryRowOrderHasNoDuplicates(t *testing.T) {
 	seen := map[string]bool{}
 	for _, row := range galleryRowOrder {
