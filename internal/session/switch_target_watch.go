@@ -186,8 +186,9 @@ func lookAtSwitchTarget(pane switchTargetPane) switchTargetLook {
 // run looks at the target's pane until one thing has been there for its looks,
 // or until its time is up, if neither an input box nor the dialog is there then.
 // It only looks. The dialog comes with the pid of the process that showed all of
-// it on every one of its looks, or 0 if none did. A dialog that a person is
-// answering has the whole time, and never a pid.
+// it on every one of its looks, or 0 if none did. While a person is answering it,
+// the watch takes the whole time unless an input box stays or the target is gone,
+// and the dialog never has a pid.
 func (w *switchTargetWatch) run() switchTargetLook {
 	var last switchTargetLook
 	same, whole := 0, 0 // looks in a row that saw the same, and the whole dialog of one process
@@ -222,7 +223,8 @@ func (w *switchTargetWatch) run() switchTargetLook {
 				return switchTargetLook{seen: look.seen}
 			}
 		default:
-			if !now.Before(w.until) {
+			// Between two of a person's answers, one look can see nothing.
+			if !w.answering && !now.Before(w.until) {
 				return switchTargetLook{seen: SwitchTargetNothing}
 			}
 		}
