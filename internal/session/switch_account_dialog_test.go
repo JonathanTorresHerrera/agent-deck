@@ -47,6 +47,8 @@ func TestSwitchAccountDialog_FailsAndGoesBackToTheSource(t *testing.T) {
 	storage := newTestStorage(t)
 	inst := storedRunningClaude(t, f, storage, "account-dialog")
 
+	nativeSwitchTargetPane = productionSwitchTargetPane
+	t.Cleanup(func() { nativeSwitchTargetPane = func(*Instance) switchTargetPane { return nil } })
 	var starts []string
 	var target *Instance
 	var keys func() string
@@ -96,4 +98,60 @@ func TestSwitchAccountDialog_FailsAndGoesBackToTheSource(t *testing.T) {
 	require.Equal(t, "account_dialog", receipt["reason_code"])
 	require.Equal(t, "source_started", receipt["rollback"])
 	require.Equal(t, false, receipt["account_committed"])
+}
+
+// With real panes, too: a target that comes up at its input box, and one whose
+// process ends right after its start.
+func TestSwitchTargetScreen_RealPanes(t *testing.T) {
+	skipIfNoTmuxBinary(t)
+	for name, tc := range map[string]struct {
+		start    func(t *testing.T, inst *Instance)
+		screen   string
+		starts   []string
+		stored   string
+		reason   any
+		rollback any
+	}{
+		"input box": {
+			start: func(t *testing.T, inst *Instance) {
+				target, _ := startKeyLogPane(t, "claude", claudeSwitchFrame(""))
+				inst.tmuxSession = target.tmuxSession
+			},
+			screen: "input_box", starts: []string{"personal"}, stored: "personal",
+		},
+		"ended": {
+			start: func(t *testing.T, inst *Instance) {
+				target := NewInstanceWithTool("target-ends", t.TempDir(), "claude")
+				require.NoError(t, target.tmuxSession.Start("sleep 1"))
+				t.Cleanup(func() { _ = target.tmuxSession.Kill() })
+				inst.tmuxSession = target.tmuxSession
+			},
+			screen: "gone", starts: []string{"personal", "work"}, stored: "work", reason: "target_gone", rollback: "source_started",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSwitchLeftoverFixture(t)
+			storage := newTestStorage(t)
+			inst := storedRunningClaude(t, f, storage, "real-target")
+			nativeSwitchTargetPane = productionSwitchTargetPane
+			t.Cleanup(func() { nativeSwitchTargetPane = func(*Instance) switchTargetPane { return nil } })
+			var starts []string
+			nativeSwitchStart = func(i *Instance) error { // the fixture restores it
+				starts = append(starts, i.Account)
+				if i.Account == "personal" {
+					tc.start(t, i)
+					return nil
+				}
+				return i.tmuxSession.Start("sleep 60")
+			}
+			result, err := ExecuteHarnessSwitch(f.cfg, inst, HarnessSwitchOptions{Target: recordOnlyTarget("personal"), Storage: storage})
+			progress := jsonFields(t, HarnessSwitchProgressFor(result, err))
+			require.Equal(t, tc.screen, progress["target_screen"])
+			require.Equal(t, tc.reason, progress["reason_code"])
+			require.Equal(t, tc.rollback, progress["rollback"])
+			require.Equal(t, tc.reason != nil, err != nil)
+			require.Equal(t, tc.starts, starts)
+			require.Equal(t, tc.stored, recordOnlyStoredRow(t, storage, inst.ID).Account)
+		})
+	}
 }

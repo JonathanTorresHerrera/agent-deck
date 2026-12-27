@@ -89,16 +89,23 @@ func TestSendQuickApprove_NeverAnswersTheAccountDialog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []string{"session", "window"} {
-		t.Run(row, func(t *testing.T) {
-			inst, window, sent := quickApprovePane(t, row, string(screen))
-			if err := sendQuickApprove(inst, window); err == nil {
-				t.Error("quick approve was not refused at the account dialog")
-			}
-			time.Sleep(300 * time.Millisecond)
-			if !sent("") {
-				t.Error("the account dialog was sent a key")
-			}
-		})
+	shown := string(screen)
+	for name, screen := range map[string]string{
+		"real screen":      shown,
+		"title off screen": shown[strings.Index(shown, "Started as"):],
+		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
+	} {
+		for _, row := range []string{"session", "window"} {
+			t.Run(name+", "+row, func(t *testing.T) {
+				inst, window, sent := quickApprovePane(t, row, screen)
+				if err := sendQuickApprove(inst, window); err == nil {
+					t.Error("quick approve was not refused at the account dialog")
+				}
+				time.Sleep(300 * time.Millisecond)
+				if !sent("") {
+					t.Error("the account dialog was sent a key")
+				}
+			})
+		}
 	}
 }

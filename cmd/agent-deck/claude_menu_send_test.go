@@ -43,9 +43,11 @@ func TestExecuteSend_RefusesAtClaudeAccountDialog(t *testing.T) {
 	}
 	shown := string(data)
 	for name, screen := range map[string]string{
-		"real screen": shown,
-		"❯ marker":    strings.Replace(shown, "> Exit", "❯ Exit", 1),
-		"narrow pane": strings.NewReplacer("belongs to another", "belongs to\n  another", "enter to confirm", "enter to\n  confirm").Replace(shown),
+		"real screen":      shown,
+		"❯ marker":         strings.Replace(shown, "> Exit", "❯ Exit", 1),
+		"narrow pane":      strings.NewReplacer("belongs to another", "belongs to\n  another", "enter to confirm", "enter to\n  confirm").Replace(shown),
+		"title off screen": shown[strings.Index(shown, "Started as"):],
+		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
 	} {
 		inst, keys := startToolKeyLogPane(t, "claude", screen)
 		for _, noWait := range []bool{false, true} {

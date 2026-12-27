@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The remote switch family is forwarded to the remote deck, which runs the
@@ -118,6 +119,27 @@ func TestSSHRunnerSwitchSession_ForwardsConfirmationAndParsesResult(t *testing.T
 	}
 	if !result.Success || result.Status != "success" || result.TargetID != "new-id" || !result.TargetReady {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+// A switch on the remote stops the session, starts it again and watches its
+// screen. The timeout that suits a quick command would end it halfway, so only
+// the caller's own deadline counts.
+func TestSSHRunnerSwitchSession_IsNotCutOffByTheCommandTimeout(t *testing.T) {
+	var left time.Duration
+	runner := &SSHRunner{commandTimeout: 30 * time.Second, runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+		if deadline, ok := ctx.Deadline(); ok {
+			left = time.Until(deadline)
+		}
+		return []byte(`{"success":false,"status":"pending","pending":true}` + "\n"), nil
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if _, err := runner.SwitchSession(ctx, "task-id", "claude", "work", false); err != nil {
+		t.Fatalf("SwitchSession: %v", err)
+	}
+	if left < 2*time.Minute {
+		t.Fatalf("the remote switch gets %v, want the caller's three minutes", left)
 	}
 }
 

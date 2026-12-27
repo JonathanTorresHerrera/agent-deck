@@ -28,7 +28,8 @@ func selectAccountOption(screen, option string) string {
 func accountDialogScreens(t *testing.T) map[string]string {
 	shown := accountDialogScreen(t)
 	rows := strings.Split(strings.TrimSuffix(shown, "\n"), "\n")
-	return map[string]string{
+	const hint = "enter to confirm · esc to exit"
+	screens := map[string]string{
 		"real screen":             shown,
 		"❯ marker":                strings.Replace(shown, "> Exit", "❯ Exit", 1),
 		"marker, no-break space":  strings.Replace(shown, "> Exit", "❯\u00a0Exit", 1),
@@ -47,6 +48,34 @@ func accountDialogScreens(t *testing.T) map[string]string {
 			"  Logged in as\n  someone@exam\nple.com\n  > Exit Claude\n    Code\n    Change\n    login\n    Copy to\n    someone@ex\nample.com\n" +
 			"    and\n    continue\n  enter to\n  confirm ·\n  esc to exit\n",
 	}
+	// What covers the key hint after Claude dropped a key, and hints that a
+	// narrow pane cuts off.
+	for _, covered := range []string{
+		"Not answered yet · wait a second, then press again",
+		"Not answered yet · ↓ after a second",
+		"Not answered yet · wait a sec…",
+		"Not answered…",
+		"enter to confirm ·\n  Not answered yet · ↓ after a second",
+		"enter to confirm · es…",
+		"Enter to conf…",
+		"Press Ctrl-C ag…",
+	} {
+		screens["key hint "+covered] = strings.Replace(shown, hint, covered, 1)
+	}
+	return screens
+}
+
+// accountDialogTops are screens too low for the whole dialog: its title is
+// above them. Its options and its key hint are there, and so is the danger.
+func accountDialogTops(t *testing.T) map[string]string {
+	shown := accountDialogScreen(t)
+	return map[string]string{
+		"title off screen":        shown[strings.Index(shown, "Started as"):],
+		"starts at the login":     shown[strings.Index(shown, "Logged in as"):],
+		"only the options":        shown[strings.Index(shown, "  > Exit"):],
+		"only the options, ❯":     strings.Replace(shown[strings.Index(shown, "  > Exit"):], ">", "❯", 1),
+		"only the options, quote": "● Claude shows this:\n" + shown + "\n● Done.\n\n" + shown[strings.Index(shown, "  > Exit"):],
+	}
 }
 
 // accountDialogQuotes are screens that only contain the dialog's words. A
@@ -60,6 +89,10 @@ func accountDialogQuotes(t *testing.T) map[string]string {
 		"quoted in a reply":                  "● Claude shows this:\n" + shown + "\n" + rule + "❯ \n" + rule + footer,
 		"quoted in a reply, > box":           "● Claude shows this:\n" + shown + "\n" + rule + "> \n" + rule + footer,
 		"quoted in a reply, shell mode":      "● Claude shows this:\n" + shown + "\n" + rule + "!\u00a0ls\n" + rule + "  ! for shell mode\n",
+		"options quoted in a reply":          "● It offers this:\n" + shown[strings.Index(shown, "  > Exit"):] + "\n" + rule + "❯ \n" + rule + footer,
+		"options quoted in a reply, > box":   "● It offers this:\n" + shown[strings.Index(shown, "  > Exit"):] + "\n" + rule + "> \n" + rule + footer,
+		"options typed in the input box":     "● Done.\n\n" + rule + "❯ " + strings.ReplaceAll(typed[strings.Index(typed, "> Exit"):], "\n", "\n  ") + "\n" + rule + footer,
+		"covered hint quoted in a reply":     "● Claude shows this:\n" + strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1) + "\n" + rule + "❯ \n" + rule + footer,
 		"title quoted in a reply":            "● It says \"This session belongs to another account\".\n\n" + rule + "❯ \n" + rule + footer,
 		"hint quoted in a reply":             "❯ what does it say?\n\n● It ends with \"enter to confirm · esc to exit\".\n\n" + rule + "❯ \n" + rule + footer,
 		"hint as the reply's last words":     "● Press enter to confirm\n" + rule + "❯ yes\n" + rule + footer,
@@ -71,9 +104,11 @@ func accountDialogQuotes(t *testing.T) map[string]string {
 }
 
 func TestClaudeMenuOpen_AccountDialog(t *testing.T) {
-	for name, screen := range accountDialogScreens(t) {
-		if !ClaudeMenuOpen(screen) {
-			t.Errorf("%s: not reported as an open menu:\n%s", name, screen)
+	for _, screens := range []map[string]string{accountDialogScreens(t), accountDialogTops(t)} {
+		for name, screen := range screens {
+			if !ClaudeMenuOpen(screen) {
+				t.Errorf("%s: not reported as an open menu:\n%s", name, screen)
+			}
 		}
 	}
 	for name, screen := range accountDialogQuotes(t) {
@@ -101,6 +136,34 @@ func TestClaudeMenuOpen_KeyHintsInAnyCase(t *testing.T) {
 	}
 	if ClaudeMenuOpen(options) {
 		t.Error("two rows without a key hint or numbers were reported as a menu")
+	}
+}
+
+// A menu's key hint starts a row, or follows a "·". A narrow pane wraps it. The
+// same letters inside another text are no hint, wherever its rows break.
+func TestClaudeMenuOpen_KeyHintStartsARow(t *testing.T) {
+	const options = " Which one?\n ❯ First\n   Second\n\n"
+	for _, row := range []string{
+		" ↑/↓ to navigate · Enter to select\n",
+		" ↑/↓ to navigate · Enter\n to select\n",
+		" Enter to sel\nect · Esc to cancel\n",
+		"│ Enter to confirm · Esc to cancel │\n",
+		"│ Enter to │\n│ confirm  │\n",
+		" Press Enter to confirm or Esc to go back\n",
+	} {
+		if !ClaudeMenuOpen(options + row) {
+			t.Errorf("not reported as an open menu with the hint %q", row)
+		}
+	}
+	for _, row := range []string{
+		" Each data center to select is listed above.\n",
+		" Pick the data center\n to select it.\n",
+		" The call center to confirm it is closed.\n",
+		" Enter\n\n to select\n",
+	} {
+		if ClaudeMenuOpen(options + row) {
+			t.Errorf("reported as an open menu because of the words %q", row)
+		}
 	}
 }
 
@@ -132,6 +195,14 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 			t.Errorf("%s: dialog = %+v, open = %v, want option %d selected", name, dialog, open, want)
 		}
 	}
+	// No login is read from a dialog without its title: that is how a caller
+	// that needs the whole dialog tells the two apart.
+	for name, screen := range accountDialogTops(t) {
+		dialog, open := DetectClaudeAccountDialog(screen)
+		if !open || dialog.LoggedInAs != "" || dialog.CopyTo != "someone@example.com" || dialog.Selected != 1 {
+			t.Errorf("%s: dialog = %+v, open = %v, want it open and without a login", name, dialog, open)
+		}
+	}
 	for name, screen := range accountDialogQuotes(t) {
 		if _, open := DetectClaudeAccountDialog(screen); open {
 			t.Errorf("%s: taken for an open dialog", name)
@@ -142,7 +213,6 @@ func TestDetectClaudeAccountDialog(t *testing.T) {
 		"no option marked":     strings.Replace(shown, "> Exit", "  Exit", 1),
 		"two options marked":   strings.Replace(shown, "  Change", "> Change", 1),
 		"an option is missing": strings.Replace(shown, "    Change login\n", "", 1),
-		"cut off at its top":   shown[strings.Index(shown, "Started as"):],
 		"empty":                "",
 	} {
 		if _, open := DetectClaudeAccountDialog(screen); open {

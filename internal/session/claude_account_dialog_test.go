@@ -1,11 +1,16 @@
 package session
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/asheshgoplani/agent-deck/internal/tmux"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,9 +32,12 @@ func accountDialogScreen(t *testing.T) string {
 // pressed again, and not the keys that answer Claude's other menus on purpose.
 // "1" and Enter approve a permission, but here that Enter ends the session.
 func TestClaudeAccountDialog_NoKeyReachesIt(t *testing.T) {
+	shown := accountDialogScreen(t)
 	for marker, screen := range map[string]string{
-		">": accountDialogScreen(t),
-		"❯": strings.Replace(accountDialogScreen(t), "> Exit", "❯ Exit", 1),
+		">":                shown,
+		"❯":                strings.Replace(shown, "> Exit", "❯ Exit", 1),
+		"title off screen": shown[strings.Index(shown, "Started as"):],
+		"covered key hint": strings.Replace(shown, "enter to confirm · esc to exit", "Not answered yet · ↓ after a second", 1),
 	} {
 		inst, keys := startKeyLogPane(t, "claude", screen)
 		pane := inst.tmuxSession
@@ -70,6 +78,7 @@ func TestClaudeOwnershipDialog_RealScreen(t *testing.T) {
 	require.True(t, ClaudeOwnershipDialog(strings.Replace(shown, "> Exit", "❯ Exit", 1)))
 	require.True(t, ClaudeOwnershipDialog(strings.Replace(shown, "Logged in as  ", "Logged in as\n  ", 1)), "a narrow pane wraps its rows")
 	require.False(t, ClaudeOwnershipDialog(shown+claudeSwitchFrame("")), "quoted above the input box")
+	require.False(t, ClaudeOwnershipDialog(shown[strings.Index(shown, "Started as"):]), "without its top it doesn't say who is logged in")
 
 	moved := strings.NewReplacer("> Exit", "  Exit", "  Change login", "> Change login").Replace(shown)
 	pane := ownershipTestPane{&scriptedSwitchPane{frames: []string{shown, moved}}}
@@ -91,4 +100,95 @@ func TestClaudeKeyHints_LowerCaseFootersAreRecognized(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 1, selected)
 	require.NotEmpty(t, claudeWeeklyLimitMenu(lower(menuFrame(nil))))
+}
+
+// failCaptures puts a tmux on PATH whose next capture-pane calls go as the plan
+// says, one letter each: "o" works, "x" fails, and "X" fails from then on. It
+// works again once the plan is used up. Everything else goes to the real tmux.
+func failCaptures(t *testing.T) (plan func(string)) {
+	t.Helper()
+	realTmux, err := exec.LookPath("tmux")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	planFile := filepath.Join(dir, "plan")
+	plan = func(steps string) { require.NoError(t, os.WriteFile(planFile, []byte(steps), 0o600)) }
+	plan("")
+	script := fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = capture-pane ]; then
+    plan=$(cat %[1]q)
+    case "$plan" in
+      X*) echo busy >&2; exit 1 ;;
+      x*) printf %%s "${plan#x}" > %[1]q; echo busy >&2; exit 1 ;;
+      o*) printf %%s "${plan#o}" > %[1]q ;;
+    esac
+    break
+  fi
+done
+exec %[2]q "$@"
+`, planFile, realTmux)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return plan
+}
+
+// A dialog can be behind a screen that can't be read. So nothing is typed
+// there, and no menu is answered. One failed read is no reason to refuse: it is
+// tried again.
+func TestClaudeGuard_AnUnreadableScreenGetsNoKey(t *testing.T) {
+	inst, keys := startKeyLogPane(t, "claude", claudeInputBoxText())
+	pane := inst.tmuxSession
+	pinned, err := pane.PinForSend()
+	require.NoError(t, err)
+	plan := failCaptures(t)
+	for name, tc := range map[string]struct {
+		send func() error
+		keys string // what a send that gets through types
+		// typed says that the text of the send was typed before this key, so
+		// the send must not be reported as safe to repeat.
+		typed bool
+	}{
+		"message":           {send: func() error { return pane.SendKeysAndEnter("run the tests") }, keys: "run the tests\r"},
+		"text only":         {send: func() error { return pinned.SendKeysChunked("run the tests") }, keys: "run the tests"},
+		"menu answer":       {send: func() error { return pane.AnswerMenu("1") }, keys: "1\r"},
+		"second Enter":      {send: pinned.SendEnter, keys: "\r", typed: true},
+		"menu answer Enter": {send: pinned.AnswerMenuWithEnter, keys: "\r", typed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := len(keys())
+			plan("X")
+			err := tc.send()
+			plan("")
+			time.Sleep(300 * time.Millisecond)
+			require.Empty(t, keys()[before:], "sent without a look at the screen")
+			require.ErrorContains(t, err, "could not be read")
+			require.Equal(t, !tc.typed, errors.Is(err, tmux.ErrAgentPaneUnconfirmed), "that error says that nothing was typed")
+
+			plan("x")
+			require.NoError(t, tc.send(), "one failed read is tried again")
+			require.Eventually(t, func() bool { return keys()[before:] == tc.keys }, 5*time.Second, 50*time.Millisecond, "the pane was not sent %q", tc.keys)
+		})
+	}
+
+	t.Run("after the text", func(t *testing.T) {
+		before := len(keys())
+		plan("oX")
+		err := pane.SendKeysAndEnter("run the tests")
+		plan("")
+		time.Sleep(300 * time.Millisecond)
+		require.Equal(t, "run the tests", keys()[before:], "Enter was pressed without a look at the screen")
+		require.ErrorContains(t, err, "Enter was not pressed")
+		require.NotErrorIs(t, err, tmux.ErrAgentPaneUnconfirmed, "that error says that nothing was typed")
+	})
+
+	// Other tools have no such dialogs, and their screens aren't looked at.
+	t.Run("another tool", func(t *testing.T) {
+		pane.SetClaudeTrustGuard(false)
+		before := len(keys())
+		plan("X")
+		defer plan("")
+		require.NoError(t, pane.SendKeysAndEnter("run the tests"))
+		time.Sleep(300 * time.Millisecond)
+		require.Equal(t, "run the tests\r", keys()[before:])
+	})
 }
