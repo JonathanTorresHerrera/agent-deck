@@ -122,6 +122,7 @@ func TestSwitchTargetScreen_RealPanes(t *testing.T) {
 		"ended": {
 			start: func(t *testing.T, inst *Instance) {
 				target := NewInstanceWithTool("target-ends", t.TempDir(), "claude")
+				target.tmuxSession.RunCommandAsInitialProcess = true // as Claude runs: the pane ends with it
 				require.NoError(t, target.tmuxSession.Start("sleep 1"))
 				t.Cleanup(func() { _ = target.tmuxSession.Kill() })
 				inst.tmuxSession = target.tmuxSession

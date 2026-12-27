@@ -14,7 +14,8 @@ func ClaudeOwnershipDialog(raw string) bool {
 }
 
 // ownershipChoice returns the login the dialog names and its marked option, 1
-// to 3 from the top, or 0 if the option to copy names another login.
+// to 3 from the top, or 0 if the option to copy names another login or the
+// dialog's top isn't on screen.
 func ownershipChoice(raw string) (string, int) {
 	dialog, open := tmux.DetectClaudeAccountDialog(raw)
 	if !open || dialog.CopyTo != dialog.LoggedInAs {

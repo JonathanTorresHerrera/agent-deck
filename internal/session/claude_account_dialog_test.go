@@ -78,7 +78,12 @@ func TestClaudeOwnershipDialog_RealScreen(t *testing.T) {
 	require.True(t, ClaudeOwnershipDialog(strings.Replace(shown, "> Exit", "❯ Exit", 1)))
 	require.True(t, ClaudeOwnershipDialog(strings.Replace(shown, "Logged in as  ", "Logged in as\n  ", 1)), "a narrow pane wraps its rows")
 	require.False(t, ClaudeOwnershipDialog(shown+claudeSwitchFrame("")), "quoted above the input box")
-	require.False(t, ClaudeOwnershipDialog(shown[strings.Index(shown, "Started as"):]), "without its top it doesn't say who is logged in")
+
+	low := shown[strings.Index(shown, "Started as"):]
+	require.True(t, ClaudeOwnershipDialog(low), "a low pane doesn't show its title")
+	lowPane := ownershipTestPane{&scriptedSwitchPane{frames: []string{low}}}
+	HighlightClaudeCopy(lowPane)
+	require.Empty(t, lowPane.keys, "without its top it doesn't say who is logged in")
 
 	moved := strings.NewReplacer("> Exit", "  Exit", "  Change login", "> Change login").Replace(shown)
 	pane := ownershipTestPane{&scriptedSwitchPane{frames: []string{shown, moved}}}

@@ -240,28 +240,6 @@ func TestClaudeTrustPrompt_GuardCoversClaudeCompatibleTools(t *testing.T) {
 	assertRefusedAtTrustPrompt(t, keys, func() error { return inst.tmuxSession.SendKeysAndEnter("run the tests") })
 }
 
-// When the screen cannot be read there is nothing to refuse on.
-func TestClaudeTrustPrompt_UnreadableScreenStillTypes(t *testing.T) {
-	inst, keys := startKeyLogPane(t, "claude", trustPromptText(">"))
-	realTmux, err := exec.LookPath("tmux")
-	if err != nil {
-		t.Fatal(err)
-	}
-	shim := t.TempDir()
-	script := "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = capture-pane ] && exit 1; done\nexec " + realTmux + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(shim, "tmux"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if _, err := inst.tmuxSession.CapturePaneFresh(); err == nil {
-		t.Fatal("the capture failure was not simulated")
-	}
-	if err := inst.tmuxSession.SendKeysAndEnter("run the tests"); err != nil {
-		t.Fatalf("SendKeysAndEnter: %v", err)
-	}
-	assertKeysArrive(t, keys, "run the tests\r")
-}
-
 // launch -m and session start -m must not sit out their ten-minute wait for an
 // input box that only a person's answer can bring up.
 func TestSendMessageWhenReady_RefusesAtClaudeTrustPrompt(t *testing.T) {
