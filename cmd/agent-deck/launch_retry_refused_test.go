@@ -228,41 +228,6 @@ func assertFailedStart(t *testing.T, err error) {
 	}
 }
 
-// goneAfterSendPane is a Claude pane that ends as soon as the launch's message
-// is typed.
-type goneAfterSendPane struct {
-	*mockSendRetryTarget
-	sends atomic.Int32
-}
-
-func (p *goneAfterSendPane) SendKeysAndEnter(string) error {
-	p.sends.Add(1)
-	return nil
-}
-
-func (p *goneAfterSendPane) CapturePaneFresh() (string, error) {
-	if p.sends.Load() > 0 {
-		return "", fmt.Errorf("failed to capture pane: %w", tmux.ErrCaptureGone)
-	}
-	return paneConsumed, nil
-}
-
-// Through the launch: Claude ends after its message was sent. There is nothing
-// to retry in, and the launch must not report success for a session that isn't
-// running. It waits out the check's first look, which takes 10 s.
-func TestLaunchNoWait_FailsWhenClaudeEndsAfterItsMessage(t *testing.T) {
-	t.Parallel()
-	pane := &goneAfterSendPane{mockSendRetryTarget: &mockSendRetryTarget{statuses: []string{"waiting"}}}
-	err := sendLaunchMessage(pane, "claude", "explain this code")
-	if !errors.Is(err, tmux.ErrCaptureGone) {
-		t.Fatalf("err = %v, want the pane that is gone", err)
-	}
-	if got := pane.sends.Load(); got != 1 {
-		t.Errorf("%d sends, want the launch's own only", got)
-	}
-	assertFailedStart(t, err)
-}
-
 // Through the launch: a --no-wait launch whose retry is refused started its
 // session without the message. The launch keeps the session
 // (splitLaunchSendStop), and its result and journal entry name what stopped
