@@ -662,12 +662,17 @@ func stepFork(w *widthRun) error {
 	return nil
 }
 
-// forkSettled reports whether the preview shows the fork as it stays: waiting,
-// with a clean worktree and under its own name. The preview reads that name
-// from the running client. If it looks before the client is up, it says "auto
-// petname … after restart" and looks again only 30 seconds later.
+// forkSettled reports whether the screen shows the fork as it stays. Two parts
+// of it can lag behind the preview's status:
+//   - The fork's row in the list, which is the selected one, and the counts of
+//     its group come from a copy of the statuses that is refreshed every few
+//     seconds.
+//   - The preview reads the fork's name from the running client. If it looks
+//     before the client is up, it says "auto petname … after restart" and looks
+//     again only 30 seconds later.
 func forkSettled(pane string, width int) bool {
 	if !strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") ||
+		!strings.Contains(pane, "▶└─ ◐ claude-wait") ||
 		!strings.Contains(pane, "Name:    claude-waiting (fork)") {
 		return false
 	}

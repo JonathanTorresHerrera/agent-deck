@@ -132,10 +132,11 @@ func TestListBodyLinesKeepsRowBesidePreviewDivider(t *testing.T) {
 }
 
 // The committed 14-fork frames are the settled screen at each size. The same
-// frames with the name the preview shows before it knows the client's own are
-// not, whether that line is cut off or not.
-func TestForkSettledWaitsForTheForksName(t *testing.T) {
+// frames are not settled while the preview does not know the fork's name yet
+// (that line may be cut off), or while the list still shows its old status.
+func TestForkSettledWaitsForTheNameAndTheRow(t *testing.T) {
 	const name = "Name:    claude-waiting (fork)"
+	const row = "▶└─ ◐ claude-wait"
 	for width, file := range map[int]string{80: "80x24", 120: "120x40", 200: "200x50"} {
 		golden, err := os.ReadFile(filepath.Join("testdata", "golden", "14-fork_"+file+".golden"))
 		if err != nil {
@@ -145,12 +146,13 @@ func TestForkSettledWaitsForTheForksName(t *testing.T) {
 		if !forkSettled(pane, width) {
 			t.Errorf("%s: the committed frame does not count as settled", file)
 		}
-		for _, early := range []string{
-			`Name:    auto petname — "claude-waiting (fork)" after restart`,
-			`Name:    auto petname — "claude-waiting (...`,
+		for early, final := range map[string]string{
+			`Name:    auto petname — "claude-waiting (fork)" after restart`: name,
+			`Name:    auto petname — "claude-waiting (...`:                  name,
+			"▶└─ ○ claude-wait":                                             row,
 		} {
-			if forkSettled(strings.Replace(pane, name, early, 1), width) {
-				t.Errorf("%s: settled while the preview shows %q", file, early)
+			if forkSettled(strings.Replace(pane, final, early, 1), width) {
+				t.Errorf("%s: settled while the screen shows %q", file, early)
 			}
 		}
 	}
