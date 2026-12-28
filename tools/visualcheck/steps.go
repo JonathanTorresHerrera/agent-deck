@@ -645,25 +645,43 @@ func stepFork(w *widthRun) error {
 		return err
 	}
 	// The fork exists before its tmux client finishes launching. Capture the
-	// fixture's settled pane, not an arbitrary spinner frame.
+	// fixture's settled pane, not an arbitrary spinner frame. The limit has to
+	// outlast the 30 seconds for which the preview keeps an empty answer about
+	// the name (see forkSettled), and stay under the minute at which the
+	// preview's "just now" becomes "1m ago".
 	if err := w.waitFor(func() (bool, error) {
 		pane, err := w.pane()
 		if err != nil {
 			return false, err
 		}
-		if w.spec.width == 80 {
-			// The 24-line preview has no room to show the client's output.
-			return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-				strings.Contains(pane, "Status:  clean"), nil
-		}
-		return strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") &&
-			strings.Contains(pane, "Claude Code synthetic fixture") &&
-			!strings.Contains(pane, "Starting Claude session..."), nil
-	}, 30*time.Second); err != nil {
+		return forkSettled(pane, w.spec.width), nil
+	}, 45*time.Second); err != nil {
 		return fmt.Errorf("forked client did not settle: %w", err)
 	}
 	w.capture("14-fork")
 	return nil
+}
+
+// forkSettled reports whether the screen shows the fork as it stays. Two parts
+// of it can lag behind the preview's status:
+//   - The fork's row in the list, which is the selected one, and the counts of
+//     its group come from a copy of the statuses that is refreshed every few
+//     seconds.
+//   - The preview reads the fork's name from the running client. If it looks
+//     before the client is up, it says "auto petname … after restart" and looks
+//     again only 30 seconds later.
+func forkSettled(pane string, width int) bool {
+	if !strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") ||
+		!strings.Contains(pane, "▶└─ ◐ claude-wait") ||
+		!strings.Contains(pane, "Name:    claude-waiting (fork)") {
+		return false
+	}
+	if width == 80 {
+		// The 24-line preview has no room to show the client's output.
+		return strings.Contains(pane, "Status:  clean")
+	}
+	return strings.Contains(pane, "Claude Code synthetic fixture") &&
+		!strings.Contains(pane, "Starting Claude session...")
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
