@@ -317,18 +317,24 @@ func stepGroupView(w *widthRun) error {
 	// instance does not always open there (a release-gate run on g14 opened
 	// on backend), so put it there explicitly: Home, then wait for alpha's
 	// own preview.
+	cursorState := groupViewCursorDiagnostic("", false)
 	if err := w.s.waitFor(5*time.Second, func() (bool, error) {
+		cursorState = groupViewCursorDiagnostic("", false)
 		if _, err := w.s.exec("tmux", "send-keys", "-t", name, "Home"); err != nil {
 			return false, err
 		}
 		time.Sleep(80 * time.Millisecond)
 		pane, err := w.s.capturePane(name)
+		cursorState = groupViewCursorDiagnostic(pane, err == nil)
 		if err != nil {
 			return false, err
 		}
 		return strings.Contains(pane, "📁 alpha"), nil
 	}); err != nil {
-		return fmt.Errorf("group view cursor never reached alpha: %w", err)
+		// This scoped pane is removed on return; the generic retry logger
+		// captures the main pane. Retain closed state from the existing poll,
+		// with no extra command or added wait after its deadline.
+		return fmt.Errorf("group view cursor never reached alpha (%s): %w", cursorState, err)
 	}
 	var raw string
 	if err := w.s.waitFor(5*time.Second, func() (bool, error) {
@@ -660,28 +666,6 @@ func stepFork(w *widthRun) error {
 	}
 	w.capture("14-fork")
 	return nil
-}
-
-// forkSettled reports whether the screen shows the fork as it stays. Two parts
-// of it can lag behind the preview's status:
-//   - The fork's row in the list, which is the selected one, and the counts of
-//     its group come from a copy of the statuses that is refreshed every few
-//     seconds.
-//   - The preview reads the fork's name from the running client. If it looks
-//     before the client is up, it says "auto petname … after restart" and looks
-//     again only 30 seconds later.
-func forkSettled(pane string, width int) bool {
-	if !strings.Contains(pane, "claude-waiting (fork)  ◐ waiting") ||
-		!strings.Contains(pane, "▶└─ ◐ claude-wait") ||
-		!strings.Contains(pane, "Name:    claude-waiting (fork)") {
-		return false
-	}
-	if width == 80 {
-		// The 24-line preview has no room to show the client's output.
-		return strings.Contains(pane, "Status:  clean")
-	}
-	return strings.Contains(pane, "Claude Code synthetic fixture") &&
-		!strings.Contains(pane, "Starting Claude session...")
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
