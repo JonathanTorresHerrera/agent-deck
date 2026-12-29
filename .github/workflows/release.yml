@@ -5,14 +5,6 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
-  # Manual escape hatch. A standalone tag re-push does not reliably re-fire
-  # the tag-push event when the ref->SHA mapping is unchanged (GitHub
-  # suppresses the duplicate event), which left v1.9.36 tagged but never
-  # published. Dispatch this against `main` with the tag to publish, e.g.
-  # `gh workflow run release.yml --ref main -f tag=v1.9.36`.
   workflow_dispatch:
     inputs:
       tag:

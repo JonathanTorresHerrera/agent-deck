@@ -9,27 +9,6 @@
 name: Eval smoke
 
 on:
-  pull_request:
-    paths:
-      - 'tests/eval/**'
-      - 'cmd/agent-deck/feedback_cmd.go'
-      - 'cmd/agent-deck/main.go'
-      - 'internal/ui/feedback_dialog*.go'
-      - 'internal/ui/home.go'
-      - 'internal/ui/preview*.go'
-      - 'internal/tmux/**'
-      - 'internal/session/instance.go'
-      - 'internal/feedback/**'
-      - 'internal/session/userconfig.go'
-      - 'scripts/reap-stale-tmux.sh'
-      - 'tests/ci/reap-stale-tmux.test.sh'
-      - '.github/workflows/structure-advisory.yml'
-      - 'tests/ci/structure-advisory-workflow.test.sh'
-      - '.github/workflows/dependabot-automerge.yml'
-      - 'tests/ci/dependabot-automerge-workflow.test.sh'
-      - '.github/workflows/eval-smoke.yml'
-      - 'go.mod'
-      - 'go.sum'
   workflow_dispatch: {}
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a

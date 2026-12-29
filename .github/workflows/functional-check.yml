@@ -1,15 +1,6 @@
 name: Functional check (advisory)
 
 on:
-  pull_request:
-    paths:
-      - 'cmd/**'
-      - 'internal/**'
-      - 'tools/funccheck/**'
-      - 'Makefile'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/functional-check.yml'
   workflow_dispatch: {}
 
 permissions:

@@ -7,13 +7,6 @@
 name: tmux systemd-user acceptance
 
 on:
-  pull_request:
-    paths:
-      - 'internal/tmux/**'
-      - 'internal/testutil/**'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/tmux-systemd-user-acceptance.yml'
   workflow_dispatch: {}
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a

@@ -1,3 +1,15 @@
+# Fork workflow entry points
+
+This fork keeps inherited hosted workflows manual. Automatic push, pull-request,
+PR-target, schedule, issue and workflow-run triggers are removed from this
+release branch. Job definitions and permissions remain unchanged. Manual
+entry points do not supply missing PR metadata; a skipped job is not evidence.
+
+Qualification receipts must identify the exact source, executed Linux checks
+and retained evidence. macOS: not yet qualified, pending Mac host run. Linux
+evidence does not qualify macOS. The inherited reference below describes the
+original jobs and trigger arrangements, not this branch's current triggers.
+
 # GitHub Actions workflows
 
 This directory holds the CI/CD gates and automation for agent-deck. After the

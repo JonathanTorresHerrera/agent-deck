@@ -9,19 +9,7 @@ name: python-compat
 # live conductor could regress unnoticed.
 
 on:
-  pull_request:
-    paths:
-      - 'internal/session/conductor_bridge.py'
-      - 'conductor/tests/**'
-      - 'scripts/watchdog/**'
-      - '.github/workflows/python-compat.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'internal/session/conductor_bridge.py'
-      - 'conductor/tests/**'
-      - 'scripts/watchdog/**'
-      - '.github/workflows/python-compat.yml'
+  workflow_dispatch:
 
 jobs:
   bridge-import:

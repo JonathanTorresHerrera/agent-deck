@@ -20,8 +20,7 @@ name: Dependabot auto-merge
 # dependabot[bot], so a fork PR from anyone else is a no-op.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize]
+  workflow_dispatch:
 
 permissions:
   contents: write

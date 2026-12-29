@@ -19,11 +19,7 @@
 name: Leak check
 
 on:
-  pull_request:
-    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
-    branches:
-      - base/patch-1.16.22-graceful-exit
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -4,19 +4,7 @@
 name: telegram-reliability
 
 on:
-  pull_request:
-    branches: [ main ]
-    paths:
-      - 'internal/session/worker_scratch*.go'
-      - 'internal/session/telegram_reliability.go'
-      - 'internal/session/telegram_validator.go'
-      - 'internal/session/env.go'
-      - 'internal/session/issue113*_*.go'
-      - 'cmd/agent-deck/cmd_telegram_doctor*.go'
-      - 'cmd/agent-deck/main.go'
-      - '.github/workflows/telegram-reliability.yml'
-  push:
-    branches: [ main ]
+  workflow_dispatch:
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a
 # TUI or daemon installs a newer release on its own and restarts in place;

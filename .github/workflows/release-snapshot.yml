@@ -17,12 +17,7 @@
 name: Release Snapshot (PR drift check)
 
 on:
-  pull_request:
-    paths:
-      - '.goreleaser.yml'
-      - 'cmd/agent-deck/**'
-      - '.github/workflows/release.yml'
-      - '.github/workflows/release-snapshot.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

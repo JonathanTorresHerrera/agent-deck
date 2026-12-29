@@ -13,16 +13,6 @@
 name: Web tests
 
 on:
-  pull_request:
-    paths:
-      - 'internal/web/**'
-      - 'cmd/agent-deck/web_cmd.go'
-      - 'tests/web/**'
-      - 'documentation/webui-overhaul-plan.md'
-      - '.github/workflows/web-tests.yml'
-      - 'Makefile'
-      - 'go.mod'
-      - 'go.sum'
   workflow_dispatch: {}
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a

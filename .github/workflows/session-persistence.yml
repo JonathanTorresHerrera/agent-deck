@@ -17,21 +17,6 @@
 name: Session persistence
 
 on:
-  pull_request:
-    paths:
-      - 'internal/tmux/**'
-      - 'internal/session/instance.go'
-      - 'internal/session/userconfig.go'
-      - 'internal/session/storage*.go'
-      - 'cmd/session_cmd.go'
-      - 'cmd/start_cmd.go'
-      - 'cmd/restart_cmd.go'
-      - 'scripts/verify-session-persistence.sh'
-      - 'scripts/verify-session-persistence.d/**'
-      - 'scripts/verify-session-persistence_test.go'
-      - 'internal/session/session_persistence_test.go'
-      - 'CLAUDE.md'
-      - '.github/workflows/session-persistence.yml'
   workflow_dispatch: {}
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a

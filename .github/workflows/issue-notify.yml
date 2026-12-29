@@ -1,8 +1,7 @@
 name: Issue Notification
 
 on:
-  issues:
-    types: [opened]
+  workflow_dispatch:
 
 jobs:
   notify:

@@ -1,13 +1,5 @@
 name: Runtime health acceptance
 on:
-  pull_request:
-    paths:
-      - 'cmd/agent-deck/health*'
-      - 'cmd/agent-deck/remote_exec_ssh_test.go'
-      - 'internal/health/**'
-      - 'internal/ui/runtime_health*'
-      - 'scripts/runtime-health/**'
-      - '.github/workflows/runtime-health-acceptance.yml'
   workflow_dispatch:
 jobs:
   acceptance:

@@ -1,14 +1,7 @@
 name: Status pass Docker regression
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - internal/session/codex_exclusion_cache.go
-      - internal/session/codex_status_pass_regression_test.go
-      - internal/ui/status_pass_sweep_test.go
-      - scripts/ci/status-pass-*
-      - .github/workflows/status-pass-regression.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
