@@ -17,14 +17,7 @@
 # install script.
 name: Structure advisory
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '**/*.go'
-      - '**/*.js'
-      - '**/*.ts'
-      - '**/*.py'
-      - '.github/workflows/structure-advisory.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 env:

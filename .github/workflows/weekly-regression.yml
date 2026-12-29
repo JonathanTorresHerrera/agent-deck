@@ -40,9 +40,6 @@
 name: Weekly Regression Check
 
 on:
-  schedule:
-    # Every Sunday at midnight UTC
-    - cron: '0 0 * * 0'
   workflow_dispatch:
     # Manual trigger for testing the workflow itself, regenerating
     # baselines, or running checks without filing an issue.

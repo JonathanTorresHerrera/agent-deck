@@ -2,13 +2,6 @@
 name: Deploy to GitHub Pages
 
 on:
-  # Runs on pushes to main branch
-  push:
-    branches: ["main"]
-    paths:
-      - 'site/**'
-
-  # Allows manual trigger
   workflow_dispatch:
 
 # Sets permissions for GITHUB_TOKEN

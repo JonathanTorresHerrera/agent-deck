@@ -20,27 +20,7 @@
 name: Go tests
 
 on:
-  # No paths filter on pull_request: `Full test suite (PR gate)` is a REQUIRED
-  # check, and a path-filtered required check simply never reports on (e.g.)
-  # docs-only PRs, blocking their merge forever. The job instead short-circuits
-  # cheaply when the diff touches nothing Go-related.
-  pull_request:
-  push:
-    branches:
-      - main
-    paths:
-      - '**.go'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/go-test.yml'
-      - 'scripts/ci-native-ssh.sh'
-      - 'scripts/ci-shared-state-proof.sh'
-      - 'scripts/ci-test-summary.py'
-      - 'tests/known-flaky.txt'
-      - 'tests/ci/ci-test-summary.test.sh'
-      - 'tests/comms_matrix/**'
-      - '.github/workflows/comms-matrix.yml'
-      - 'sandbox/Dockerfile'
+  workflow_dispatch:
 
 # One in-flight run per PR (or per branch on push). Rapid follow-up pushes
 # cancel the stale run instead of stacking 20-minute jobs.

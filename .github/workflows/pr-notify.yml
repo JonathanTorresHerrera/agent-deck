@@ -1,8 +1,7 @@
 name: PR Notification
 
 on:
-  pull_request_target:
-    types: [opened, ready_for_review]
+  workflow_dispatch:
 
 # Read-only token: the job only reads PR data and posts to ntfy with a secret.
 permissions:

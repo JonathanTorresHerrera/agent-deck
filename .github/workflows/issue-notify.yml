@@ -1,8 +1,7 @@
 name: Issue Notification
 
 on:
-  issues:
-    types: [opened]
+  workflow_dispatch:
 
 # Read-only token: the job only reads issue data and posts to ntfy with a secret.
 permissions:

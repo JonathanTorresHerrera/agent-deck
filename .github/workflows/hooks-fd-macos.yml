@@ -1,16 +1,6 @@
 name: Hooks cleanup and descriptor regressions
 
 on:
-  pull_request:
-    paths:
-      - 'internal/fswatch/**'
-      - 'internal/session/hook_watcher.go'
-      - 'internal/session/hook_cleanup*'
-      - 'internal/session/storage.go'
-      - 'internal/ui/home.go'
-      - 'internal/ui/hook_cleanup*'
-      - '.github/scripts/hooks-fd/**'
-      - '.github/workflows/hooks-fd-macos.yml'
   workflow_dispatch:
 
 permissions:

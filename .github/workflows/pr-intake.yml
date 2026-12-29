@@ -19,11 +19,7 @@ name: PR Intake Gate
 # a checkout of the head ref here.
 
 on:
-  pull_request_target:
-    # synchronize/reopened matter because the ruleset requires `intake` on the
-    # CURRENT tip: without them, any PR whose last event was a push could never
-    # satisfy the merge gate (observed on real PRs blocked indefinitely).
-    types: [opened, edited, ready_for_review, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read

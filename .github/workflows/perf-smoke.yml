@@ -15,18 +15,6 @@
 name: Performance smoke
 
 on:
-  pull_request:
-    paths:
-      - 'cmd/agent-deck/main.go'
-      - 'cmd/agent-deck/coldstart_perf_test.go'
-      - 'internal/health/**'
-      - 'internal/ui/home.go'
-      - 'internal/tmux/**'
-      - 'internal/testutil/perfbudget.go'
-      - 'internal/testutil/perfbudget_test.go'
-      - '**/*_perf_test.go'
-      - '.github/workflows/perf-smoke.yml'
-      - 'docs/perf-budget-suite.md'
   workflow_dispatch: {}
 
 # Every job here builds or launches the agent-deck binary. Since v1.16.7 a

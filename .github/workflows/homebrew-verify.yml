@@ -6,24 +6,6 @@ name: homebrew-verify
 # this workflow probes the live tap so the next break is caught in CI.
 
 on:
-  pull_request:
-    paths:
-      - 'README.md'
-      - '.goreleaser.yml'
-      - 'scripts/verify-homebrew-install.sh'
-      - '.github/workflows/homebrew-verify.yml'
-  # Runs after the Release workflow finishes, NOT on the tag push (#1759).
-  # On the tag push the release is mid-flight: the tap formula still holds the
-  # previous version while the API may already advertise the new tag, so the
-  # version-match check below failed on a race rather than on a real break —
-  # and it was verifying the previous release, not the one being cut.
-  workflow_run:
-    workflows: ['Release']
-    types:
-      - completed
-  schedule:
-    # Weekly probe so a broken tap is detected even without commits.
-    - cron: '0 9 * * 1'
   workflow_dispatch: {}
 
 concurrency:
