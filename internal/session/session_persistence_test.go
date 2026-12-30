@@ -46,6 +46,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -286,35 +287,138 @@ func startTmuxInsideFakeLogin(t *testing.T, serverName string) (string, int) {
 		// -L <serverName> confines kill-server to this test's private socket.
 		_ = exec.Command("tmux", "-L", serverName, "kill-server").Run()
 	})
-	// Poll up to 3s for the tmux server process to appear. pgrep with
-	// the unique -L <serverName> argument ensures we only ever match
-	// the server we just started.
+	// Poll the private socket for the server's own PID. Matching process
+	// argv can select systemd-run or bash before the server even starts.
 	deadline := time.Now().Add(3 * time.Second)
-	var pid int
-	for time.Now().Before(deadline) {
-		out, err := exec.Command("pgrep", "-f", "tmux -L "+serverName+" ").Output()
-		if err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				p, perr := strconv.Atoi(line)
-				if perr == nil && p > 0 {
-					pid = p
-					break
-				}
-			}
-			if pid > 0 {
-				break
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	pid := waitForPersistenceTmuxServerPID(ctx, serverName)
 	if pid == 0 {
 		t.Fatalf("startTmuxInsideFakeLogin: could not locate tmux server PID for -L %s within 3s", serverName)
 	}
 	return fakeName, pid
+}
+
+// waitForPersistenceTmuxServerPID shares the caller's one deadline across every
+// query and polling interval. The socket, rather than process argv, owns identity.
+func waitForPersistenceTmuxServerPID(ctx context.Context, serverName string) int {
+	var pid int
+	for ctx.Err() == nil {
+		out, err := exec.CommandContext(ctx, "tmux", "-L", serverName,
+			"display-message", "-p", "-t", "persist", "#{pid}").Output()
+		if err == nil && ctx.Err() == nil {
+			if candidate, parseErr := strconv.Atoi(strings.TrimSpace(string(out))); parseErr == nil && candidate > 1 {
+				pid = candidate
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return pid
+}
+
+// persistencePIDTestSocket registers exact owned cleanup before any process
+// can start. It never addresses the default tmux socket.
+func persistencePIDTestSocket(t *testing.T) string {
+	t.Helper()
+	serverName := "agentdeck-test-persist-" + randomHex8(t)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "tmux", "-L", serverName, "kill-server").Run()
+	})
+	return serverName
+}
+
+func startPersistencePIDTestServer(t *testing.T, serverName string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Record the server identity at creation, independently of discovery.
+	out, err := exec.CommandContext(ctx, "tmux", "-L", serverName, "-f", "/dev/null",
+		"new-session", "-d", "-P", "-F", "#{pid}", "-s", "persist", "exec sleep 300").Output()
+	if err != nil {
+		t.Fatalf("create private tmux server: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid server PID at creation: %q (%v)", out, err)
+	}
+	return pid
+}
+
+func TestPersistenceServerPID_RealDecoy(t *testing.T) {
+	serverName := persistencePIDTestSocket(t)
+	pattern := "tmux -L " + serverName + " "
+	decoyCtx, stopDecoy := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(stopDecoy)
+	// exec preserves this owned PID while giving a real sleep process argv
+	// that matches the old discovery pattern. Start it before the server.
+	decoy := exec.CommandContext(decoyCtx, "bash", "-c", `exec -a "$0" sleep 300`, pattern+"decoy")
+	if err := decoy.Start(); err != nil {
+		t.Fatalf("start decoy: %v", err)
+	}
+	t.Cleanup(func() {
+		stopDecoy()
+		if err := decoy.Wait(); err != nil {
+			if _, exited := err.(*exec.ExitError); !exited {
+				t.Errorf("reap owned decoy: %v", err)
+			}
+		}
+	})
+	expected := startPersistencePIDTestServer(t, serverName)
+	assertDecoyAlive := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(decoy.Process.Pid), "-o", "args=").Output()
+		if err != nil || !strings.Contains(string(out), pattern) {
+			t.Fatalf("decoy must remain alive with the old pattern in its actual argv: %v: %q", err, out)
+		}
+	}
+	assertDecoyAlive()
+	oldCtx, cancelOld := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelOld()
+	out, err := exec.CommandContext(oldCtx, "pgrep", "-f", pattern).Output()
+	if err != nil {
+		t.Fatalf("old discovery negative control: %v", err)
+	}
+	first := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
+	oldPID, err := strconv.Atoi(first)
+	if err != nil || oldPID != decoy.Process.Pid || oldPID == expected {
+		t.Fatalf("old discovery must choose decoy %d, not server %d: %q (%v)", decoy.Process.Pid, expected, out, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if got := waitForPersistenceTmuxServerPID(ctx, serverName); got != expected || got == decoy.Process.Pid {
+		t.Fatalf("server discovery got %d, want server %d rather than decoy %d", got, expected, decoy.Process.Pid)
+	}
+	assertDecoyAlive()
+}
+
+func TestPersistenceServerPID_MissingSocket(t *testing.T) {
+	serverName := persistencePIDTestSocket(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if got := waitForPersistenceTmuxServerPID(ctx, serverName); got != 0 {
+		t.Fatalf("missing owned socket yielded PID %d", got)
+	}
+	if ctx.Err() != context.DeadlineExceeded {
+		t.Fatalf("missing socket did not consume the single discovery deadline: %v", ctx.Err())
+	}
+}
+
+func TestPersistenceServerPID_ExpiredDeadline(t *testing.T) {
+	serverName := persistencePIDTestSocket(t)
+	_ = startPersistencePIDTestServer(t, serverName)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if got := waitForPersistenceTmuxServerPID(ctx, serverName); got != 0 {
+		t.Fatalf("expired deadline yielded live server PID %d", got)
+	}
 }
 
 // pidCgroup returns the contents of /proc/<pid>/cgroup (unified hierarchy

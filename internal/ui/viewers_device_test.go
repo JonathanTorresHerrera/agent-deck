@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -40,21 +41,19 @@ func TestFitViewersBadge_DevicesThenCountThenEye(t *testing.T) {
 
 	got, width := fitViewersBadge(viewers, true, false, -1)
 	assert.Equal(t, cellWidth(full), width)
-	assert.Contains(t, got, "iPad+PC")
+	assert.Equal(t, full, ansi.Strip(got))
 
 	got, width = fitViewersBadge(viewers, true, false, cellWidth(full))
 	assert.Equal(t, cellWidth(full), width, "exactly enough room keeps the devices")
-	assert.Contains(t, got, "iPad+PC")
+	assert.Equal(t, full, ansi.Strip(got))
 
 	got, width = fitViewersBadge(viewers, true, false, cellWidth(full)-1)
 	assert.Equal(t, cellWidth(count), width, "one cell short of the devices falls back to the count")
-	assert.Contains(t, got, "2")
-	assert.NotContains(t, got, "iPad")
+	assert.Equal(t, count, ansi.Strip(got))
 
 	got, width = fitViewersBadge(viewers, true, false, cellWidth(count)-1)
 	assert.Equal(t, cellWidth(eye), width, "then the eye alone")
-	assert.Contains(t, got, viewersEye)
-	assert.NotContains(t, got, "2")
+	assert.Equal(t, eye, ansi.Strip(got))
 
 	got, width = fitViewersBadge(viewers, true, false, cellWidth(eye)-1)
 	assert.Equal(t, "", got, "then nothing")
