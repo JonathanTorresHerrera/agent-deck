@@ -5640,12 +5640,15 @@ func (s *Session) BackgroundWorkPending() bool {
 		return pending
 	}
 	stripped := StripANSI(rawContent)
-	var pending bool
+	var pending, liveTurn bool
 	if isClaude {
 		// A Stop hook says the previous turn ended. A footer that shows the
 		// interrupt hint says a new one is running (claudeTurnLive).
-		pending = claudeBackgroundWorkPending(trimClaudeTrailingRoster(stripped)) ||
-			claudeTurnLive(stripped)
+		pending = claudeBackgroundWorkPending(trimClaudeTrailingRoster(stripped))
+		if !pending {
+			liveTurn = claudeTurnLive(stripped)
+			pending = liveTurn
+		}
 	} else {
 		pending = antigravityBackgroundWorkPending(stripped)
 	}
@@ -5653,6 +5656,13 @@ func (s *Session) BackgroundWorkPending() bool {
 	s.mu.Lock()
 	s.bgWorkPending = pending
 	s.bgWorkCheckedAt = time.Now()
+	if liveTurn {
+		// A turn that is only visibly live ends at any moment, and a frame
+		// captured just before Claude redraws its footer still shows the
+		// hint. Never serve that answer from the cache: the next call looks
+		// again (CapturePane keeps its own 500ms cache).
+		s.bgWorkCheckedAt = time.Time{}
+	}
 	// Fork patch 27: the same capture refreshes the cached substate. The hook
 	// fast path in UpdateStatus returns before GetStatus (the only other
 	// per-tick writer of lastSubstate), so without this CachedSubstate, which

@@ -102,17 +102,34 @@ const claudeFooterScanLines = 60
 //
 // Claude starts a turn without a UserPromptSubmit hook when a background task
 // or a teammate reports back, so the last hook on disk is still the previous
-// turn's Stop. The footer is drawn by the TUI, never by transcript text, and
-// an open menu replaces it; a menu is checked anyway because it blocks the
-// turn until the operator picks.
+// turn's Stop.
+//
+// Only the rows under the input box are read: from its lower rule down to the
+// agent roster. Transcript text sits above the box and cannot match. An open
+// menu replaces the box and blocks the turn; the strict ClaudeMenuOpen is
+// used because an answer that merely asks "Would you like me to push?" is
+// not a menu.
 func claudeTurnLive(content string) bool {
-	if content == "" || hasOpenInteractiveMenu(content) {
+	if content == "" || ClaudeMenuOpen(content) {
 		return false
 	}
 	lines := lastNLines(content, claudeFooterScanLines)
+	box := -1
 	for i := len(lines) - 1; i >= 0; i-- {
-		if claudeFooterRe.MatchString(lines[i]) {
-			return strings.Contains(strings.ToLower(lines[i]), "esc to interrupt")
+		if isHorizontalRuleLine(lines[i]) {
+			box = i
+			break
+		}
+	}
+	if box < 0 {
+		return false
+	}
+	for _, line := range lines[box+1:] {
+		if claudeRosterRowRe.MatchString(line) {
+			break
+		}
+		if strings.Contains(strings.ToLower(line), "esc to interrupt") {
+			return true
 		}
 	}
 	return false

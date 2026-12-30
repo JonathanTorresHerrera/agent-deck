@@ -58,6 +58,49 @@ const paneClaudeStaleFooterAboveIdle = `  ⏵⏵ bypass permissions on (shift+ta
 ─────────────────────────────────────────────────────────────────────────────────────────
   ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents`
 
+// The previous turn ended on a question, then a teammate's report started a
+// new one. A question in the answer is not an open menu.
+const paneClaudeLiveTurnAfterQuestion = `● Would you like me to push it?
+
+· Levitating… (4s · ↓ 98 tokens)
+
+─────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.6 │ x ██████████ 100%
+  ⏵⏵ bypass permissions on · esc to interrupt · ← 3 agents
+  ● main
+  ( ) nav-tests  Navigation and access tests`
+
+// Default permission mode: the row under the box is only the hint.
+const paneClaudeLiveTurnBareHint = `· Levitating… (4s · ↓ 98 tokens)
+
+─────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────
+  esc to interrupt`
+
+// Idle in default mode; the answer quotes a whole busy footer.
+const paneClaudeIdleQuotesFooter = `● The busy footer reads:
+  ⏵⏵ bypass permissions on · esc to interrupt · ← for agents
+
+✻ Churned for 12s
+
+─────────────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts`
+
+// Idle; a roster row's task text mentions the hint.
+const paneClaudeIdleRosterMentionsHint = `✻ Churned for 12s
+
+─────────────────────────────────────────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · ← 2 agents
+  ● main
+  ( ) docs  Explain esc to interrupt in the guide`
+
 func TestClaudeTurnLive(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -65,6 +108,10 @@ func TestClaudeTurnLive(t *testing.T) {
 		want    bool
 	}{
 		{"live turn, footer shows the interrupt hint", paneClaudeLiveTurnAfterStop, true},
+		{"live turn after an answer that asks a question", paneClaudeLiveTurnAfterQuestion, true},
+		{"live turn, bare hint under the box", paneClaudeLiveTurnBareHint, true},
+		{"idle, answer quotes a busy footer", paneClaudeIdleQuotesFooter, false},
+		{"idle, roster row mentions the hint", paneClaudeIdleRosterMentionsHint, false},
 		{"idle with agent roster", paneClaudeIdleWithRoster, false},
 		{"idle, answer quotes the hint", paneClaudeIdleQuotesHint, false},
 		{"idle, stale footer above the live one", paneClaudeStaleFooterAboveIdle, false},
@@ -96,6 +143,7 @@ func TestCodexLiveStatusLine_FramedComposer(t *testing.T) {
 		{"status row, notice, framed composer", "◦ Working (7m 15s • esc to interrupt) · 1 background terminal running\n\n" + notice + "\n" + tail, true},
 		{"status row, framed composer", "• Working (1m 50s • esc to interrupt)\n\n" + tail, true},
 		{"worked-for rule, notice, framed composer", "• Working (9m 41s • esc to interrupt)\n\n• Done.\n\n─ Worked for 9m 41s ─────────────────\n\n" + notice + "\n" + tail, false},
+		{"narrow pane, notice indented two columns", "• Working (1m 50s • esc to interrupt)\n  ⚠ weekly limit: 22% left · /status\n" + tail, true},
 		{"two notices do not both get skipped", "• Working (1m 50s • esc to interrupt)\n" + notice + "\n" + notice + "\n" + tail, false},
 		{"a transcript warning at column 0 is not a notice", "• Working (1m 50s • esc to interrupt)\n⚠ Heads up, you have less than 25% of your weekly limit left.\n" + tail, false},
 	}

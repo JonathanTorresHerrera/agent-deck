@@ -132,8 +132,9 @@ func (s *Session) prepareFrame(content string) string {
 var claudeFooterRe = regexp.MustCompile(`^\s*⏵⏵ |shift\+tab to cycle|← for agents`)
 
 // claudeRosterRowRe matches the rows Claude appends under the footer: agent
-// roster entries, the artifact list and its "+N more" continuation.
-var claudeRosterRowRe = regexp.MustCompile(`^\s*(?:[⏺◯●]\s|⧉\s|\+\d+ more\b)`)
+// roster entries (agent-team rows are drawn "( ) name"), the artifact list
+// and its "+N more" continuation.
+var claudeRosterRowRe = regexp.MustCompile(`^\s*(?:[⏺◯●]\s|\( \)\s|⧉\s|\+\d+ more\b)`)
 
 // trimClaudeTrailingRoster drops agent-roster / artifact rows that follow the
 // footer. Anything else after the footer (a menu, an error line) keeps the

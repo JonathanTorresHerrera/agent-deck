@@ -58,7 +58,7 @@ func codexLiveStatusLine(content string) bool {
 			frameRule = true
 			continue
 		}
-		if !notice && codexNoticeRowRe.MatchString(line) {
+		if frameRule && !notice && codexNoticeRowRe.MatchString(line) {
 			notice = true
 			continue
 		}
@@ -76,9 +76,10 @@ func codexLiveStatusLine(content string) bool {
 }
 
 // codexNoticeRowRe matches the right-aligned notice Codex draws in the row
-// above the composer frame. It is indented by many columns; transcript
-// warnings start at column 0 and never match.
-var codexNoticeRowRe = regexp.MustCompile(`^\s{8,}⚠ \S`)
+// above the composer frame. It is only looked for directly above that frame.
+// The indent shrinks with the pane width; transcript warnings start at
+// column 0 and never match.
+var codexNoticeRowRe = regexp.MustCompile(`^\s{2,}⚠ \S`)
 
 // isCodexComposerRule reports whether line is a rule made only of "─", the
 // border Codex draws above and below the composer.
