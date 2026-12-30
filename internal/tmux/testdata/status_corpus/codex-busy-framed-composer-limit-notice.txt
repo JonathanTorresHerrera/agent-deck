@@ -1,0 +1,11 @@
+• Ran ls
+  └ a.go
+
+◦ Working (7m 15s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close
+
+                                                          ⚠ weekly limit: 22% left · resets at 16:27 on 4 Jan · /status
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  gpt-6-sol high · /private/tmp/x · Main [default]
+  ← for agents · ? for shortcuts

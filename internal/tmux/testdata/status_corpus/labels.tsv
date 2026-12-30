@@ -116,3 +116,9 @@ codex-idle-quoted-status-continuation	codex	waiting	SOURCE-DERIVED quoted prose 
 codex-idle-quoted-prose-last-line	codex	waiting	SOURCE-DERIVED quoted prose with idle composer
 codex-idle-historical-status-then-rule	codex	waiting	SOURCE-DERIVED quoted prose with idle composer
 codex-idle-ctrlc-prose	codex	waiting	SOURCE-DERIVED quoted prose with idle composer
+codex-busy-framed-composer-limit-notice	codex	active	SYNTHETIC from live Codex 0.180 (2026-12-29): hollow-bullet Working row, right-aligned ⚠ weekly limit notice, then the composer between two full-width rules
+codex-busy-framed-composer-notice-no-blank	codex	active	SYNTHETIC from live Codex 0.180 (2026-12-29): reasoning label row directly above the ⚠ notice and the framed composer
+codex-busy-framed-composer	codex	active	SYNTHETIC from live Codex 0.180 (2026-12-29): Working row above the framed composer, no notice
+codex-idle-framed-composer-limit-notice	codex	waiting	SYNTHETIC Codex 0.180 layout: historical Working row, answer, Worked-for rule, ⚠ notice, framed composer
+codex-idle-framed-composer	codex	waiting	SYNTHETIC Codex 0.180 layout: answer, Worked-for rule, framed composer
+codex-idle-framed-composer-quoted-status	codex	waiting	SYNTHETIC Codex 0.180 layout: answer quotes the status shape, ⚠ notice, framed composer

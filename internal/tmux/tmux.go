@@ -5642,7 +5642,10 @@ func (s *Session) BackgroundWorkPending() bool {
 	stripped := StripANSI(rawContent)
 	var pending bool
 	if isClaude {
-		pending = claudeBackgroundWorkPending(trimClaudeTrailingRoster(stripped))
+		// A Stop hook says the previous turn ended. A footer that shows the
+		// interrupt hint says a new one is running (claudeTurnLive).
+		pending = claudeBackgroundWorkPending(trimClaudeTrailingRoster(stripped)) ||
+			claudeTurnLive(stripped)
 	} else {
 		pending = antigravityBackgroundWorkPending(stripped)
 	}

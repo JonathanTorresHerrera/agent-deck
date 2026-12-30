@@ -1,0 +1,10 @@
+• Ran ls
+  └ a.go
+
+• Inspecting changed service semantics (5m 44s • esc to interrupt)
+                                                          ⚠ weekly limit: 22% left · resets at 16:27 on 4 Jan · /status
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  gpt-6-sol high · /private/tmp/x · Main [default]
+  ← for agents · ? for shortcuts

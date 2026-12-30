@@ -89,6 +89,35 @@ func claudeTurnMovedOn(below string) bool {
 	return false
 }
 
+// claudeFooterScanLines bounds the search for Claude's mode footer. The footer
+// is followed by the agent roster, one row per agent, so it can sit well
+// above the last few lines.
+const claudeFooterScanLines = 60
+
+// claudeTurnLive reports whether the (ANSI-stripped) Claude pane shows a turn
+// in progress: the mode footer under the input box carries the interrupt
+// hint.
+//
+//	⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 3 agents
+//
+// Claude starts a turn without a UserPromptSubmit hook when a background task
+// or a teammate reports back, so the last hook on disk is still the previous
+// turn's Stop. The footer is drawn by the TUI, never by transcript text, and
+// an open menu replaces it; a menu is checked anyway because it blocks the
+// turn until the operator picks.
+func claudeTurnLive(content string) bool {
+	if content == "" || hasOpenInteractiveMenu(content) {
+		return false
+	}
+	lines := lastNLines(content, claudeFooterScanLines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if claudeFooterRe.MatchString(lines[i]) {
+			return strings.Contains(strings.ToLower(lines[i]), "esc to interrupt")
+		}
+	}
+	return false
+}
+
 // claudeBackgroundShellsPending reports whether the (ANSI-stripped) Claude
 // pane shows background shells or monitors still alive at the prompt. This is
 // informational (SubstateBackgroundWork); it never makes the session running.

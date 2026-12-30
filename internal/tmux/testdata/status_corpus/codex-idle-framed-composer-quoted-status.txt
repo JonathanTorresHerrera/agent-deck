@@ -1,0 +1,13 @@
+• Ran ls
+  └ a.go
+
+• While a turn runs Codex draws this row above the composer:
+  • Working (9m 41s • esc to interrupt)
+  and removes it when the turn ends.
+
+                                                          ⚠ weekly limit: 22% left · resets at 16:27 on 4 Jan · /status
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  gpt-6-sol high · /private/tmp/x · Main [default]
+  ← for agents · ? for shortcuts

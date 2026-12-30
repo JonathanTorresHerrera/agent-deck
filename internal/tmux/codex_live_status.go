@@ -43,9 +43,23 @@ func codexLiveStatusLine(content string) bool {
 			break
 		}
 	}
+	frameRule, notice := false, false
 	for i := composer - 1; i >= 0; i-- {
 		line := lines[i]
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "  └ ") {
+			continue
+		}
+		// Codex 0.180 frames the composer with a full-width rule and can draw
+		// one right-aligned notice ("⚠ weekly limit: 22% left · …") above it.
+		// Both sit between the live status line and the composer, so each is
+		// skipped once. A "─ Worked for … ─" rule carries text and still ends
+		// the walk.
+		if !frameRule && !notice && isCodexComposerRule(line) {
+			frameRule = true
+			continue
+		}
+		if !notice && codexNoticeRowRe.MatchString(line) {
+			notice = true
 			continue
 		}
 		if details := codexStatusDetailsStart(lines, i); details >= 0 {
@@ -59,6 +73,18 @@ func codexLiveStatusLine(content string) bool {
 		return codexStatusLineRe.MatchString(strings.TrimRight(line, " \t"))
 	}
 	return false
+}
+
+// codexNoticeRowRe matches the right-aligned notice Codex draws in the row
+// above the composer frame. It is indented by many columns; transcript
+// warnings start at column 0 and never match.
+var codexNoticeRowRe = regexp.MustCompile(`^\s{8,}⚠ \S`)
+
+// isCodexComposerRule reports whether line is a rule made only of "─", the
+// border Codex draws above and below the composer.
+func isCodexComposerRule(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return len(trimmed) >= 5*len("─") && strings.Trim(trimmed, "─") == ""
 }
 
 // codexStatusDetailsStart finds the "  └ " row above wrapped detail rows.
